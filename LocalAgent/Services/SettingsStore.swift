@@ -390,7 +390,12 @@ final class SettingsStore {
 
     /// The system prompt handed to the model. The current date is always appended
     /// so small local models do not have to guess it.
-    func composedSystemPrompt(agentModeEnabled: Bool, memorySummary: String? = nil, now: Date = Date()) -> String {
+    func composedSystemPrompt(
+        agentModeEnabled: Bool,
+        memorySummary: String? = nil,
+        now: Date = Date(),
+        compactModel: Bool = false
+    ) -> String {
         let custom = customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let base: String
         if !custom.isEmpty {
@@ -412,6 +417,14 @@ final class SettingsStore {
             ## Memory of earlier conversation
             The messages before this point were removed from your context window to save space. This memory note preserves what matters. Treat it as established context and continue seamlessly without mentioning the summary unless the user asks.
             \(memory)
+            """
+        }
+        if agentModeEnabled && compactModel {
+            prompt += """
+
+
+            ## Small-model research style
+            When you call deep_research on this small model, use max_sources 3 and focus on the two or three aspects the user asked about. Keep the final answer concise, compare the items directly, cite every factual claim with source numbers like [1], and do not pad the answer with unrelated details.
             """
         }
         return prompt

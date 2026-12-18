@@ -10,6 +10,7 @@ enum ResearchPlanner {
         let originalQuery: String
         let searches: [String]
         let entities: [String]
+        let aspects: [String]
         let isComparison: Bool
         let directURL: String?
     }
@@ -19,6 +20,20 @@ enum ResearchPlanner {
         "performance", "chip", "display", "screen", "design", "price", "cost",
         "software", "updates", "pros", "cons", "rating", "benchmark", "comparison"
     ]
+
+    private static let aspectLexicon: [(name: String, keywords: [String])] = [
+        ("camera", ["camera", "photo", "photography", "video", "zoom", "lens", "portrait"]),
+        ("battery", ["battery", "charging", "endurance", "charge", "power"]),
+        ("performance", ["performance", "chip", "processor", "benchmark", "speed", "gaming", "game", "cpu", "gpu"]),
+        ("display", ["display", "screen", "oled", "refresh", "brightness", "resolution"]),
+        ("price", ["price", "cost", "value", "expensive", "cheap", "worth", "budget", "under"]),
+        ("software", ["software", "ios", "android", "updates", "support", "features"]),
+        ("design", ["design", "build", "durability", "weight", "size", "materials", "colors", "colour"]),
+        ("audio", ["audio", "speaker", "sound", "microphone"]),
+        ("review", ["review", "reviews", "rating", "pros", "cons", "opinion", "opinions"])
+    ]
+
+    static let defaultComparisonAspects = ["camera", "battery", "performance", "display", "price", "review"]
 
     static func plan(query: String, now: Date = Date()) -> Plan {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -30,6 +45,7 @@ enum ResearchPlanner {
                 originalQuery: trimmed,
                 searches: [],
                 entities: [],
+                aspects: [],
                 isComparison: false,
                 directURL: normalized.absoluteString
             )
@@ -42,17 +58,22 @@ enum ResearchPlanner {
                 return searchPlan(query: trimmed, year: year)
             }
             let entities = [left, right]
+            var aspects = extractAspects(from: trimmed)
+            if aspects.isEmpty { aspects = defaultComparisonAspects }
+            let aspectWords = aspects.filter { $0 != "review" }.prefix(2).joined(separator: " ")
+            let aspectSuffix = aspectWords.isEmpty ? "" : " \(aspectWords)"
             var searches = [
                 "\(left) specs review \(year)",
                 "\(right) specs review \(year)",
-                "\(left) vs \(right) comparison review \(year)",
-                "\(left) \(right) pros and cons review"
+                "\(left) vs \(right) comparison review\(aspectSuffix) \(year)",
+                "\(left) \(right) pros and cons review \(year)"
             ]
             searches = deduplicateSearches(searches)
             return Plan(
                 originalQuery: trimmed,
                 searches: searches,
                 entities: entities,
+                aspects: aspects,
                 isComparison: true,
                 directURL: nil
             )
@@ -63,27 +84,43 @@ enum ResearchPlanner {
 
     private static func searchPlan(query: String, year: String) -> Plan {
         let lower = query.lowercased()
+        let aspects = extractAspects(from: query)
         var searches = [query]
         if !lower.contains(year) {
             searches.append("\(query) \(year)")
         }
-        if !lower.contains("review") && !lower.contains("facts") {
+        if !aspects.isEmpty {
+            searches.append("\(query) \(aspects.prefix(2).joined(separator: " "))")
+        } else if !lower.contains("review") && !lower.contains("facts") {
             searches.append("\(query) facts explanation")
         }
         return Plan(
             originalQuery: query,
             searches: deduplicateSearches(searches),
             entities: [],
+            aspects: aspects,
             isComparison: false,
             directURL: nil
         )
     }
 
+    static func extractAspects(from query: String) -> [String] {
+        let lower = query.lowercased()
+        return aspectLexicon.compactMap { entry in
+            entry.keywords.contains(where: { lower.contains($0) }) ? entry.name : nil
+        }
+    }
+
     private static func comparisonPair(in query: String) -> (String, String)? {
         let patterns = [
             "(?:what(?:'s| is| are)?(?: the)? )?differences? between (.+?) and (.+)",
-            "compare (.+?) (?:with|to|and|vs\\.?|versus) (.+)",
+            "compare (.+?) (?:with|to|and|against|vs\\.?|versus) (.+)",
+            "(.+?) compared (?:with|to) (.+)",
             "which is better[,:]? (.+?) (?:or|vs\\.?|versus) (.+)",
+            "(?:is|are) (.+?) better than (.+)",
+            "why (?:choose|pick|buy|prefer) (.+?) (?:over|instead of) (.+)",
+            "upgrade from (.+?) to (.+)",
+            "should i (?:buy|get|choose|pick) (.+?) or (.+)",
             "(.+?) (?:vs\\.?|versus) (.+)",
             "(.+?) or (.+?) which is better"
         ]
@@ -194,35 +231,161 @@ enum ResearchPlanner {
         let filtered = tokens.subtracting(generic)
         return filtered.isEmpty ? tokens : filtered
     }
+
+    static func tokenCounts(_ text: String) -> [String: Int] {
+        let stopWords: Set<String> = [
+            "the", "and", "for", "with", "that", "this", "from", "are", "was",
+            "were", "have", "has", "had", "not", "but", "you", "your", "what",
+            "which", "how", "who", "when", "where", "why", "about", "into",
+            "over", "under", "than", "then", "its", "their", "they", "them",
+            "more", "most", "some", "any", "can", "will", "would", "should",
+            "could", "does", "did", "doing", "been", "being", "also", "just"
+        ]
+        var counts: [String: Int] = [:]
+        var current = ""
+        for scalar in text.lowercased().unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                current.append(contentsOf: String(scalar))
+            } else if !current.isEmpty {
+                if current.count >= 3, !stopWords.contains(current) {
+                    counts[current, default: 0] += 1
+                }
+                current = ""
+            }
+        }
+        if !current.isEmpty, current.count >= 3, !stopWords.contains(current) {
+            counts[current, default: 0] += 1
+        }
+        return counts
+    }
+
+    static func jaccard(_ lhs: Set<String>, _ rhs: Set<String>) -> Double {
+        guard !lhs.isEmpty, !rhs.isEmpty else { return 0 }
+        let union = lhs.union(rhs)
+        let intersection = lhs.intersection(rhs)
+        return Double(intersection.count) / Double(max(1, union.count))
+    }
+
+    /// Looks at initial search titles to turn vague references like "Samsung's
+    /// latest flagship" into concrete model names (for example "Galaxy S26 Ultra")
+    /// and produces a small follow-up search set.
+    static func refinementQueries(
+        plan: Plan,
+        tagged: [(queryIndex: Int, result: SearchResult)],
+        year: String
+    ) -> [String] {
+        guard plan.isComparison else { return [] }
+        let allResults = tagged.map(\.result)
+        var refined: [String] = []
+        for (index, entity) in plan.entities.enumerated() {
+            let pool = tagged.filter { $0.queryIndex == index }.map(\.result)
+            let candidates = pool.isEmpty ? allResults : pool
+            guard let candidate = refinedEntity(from: candidates, entity: entity) else { continue }
+            if candidate.lowercased() != entity.lowercased() {
+                refined.append(candidate)
+            }
+        }
+        var queries: [String] = []
+        var seen = Set(plan.searches.map { $0.lowercased() })
+        for name in refined {
+            let query = "\(name) specs review \(year)"
+            if seen.insert(query.lowercased()).inserted {
+                queries.append(query)
+            }
+        }
+        if refined.count == 2 {
+            let aspectWords = plan.aspects.filter { $0 != "review" }.prefix(2).joined(separator: " ")
+            let aspectSuffix = aspectWords.isEmpty ? "" : " \(aspectWords)"
+            let query = "\(refined[0]) vs \(refined[1]) comparison review\(aspectSuffix) \(year)"
+            if seen.insert(query.lowercased()).inserted {
+                queries.append(query)
+            }
+        }
+        return Array(queries.prefix(3))
+    }
+
+    private static func refinedEntity(from results: [SearchResult], entity: String) -> String? {
+        let distinctive = entityTokens(entity)
+        let tokens = distinctive.isEmpty ? tokenize(entity) : distinctive
+        guard !tokens.isEmpty else { return nil }
+        let noise: Set<String> = [
+            "review", "reviews", "specs", "specifications", "tested", "test",
+            "hands", "comparison", "versus", "vs", "deal", "deals", "price",
+            "release", "date", "first", "look", "explained", "verdict", "pros",
+            "cons", "why", "best"
+        ]
+        for result in results {
+            let combined = "\(result.title) \(result.snippet)".lowercased()
+            guard tokens.contains(where: { combined.contains($0) }) else { continue }
+            var head = result.title
+            for separator in [" | ", " - ", " – ", " — ", ":"] {
+                if let range = head.range(of: separator) {
+                    head = String(head[..<range.lowerBound])
+                }
+            }
+            var words = head.split(separator: " ").map {
+                String($0).trimmingCharacters(in: .punctuationCharacters)
+            }.filter { !$0.isEmpty }
+            guard let start = words.firstIndex(where: {
+                tokens.contains($0.lowercased())
+            }) else { continue }
+            words = Array(words[start...])
+            while words.count > 1, let last = words.last, noise.contains(last.lowercased()) {
+                words.removeLast()
+            }
+            if words.count > 6 { words = Array(words.prefix(6)) }
+            let candidate = words.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.isEmpty else { continue }
+            if candidate.lowercased() == entity.lowercased() { return nil }
+            let candidateTokens = tokenize(candidate)
+            if candidateTokens.isSubset(of: tokens) { return nil }
+            return candidate
+        }
+        return nil
+    }
 }
 
 // MARK: - Evidence extraction
 
 enum ResearchEvidence {
-    private static let minimumPassageLength = 25
-    private static let maximumPassageLength = 700
+    private static let minimumPassageLength = 30
+    private static let maximumPassageLength = 450
 
-    /// Splits extracted page text into paragraph-sized passages and scores them
-    /// against the original question, entities and comparison aspects.
+    private struct ScoredPassage {
+        let index: Int
+        let text: String
+        let score: Double
+        let aspects: Set<String>
+    }
+
+    /// Splits extracted page text into compact passages and scores them against
+    /// the original question, entities and requested aspects. Selection prefers
+    /// passages that add new aspects instead of repeating the same point.
     static func selectPassages(
         from text: String,
         plan: ResearchPlanner.Plan,
-        maxPassages: Int = 2
+        maxPassages: Int = 3
     ) -> [String] {
         let candidates = passages(from: text)
         guard !candidates.isEmpty else { return [] }
         let terms = ResearchPlanner.keyTerms(for: plan)
-        let aspects = Set(ResearchPlanner.comparisonAspects)
+        var aspectSet = Set(ResearchPlanner.comparisonAspects)
+        aspectSet.formUnion(plan.aspects)
         let entityTokens = plan.entities.map { ResearchPlanner.entityTokens($0) }.filter { !$0.isEmpty }
+        let entityTermUnion = entityTokens.reduce(into: Set<String>()) { $0.formUnion($1) }
+        let queryTerms = terms.subtracting(aspectSet).subtracting(entityTermUnion)
 
-        let scored: [(index: Int, text: String, score: Double)] = candidates.enumerated().map { index, passage in
+        let scored: [ScoredPassage] = candidates.enumerated().map { index, passage in
             let tokens = ResearchPlanner.tokenize(passage)
-            let overlap = Double(tokens.intersection(terms).count)
-            let aspectMatches = Double(tokens.intersection(aspects).count)
+            let queryHits = Double(tokens.intersection(queryTerms).count)
+            let aspectHits = tokens.intersection(aspectSet)
             let entityMatches = Double(entityTokens.filter { !$0.intersection(tokens).isEmpty }.count)
-            let positionBonus = index == 0 ? 0.5 : 0.0
-            let score = overlap * 1.5 + aspectMatches * 0.75 + entityMatches * 3.0 + positionBonus
-            return (index, passage, score)
+            let hasNumber = passage.range(of: "\\d", options: .regularExpression) != nil
+            let numberBonus = hasNumber && (plan.aspects.contains("price") || plan.aspects.contains("performance") || plan.isComparison) ? 0.6 : 0.0
+            let positionBonus = index == 0 ? 0.5 : max(0, 0.2 - Double(index) * 0.02)
+            let score = queryHits * 1.2 + Double(aspectHits.count) * 1.5 +
+                entityMatches * 4.0 + numberBonus + positionBonus
+            return ScoredPassage(index: index, text: passage, score: score, aspects: aspectHits)
         }
 
         let ranked = scored.sorted { lhs, rhs in
@@ -230,19 +393,41 @@ enum ResearchEvidence {
             return lhs.index < rhs.index
         }
 
-        var chosen: [(index: Int, text: String)] = []
+        var chosen: [ScoredPassage] = []
         let hasRelevant = ranked.first.map { $0.score > 0.5 } ?? false
-        let pool = hasRelevant ? ranked : scored.map { (index: $0.index, text: $0.text, score: 0.0) }
+        let pool = hasRelevant
+            ? ranked
+            : scored.map { ScoredPassage(index: $0.index, text: $0.text, score: 0.0, aspects: $0.aspects) }
 
-        for item in pool where chosen.count < maxPassages {
-            guard item.text.count >= minimumPassageLength || chosen.isEmpty else { continue }
-            if chosen.contains(where: { nearDuplicate($0.text, item.text) }) { continue }
-            chosen.append((index: item.index, text: item.text))
+        while chosen.count < maxPassages {
+            var coveredAspects = Set<String>()
+            for item in chosen { coveredAspects.formUnion(item.aspects) }
+            var best: ScoredPassage?
+            var bestScore = -Double.infinity
+            for item in pool {
+                if chosen.contains(where: { $0.index == item.index }) { continue }
+                if chosen.contains(where: { ResearchPlanner.jaccard(
+                    ResearchPlanner.tokenize($0.text),
+                    ResearchPlanner.tokenize(item.text)
+                ) > 0.75 }) { continue }
+                guard item.text.count >= minimumPassageLength || chosen.isEmpty else { continue }
+                let newAspects = Double(item.aspects.subtracting(coveredAspects).count)
+                let effectiveScore = item.score + newAspects * 1.25
+                if effectiveScore > bestScore {
+                    bestScore = effectiveScore
+                    best = item
+                }
+            }
+            guard let best else { break }
+            chosen.append(best)
         }
         if chosen.isEmpty {
-            chosen = candidates.prefix(maxPassages).enumerated().map { (index: $0.offset, text: $0.element) }
+            let fallback = candidates.prefix(maxPassages).enumerated().map {
+                ScoredPassage(index: $0.offset, text: $0.element, score: 0, aspects: [])
+            }
+            chosen = Array(fallback)
         }
-        return chosen.sorted { $0.index < $1.index }.map { $0.text }
+        return chosen.sorted { $0.index < $1.index }.map(\.text)
     }
 
     static func passages(from text: String) -> [String] {
@@ -262,14 +447,14 @@ enum ResearchEvidence {
             }
         }
 
-        for rawLine in normalized.components(separatedBy: "\n") {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            if line.count <= maximumPassageLength {
-                appendChunk(line)
-                continue
+        func appendSentenceWindow(_ text: String) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if trimmed.count <= maximumPassageLength {
+                appendChunk(trimmed)
+                return
             }
-            let sentenceSplit = line.replacingRegex("([.!?])\\s+", with: "$1\n")
+            let sentenceSplit = trimmed.replacingRegex("([.!?])\\s+", with: "$1\n")
             var buffer = ""
             for rawSentence in sentenceSplit.components(separatedBy: "\n") {
                 let sentence = rawSentence.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -280,14 +465,22 @@ enum ResearchEvidence {
                         buffer = ""
                     }
                     appendWordChunks(sentence, into: &result)
+                } else if buffer.isEmpty {
+                    buffer = sentence
                 } else if buffer.count + sentence.count + 1 <= maximumPassageLength {
-                    buffer += buffer.isEmpty ? sentence : " " + sentence
+                    buffer += " " + sentence
                 } else {
                     appendChunk(buffer)
                     buffer = sentence
                 }
             }
             if !buffer.isEmpty { appendChunk(buffer) }
+        }
+
+        for rawLine in normalized.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            appendSentenceWindow(line)
         }
         if result.isEmpty {
             for line in shortLines.prefix(4) {
@@ -311,13 +504,8 @@ enum ResearchEvidence {
         if !current.isEmpty { result.append(current) }
     }
 
-    private static func nearDuplicate(_ lhs: String, _ rhs: String) -> Bool {
-        let left = ResearchPlanner.tokenize(lhs)
-        let right = ResearchPlanner.tokenize(rhs)
-        guard !left.isEmpty, !right.isEmpty else { return lhs == rhs }
-        let union = left.union(right)
-        let intersection = left.intersection(right)
-        return Double(intersection.count) / Double(max(1, union.count)) > 0.75
+    static func contentSignature(from text: String) -> Set<String> {
+        ResearchPlanner.tokenize(String(text.prefix(2800)))
     }
 }
 
@@ -342,6 +530,7 @@ struct ResearchSource: Equatable, Sendable {
     let title: String
     let url: String
     let domain: String
+    let published: String?
     let passages: [String]
 }
 
@@ -358,8 +547,14 @@ struct ResearchService: Sendable {
 
     let search: SearchOperation
     let fetch: FetchOperation
+    let cache: ResearchCache?
 
-    init(config: ToolRuntimeConfig, search: SearchOperation? = nil, fetch: FetchOperation? = nil) {
+    init(
+        config: ToolRuntimeConfig,
+        search: SearchOperation? = nil,
+        fetch: FetchOperation? = nil,
+        cache: ResearchCache? = ResearchCache.shared
+    ) {
         self.search = search ?? { query, maxResults in
             let service = WebSearchService(
                 provider: config.provider,
@@ -371,6 +566,7 @@ struct ResearchService: Sendable {
         self.fetch = fetch ?? { url, maxChars in
             try await PageFetcher.fetch(urlString: url, maxChars: maxChars)
         }
+        self.cache = cache
     }
 
     private struct RankedResult: Sendable {
@@ -381,8 +577,11 @@ struct ResearchService: Sendable {
 
     func run(query: String, maxSources: Int = 4, now: Date = Date()) async throws -> ResearchResult {
         let plan = ResearchPlanner.plan(query: query, now: now)
+        let currentYear = Calendar(identifier: .gregorian).component(.year, from: now)
+        let yearString = String(currentYear)
         let sourceLimit = min(max(maxSources, 2), 6)
         let selected: [RankedResult]
+        var allSearches = plan.searches
 
         if let directURL = plan.directURL {
             let host = URL(string: directURL)?.host ?? directURL
@@ -394,31 +593,60 @@ struct ResearchService: Sendable {
                 )
             ]
         } else {
-            let tagged = try await searchAll(queries: plan.searches)
-            guard !tagged.isEmpty else { throw ResearchError.noResults }
-            selected = selectSources(from: tagged, plan: plan, limit: sourceLimit)
+            let initialTagged = await searchAll(queries: plan.searches)
+            guard !initialTagged.isEmpty else { throw ResearchError.noResults }
+            let extraQueries = ResearchPlanner.refinementQueries(
+                plan: plan,
+                tagged: initialTagged,
+                year: yearString
+            )
+            var tagged = initialTagged
+            if !extraQueries.isEmpty {
+                let extraTagged = await searchAll(queries: extraQueries)
+                let offset = plan.searches.count
+                for item in extraTagged {
+                    tagged.append((queryIndex: offset + item.queryIndex, result: item.result))
+                }
+                allSearches.append(contentsOf: extraQueries)
+            }
+            selected = selectSources(
+                from: tagged,
+                plan: plan,
+                limit: sourceLimit,
+                currentYear: currentYear
+            )
             guard !selected.isEmpty else { throw ResearchError.noResults }
         }
 
         let fetched = await fetchAll(selected)
         var sources: [ResearchSource] = []
+        var contentSignatures: [Set<String>] = []
         for (index, item) in selected.enumerated() {
             let page = fetched[index]
             let title: String
             let urlString: String
             let domain: String
+            let published: String?
             var passages: [String] = []
 
             if let page {
+                let signature = ResearchEvidence.contentSignature(from: page.text)
+                if index > 0, !signature.isEmpty,
+                   contentSignatures.contains(where: { ResearchPlanner.jaccard($0, signature) > 0.68 }) {
+                    continue
+                }
+                if !signature.isEmpty { contentSignatures.append(signature) }
                 title = page.title
                 urlString = page.url.absoluteString
                 let host = page.url.host ?? ""
                 domain = host.replacingOccurrences(of: "www.", with: "")
+                published = page.publishedDate
                 passages = ResearchEvidence.selectPassages(from: page.text, plan: plan)
             } else {
                 title = item.result.title
                 urlString = item.result.url
                 domain = URL(string: item.result.url)?.host?.replacingOccurrences(of: "www.", with: "") ?? ""
+                published = nil
                 if !item.result.snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     passages = [item.result.snippet.truncated(to: 500)]
                 }
@@ -435,6 +663,7 @@ struct ResearchService: Sendable {
                 title: resolvedTitle,
                 url: urlString,
                 domain: domain,
+                published: published,
                 passages: passages
             ))
         }
@@ -445,18 +674,27 @@ struct ResearchService: Sendable {
         }
         return ResearchResult(
             query: plan.originalQuery,
-            searches: plan.searches,
+            searches: allSearches,
             sources: sources,
             evidenceCharacters: evidenceCharacters
         )
     }
 
-    private func searchAll(queries: [String]) async throws -> [(queryIndex: Int, result: SearchResult)] {
+    private func searchAll(queries: [String]) async -> [(queryIndex: Int, result: SearchResult)] {
         let operation = search
+        let cache = self.cache
         return await withTaskGroup(of: (Int, [SearchResult]).self) { group in
             for (index, query) in queries.enumerated() {
                 group.addTask {
-                    let results = (try? await operation(query, 5)) ?? []
+                    if let cached = await cache?.searchResults(for: query, maxResults: 5) {
+                        return (index, cached)
+                    }
+                    let results = await Self.withTimeout(seconds: 8) {
+                        try await operation(query, 5)
+                    } ?? []
+                    if !results.isEmpty {
+                        await cache?.storeSearch(results, for: query, maxResults: 5)
+                    }
                     return (index, results)
                 }
             }
@@ -472,12 +710,21 @@ struct ResearchService: Sendable {
 
     private func fetchAll(_ selected: [RankedResult]) async -> [FetchedPage?] {
         let operation = fetch
+        let cache = self.cache
         let urls = selected.map(\.result.url)
         var pages = Array<FetchedPage?>(repeating: nil, count: urls.count)
         await withTaskGroup(of: (Int, FetchedPage?).self) { group in
             for (index, url) in urls.enumerated() {
                 group.addTask {
-                    let page = try? await operation(url, 12_000)
+                    if let cached = await cache?.page(for: url, maxChars: 12_000) {
+                        return (index, cached)
+                    }
+                    let page = await Self.withTimeout(seconds: 10) {
+                        try await operation(url, 12_000)
+                    }
+                    if let page {
+                        await cache?.storePage(page, for: url, maxChars: 12_000)
+                    }
                     return (index, page)
                 }
             }
@@ -488,13 +735,33 @@ struct ResearchService: Sendable {
         return pages
     }
 
+    private static func withTimeout<T: Sendable>(
+        seconds: Double,
+        operation: @escaping @Sendable () async throws -> T
+    ) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask {
+                try? await operation()
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                return nil
+            }
+            let result = await group.next() ?? nil
+            group.cancelAll()
+            return result
+        }
+    }
+
     private func selectSources(
         from tagged: [(queryIndex: Int, result: SearchResult)],
         plan: ResearchPlanner.Plan,
-        limit: Int
+        limit: Int,
+        currentYear: Int
     ) -> [RankedResult] {
         let terms = ResearchPlanner.keyTerms(for: plan)
-        let aspects = Set(ResearchPlanner.comparisonAspects)
+        var aspects = Set(ResearchPlanner.comparisonAspects)
+        aspects.formUnion(plan.aspects)
 
         func matchesEntity(_ text: String, _ tokens: Set<String>, _ entity: String) -> Bool {
             let target = ResearchPlanner.entityTokens(entity)
@@ -502,6 +769,46 @@ struct ResearchService: Sendable {
                 return !target.intersection(tokens).isEmpty
             }
             return text.lowercased().contains(entity.lowercased())
+        }
+
+        func weightedMatches(_ counts: [String: Int], weight: Double, against target: Set<String>) -> Double {
+            var total = 0.0
+            for (term, count) in counts where target.contains(term) {
+                total += weight * (1.0 + log(Double(count)))
+            }
+            return total
+        }
+
+        func recencyBoost(in text: String) -> Double {
+            let ns = text as NSString
+            let years = text.regexMatches("\\b(20\\d{2})\\b").compactMap { match -> Int? in
+                Int(ns.substring(with: match.range))
+            }
+            guard let year = years.max() else { return 0 }
+            if year >= currentYear { return 2.0 }
+            if year == currentYear - 1 { return 1.2 }
+            if year == currentYear - 2 { return 0.4 }
+            return 0
+        }
+
+        func canonicalURL(_ raw: String) -> String {
+            guard let components = URLComponents(string: raw) else { return raw.lowercased() }
+            let host = components.host?.lowercased().replacingOccurrences(of: "www.", with: "") ?? ""
+            var path = components.path.lowercased()
+            while path.hasSuffix("/") { path.removeLast() }
+            return host + path
+        }
+
+        func candidateDuplicate(_ lhs: SearchResult, _ rhs: SearchResult) -> Bool {
+            let leftTitle = ResearchPlanner.tokenize(lhs.title)
+            let rightTitle = ResearchPlanner.tokenize(rhs.title)
+            let titleSimilarity = ResearchPlanner.jaccard(leftTitle, rightTitle)
+            if titleSimilarity > 0.72 { return true }
+            let leftSnippet = ResearchPlanner.tokenize(lhs.snippet)
+            let rightSnippet = ResearchPlanner.tokenize(rhs.snippet)
+            guard leftSnippet.count >= 6, rightSnippet.count >= 6 else { return false }
+            let snippetSimilarity = ResearchPlanner.jaccard(leftSnippet, rightSnippet)
+            return snippetSimilarity > 0.75 && titleSimilarity > 0.25
         }
 
         let preferredDomains: Set<String> = [
@@ -514,19 +821,38 @@ struct ResearchService: Sendable {
         var seenURLs = Set<String>()
         var ranked: [RankedResult] = []
         for (queryIndex, result) in tagged {
-            let normalizedURL = result.url.lowercased()
-            guard seenURLs.insert(normalizedURL).inserted else { continue }
+            let normalizedURL = canonicalURL(result.url)
+            guard !normalizedURL.isEmpty, seenURLs.insert(normalizedURL).inserted else { continue }
             let host = URL(string: result.url)?.host?.lowercased().replacingOccurrences(of: "www.", with: "") ?? ""
             let text = "\(result.title) \(result.snippet) \(result.url)"
             let tokens = ResearchPlanner.tokenize(text)
-            let overlap = Double(tokens.intersection(terms).count)
-            let aspectMatches = Double(tokens.intersection(aspects).count)
+            let titleCounts = ResearchPlanner.tokenCounts(result.title)
+            let snippetCounts = ResearchPlanner.tokenCounts(result.snippet)
+            let urlCounts = ResearchPlanner.tokenCounts(result.url)
+            let titleScore = weightedMatches(titleCounts, weight: 1.8, against: terms)
+            let snippetScore = weightedMatches(snippetCounts, weight: 1.0, against: terms)
+            let urlScore = weightedMatches(urlCounts, weight: 0.5, against: terms)
+            let aspectScore = weightedMatches(titleCounts, weight: 1.5, against: aspects) +
+                weightedMatches(snippetCounts, weight: 0.8, against: aspects)
             let entityMatches = Double(plan.entities.filter {
                 !$0.isEmpty && matchesEntity(text, tokens, $0)
             }.count)
-            let domainBoost = preferredDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) ? 2.0 : 0.0
+            let domainBoost = preferredDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) ? 1.5 : 0.0
             let snippetBoost = result.snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.0 : 0.5
-            let score = overlap + aspectMatches * 0.4 + entityMatches * 4.0 + domainBoost + snippetBoost
+            let lowerTitle = result.title.lowercased()
+            var intentBoost = 0.0
+            if lowerTitle.contains("review") || lowerTitle.contains("hands-on") || lowerTitle.contains("tested") {
+                intentBoost += 0.8
+            }
+            if lowerTitle.contains("specs") || lowerTitle.contains("specifications") {
+                intentBoost += 0.4
+            }
+            if lowerTitle.contains(" vs ") || lowerTitle.contains("comparison") {
+                intentBoost += 0.4
+            }
+            let score = titleScore + snippetScore + urlScore + aspectScore +
+                entityMatches * 4.0 + domainBoost + snippetBoost + intentBoost +
+                recencyBoost(in: text)
             ranked.append(RankedResult(result: result, queryIndex: queryIndex, score: score))
         }
 
@@ -544,7 +870,10 @@ struct ResearchService: Sendable {
 
         func add(_ item: RankedResult, enforceDomainDiversity: Bool) {
             guard selected.count < limit else { return }
-            guard !selected.contains(where: { $0.result.url == item.result.url }) else { return }
+            guard !selected.contains(where: {
+                canonicalURL($0.result.url) == canonicalURL(item.result.url)
+                    || candidateDuplicate($0.result, item.result)
+            }) else { return }
             let itemDomain = domain(of: item)
             if enforceDomainDiversity, !itemDomain.isEmpty, seenDomains.contains(itemDomain) { return }
             selected.append(item)
@@ -572,5 +901,49 @@ struct ResearchService: Sendable {
             }
         }
         return selected
+    }
+}
+
+/// Small in-memory cache shared across tool calls so follow-up questions and
+/// repeated page fetches avoid redundant network work.
+actor ResearchCache {
+    static let shared = ResearchCache()
+
+    private struct SearchEntry {
+        let results: [SearchResult]
+        let date: Date
+    }
+
+    private struct PageEntry {
+        let page: FetchedPage
+        let date: Date
+        let maxChars: Int
+    }
+
+    private var searches: [String: SearchEntry] = [:]
+    private var pages: [String: PageEntry] = [:]
+
+    func searchResults(for query: String, maxResults: Int, now: Date = Date()) -> [SearchResult]? {
+        let key = "\(query.lowercased())|\(maxResults)"
+        guard let entry = searches[key], now.timeIntervalSince(entry.date) < 600 else { return nil }
+        return entry.results
+    }
+
+    func storeSearch(_ results: [SearchResult], for query: String, maxResults: Int, now: Date = Date()) {
+        let key = "\(query.lowercased())|\(maxResults)"
+        searches[key] = SearchEntry(results: results, date: now)
+    }
+
+    func page(for url: String, maxChars: Int, now: Date = Date()) -> FetchedPage? {
+        let key = url.lowercased()
+        guard let entry = pages[key],
+              entry.maxChars >= maxChars,
+              now.timeIntervalSince(entry.date) < 21_600 else { return nil }
+        return entry.page
+    }
+
+    func storePage(_ page: FetchedPage, for url: String, maxChars: Int, now: Date = Date()) {
+        let key = url.lowercased()
+        pages[key] = PageEntry(page: page, date: now, maxChars: maxChars)
     }
 }

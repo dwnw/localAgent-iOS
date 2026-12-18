@@ -342,13 +342,17 @@ enum AgentToolbox {
                 do {
                     let result = try await service.run(query: query, maxSources: maxSources)
                     let rows: [[String: String]] = result.sources.map { source in
-                        [
+                        var row = [
                             "number": "\(source.number)",
                             "title": source.title,
                             "url": source.url,
                             "domain": source.domain,
                             "evidence": source.passages.joined(separator: "\n\n")
                         ]
+                        if let published = source.published, !published.isEmpty {
+                            row["published"] = published
+                        }
+                        return row
                     }
                     let sourceReferences: [SourceReference] = result.sources.compactMap { source in
                         guard let url = URL(string: source.url) else { return nil }
@@ -360,7 +364,11 @@ enum AgentToolbox {
                     }
                     let preview = result.sources.map { source in
                         let evidence = source.passages.joined(separator: "\n\n")
-                        return "\(source.number). \(source.title)\n\(source.url)\n\(evidence)"
+                        var header = "\(source.number). \(source.title)\n\(source.url)"
+                        if let published = source.published, !published.isEmpty {
+                            header += "\nPublished: \(published)"
+                        }
+                        return "\(header)\n\(evidence)"
                     }.joined(separator: "\n\n")
                     let sourceWord = result.sources.count == 1 ? "source" : "sources"
                     return AgentToolResult(

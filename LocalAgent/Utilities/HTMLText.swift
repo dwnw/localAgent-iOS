@@ -146,6 +146,29 @@ enum HTMLText {
         return nil
     }
 
+    static func extractPublishedDate(from html: String) -> String? {
+        let patterns = [
+            "\"datePublished\"\\s*:\\s*\"([^\"]+)\"",
+            "<meta[^>]+property=[\"']article:published_time[\"'][^>]+content=[\"']([^\"']+)[\"'][^>]*>",
+            "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+property=[\"']article:published_time[\"'][^>]*>",
+            "<meta[^>]+name=[\"'](?:date|pubdate|publish-date)[\"'][^>]+content=[\"']([^\"']+)[\"'][^>]*>",
+            "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+name=[\"'](?:date|pubdate|publish-date)[\"'][^>]*>",
+            "<time[^>]+datetime=[\"']([^\"']+)[\"'][^>]*>"
+        ]
+        for pattern in patterns {
+            if let value = html.firstRegexGroup(pattern) {
+                let cleaned = decodeEntities(value).trimmed
+                guard !cleaned.isEmpty else { continue }
+                let prefix = String(cleaned.prefix(10))
+                if prefix.range(of: "^\\d{4}-\\d{2}-\\d{2}$", options: .regularExpression) != nil {
+                    return prefix
+                }
+                return cleaned.truncated(to: 40)
+            }
+        }
+        return nil
+    }
+
     static func extractMetaDescription(from html: String) -> String? {
         let patterns = [
             "<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']+)[\"'][^>]*>",

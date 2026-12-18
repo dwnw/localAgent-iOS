@@ -354,6 +354,23 @@ struct FetchedPage: Equatable, Sendable {
     let text: String
     let contentType: String
     let truncated: Bool
+    let publishedDate: String?
+
+    init(
+        title: String,
+        url: URL,
+        text: String,
+        contentType: String,
+        truncated: Bool,
+        publishedDate: String? = nil
+    ) {
+        self.title = title
+        self.url = url
+        self.text = text
+        self.contentType = contentType
+        self.truncated = truncated
+        self.publishedDate = publishedDate
+    }
 }
 
 enum PageFetchError: LocalizedError {
@@ -385,6 +402,35 @@ enum PageFetchError: LocalizedError {
     }
 }
 
+final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var rejected = false
+
+    var didRejectRedirect: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return rejected
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let target = request.url?.absoluteString ?? ""
+        if URLSafety.normalizedPublicURL(from: target) == nil {
+            lock.lock()
+            rejected = true
+            lock.unlock()
+            completionHandler(nil)
+        } else {
+            completionHandler(request)
+        }
+    }
+}
+
 enum PageFetcher {
     static let maximumBytes = 3_000_000
 
@@ -402,14 +448,33 @@ enum PageFetcher {
         request.setValue("text/html,application/xhtml+xml,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.5", forHTTPHeaderField: "Accept")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw PageFetchError.emptyResponse
+        let redirectDelegate = SafeRedirectDelegate()
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request, delegate: redirectDelegate)
+            guard let http = response as? HTTPURLResponse else {
+                throw PageFetchError.emptyResponse
+            }
+            guard !redirectDelegate.didRejectRedirect else {
+                throw PageFetchError.unsafeRedirect
+            }
+            guard let finalString = http.url?.absoluteString,
+                  let finalURL = URLSafety.normalizedPublicURL(from: finalString) else {
+                throw PageFetchError.unsafeRedirect
+            }
+            return try process(data: data, http: http, finalURL: finalURL, rawText: decodeText(data), limit: limit)
+        } catch let error as PageFetchError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if redirectDelegate.didRejectRedirect {
+                throw PageFetchError.unsafeRedirect
+            }
+            throw error
         }
-        guard let finalString = http.url?.absoluteString,
-              let finalURL = URLSafety.normalizedPublicURL(from: finalString) else {
-            throw PageFetchError.unsafeRedirect
-        }
+    }
+
+    private static func process(data: Data, http: HTTPURLResponse, finalURL: URL, rawText: String, limit: Int) throws -> FetchedPage {
         guard (200...299).contains(http.statusCode) else {
             throw PageFetchError.httpStatus(http.statusCode)
         }
@@ -419,7 +484,6 @@ enum PageFetcher {
         let contentTypeHeader = http.value(forHTTPHeaderField: "Content-Type") ?? ""
         let headerType = String(contentTypeHeader.split(separator: ";").first ?? "").trimmingCharacters(in: .whitespaces).lowercased()
         let mime = (http.mimeType ?? headerType).lowercased()
-        let rawText = decodeText(data)
         let looksLikeHTML = mime.contains("html") || rawText.prefix(600).lowercased().contains("<html") || rawText.prefix(600).lowercased().contains("<!doctype html")
 
         if looksLikeHTML || mime.isEmpty {
@@ -432,7 +496,8 @@ enum PageFetcher {
                 url: finalURL,
                 text: extracted.text,
                 contentType: "text/html",
-                truncated: truncated
+                truncated: truncated,
+                publishedDate: HTMLText.extractPublishedDate(from: rawText)
             )
         }
 

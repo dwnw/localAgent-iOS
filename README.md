@@ -109,8 +109,9 @@ LocalAgent/
     AppModel.swift           Chat orchestration, compaction, model selection, alerts
     RootView.swift           Tab shell
   Agent/
-    WebTools.swift           Search providers, DuckDuckGo parsers, page fetcher, URL safety
-    AgentTools.swift         Tool schemas, OpenApiTool bridge, event bus, activity reporting
+    WebTools.swift           Search providers, DuckDuckGo parsers, page fetcher, redirect safety, URL safety
+    ResearchService.swift    Query planning, parallel search/fetch, ranking, recency/dedupe, evidence selection, cache
+    AgentTools.swift         Tool schemas, ToolProtocol bridge, structured payloads, event bus, activity reporting
   Services/
     LLMEngine.swift          LiteRT-LM Engine/Conversation lifecycle, streaming, fallback, replay
     ModelManager.swift       Resumable URLSession downloads, import, storage

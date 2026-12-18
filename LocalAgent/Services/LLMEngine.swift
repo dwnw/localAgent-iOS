@@ -430,7 +430,8 @@ final class LLMEngine {
     private func buildConversationConfig(chat: ChatSession, settings: SettingsStore, runtime: PerModelSettings) throws -> ConversationConfig {
         let systemText = settings.composedSystemPrompt(
             agentModeEnabled: settings.agentModeEnabled,
-            memorySummary: chat.memorySummary
+            memorySummary: chat.memorySummary,
+            compactModel: loadedModel?.id == "gemma-4-e2b"
         )
         let sampler = try SamplerConfig(
             topK: max(1, runtime.topK),

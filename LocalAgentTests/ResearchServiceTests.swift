@@ -119,7 +119,7 @@ final class ResearchServiceTests: XCTestCase {
             throw PageFetchError.httpStatus(500)
         }
 
-        let service = ResearchService(config: config, search: search, fetch: fetch)
+        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
         let result = try await service.run(
             query: "iPhone vs Samsung latest flagship review",
             maxSources: 4,
@@ -149,10 +149,135 @@ final class ResearchServiceTests: XCTestCase {
         let search: ResearchService.SearchOperation = { _, _ -> [SearchResult] in
             throw ResearchError.noResults
         }
-        let service = ResearchService(config: config, search: search, fetch: fetch)
+        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
         let result = try await service.run(query: "https://example.com/guide", maxSources: 2, now: fixedNow)
         XCTAssertEqual(result.sources.count, 1)
         XCTAssertEqual(result.sources.first?.url, "https://example.com/guide")
         XCTAssertFalse(result.sources.first?.passages.isEmpty ?? true)
+    }
+
+    func testPlannerDetectsMorePatternsAndAspects() {
+        let better = ResearchPlanner.plan(query: "Is Pixel 10 better than iPhone 17?", now: fixedNow)
+        XCTAssertTrue(better.isComparison)
+        XCTAssertEqual(better.entities, ["Pixel 10", "iPhone 17"])
+
+        let choose = ResearchPlanner.plan(query: "Why choose iPhone over Samsung?", now: fixedNow)
+        XCTAssertTrue(choose.isComparison)
+        XCTAssertEqual(choose.entities, ["iPhone", "Samsung"])
+
+        let upgrade = ResearchPlanner.plan(query: "upgrade from iPhone 14 to iPhone 17", now: fixedNow)
+        XCTAssertTrue(upgrade.isComparison)
+        XCTAssertEqual(upgrade.entities, ["iPhone 14", "iPhone 17"])
+
+        let aspects = ResearchPlanner.plan(query: "best phone camera and battery under 800", now: fixedNow)
+        XCTAssertFalse(aspects.isComparison)
+        XCTAssertTrue(aspects.aspects.contains("camera"))
+        XCTAssertTrue(aspects.aspects.contains("battery"))
+        XCTAssertTrue(aspects.aspects.contains("price"))
+        XCTAssertTrue(aspects.searches.contains { $0.contains("camera battery") })
+    }
+
+    func testRefinementQueriesResolveLatestModels() {
+        let plan = ResearchPlanner.plan(query: "iPhone vs Samsung latest flagship", now: fixedNow)
+        let tagged: [(queryIndex: Int, result: SearchResult)] = [
+            (
+                0,
+                SearchResult(
+                    title: "iPhone 17 Pro review: hands-on",
+                    url: "https://example.com/iphone",
+                    snippet: "We tested the iPhone camera."
+                )
+            ),
+            (
+                1,
+                SearchResult(
+                    title: "Samsung Galaxy S26 Ultra review - verdict",
+                    url: "https://example.org/samsung",
+                    snippet: "Samsung battery and camera results."
+                )
+            )
+        ]
+        let queries = ResearchPlanner.refinementQueries(plan: plan, tagged: tagged, year: fixedYear)
+        XCTAssertTrue(queries.contains { $0.hasPrefix("iPhone 17 Pro specs review") })
+        XCTAssertTrue(queries.contains { $0.hasPrefix("Samsung Galaxy S26 Ultra specs review") })
+        XCTAssertTrue(queries.contains {
+            $0.contains("iPhone 17 Pro vs Samsung Galaxy S26 Ultra comparison review")
+        })
+    }
+
+    func testRecencyBoostsNewerSources() async throws {
+        let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
+        let year = fixedYear
+        let search: ResearchService.SearchOperation = { _, _ in
+            [
+                SearchResult(
+                    title: "Laptop review 2019",
+                    url: "https://old.example.com/review",
+                    snippet: "Laptop review with performance and battery details."
+                ),
+                SearchResult(
+                    title: "Laptop review \(year)",
+                    url: "https://new.example.org/review",
+                    snippet: "Laptop review with performance and battery details."
+                )
+            ]
+        }
+        let fetch: ResearchService.FetchOperation = { url, _ in
+            guard let parsed = URL(string: url) else { throw PageFetchError.invalidURL }
+            return FetchedPage(
+                title: "Laptop review",
+                url: parsed,
+                text: "The laptop has strong performance and long battery life in our tests.",
+                contentType: "text/html",
+                truncated: false
+            )
+        }
+        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
+        let result = try await service.run(query: "laptop review", maxSources: 2, now: fixedNow)
+        XCTAssertEqual(result.sources.first?.url, "https://new.example.org/review")
+    }
+
+    func testDuplicateFetchedPagesAreSkipped() async throws {
+        let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
+        let duplicateText = String(
+            repeating: "The phone has an excellent camera, fast performance, and a bright display in our review. ",
+            count: 20
+        )
+        let search: ResearchService.SearchOperation = { _, _ in
+            [
+                SearchResult(title: "Phone review alpha", url: "https://alpha.example.com/phone", snippet: "Phone camera review."),
+                SearchResult(title: "Phone review beta", url: "https://beta.example.org/phone", snippet: "Phone battery review."),
+                SearchResult(title: "Phone review gamma", url: "https://gamma.example.net/phone", snippet: "Phone specs review.")
+            ]
+        }
+        let fetch: ResearchService.FetchOperation = { url, _ in
+            guard let parsed = URL(string: url) else { throw PageFetchError.invalidURL }
+            let text = url.contains("gamma")
+                ? "The gamma device stands out for its compact design, wireless charging, and low price."
+                : duplicateText
+            return FetchedPage(
+                title: parsed.host ?? "Phone",
+                url: parsed,
+                text: text,
+                contentType: "text/html",
+                truncated: false
+            )
+        }
+        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
+        let result = try await service.run(query: "phone review camera battery", maxSources: 3, now: fixedNow)
+        let urls = Set(result.sources.map(\.url))
+        XCTAssertFalse(urls.contains("https://alpha.example.com/phone") && urls.contains("https://beta.example.org/phone"))
+        XCTAssertTrue(urls.contains("https://gamma.example.net/phone"))
+    }
+
+    func testResearchCacheRespectsTTL() async {
+        let cache = ResearchCache()
+        let start = Date(timeIntervalSince1970: 1_000)
+        let result = SearchResult(title: "Result", url: "https://example.com", snippet: "Snippet")
+        await cache.storeSearch([result], for: "Swift news", maxResults: 5, now: start)
+        let hit = await cache.searchResults(for: "swift news", maxResults: 5, now: start.addingTimeInterval(60))
+        XCTAssertEqual(hit?.first?.url, "https://example.com")
+        let expired = await cache.searchResults(for: "swift news", maxResults: 5, now: start.addingTimeInterval(700))
+        XCTAssertNil(expired)
     }
 }

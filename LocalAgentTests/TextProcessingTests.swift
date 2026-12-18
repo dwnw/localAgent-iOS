@@ -65,6 +65,21 @@ final class TextProcessingTests: XCTestCase {
         XCTAssertFalse(extracted.text.contains("World · Sport"))
     }
 
+    func testExtractPublishedDateFromMetadata() {
+        let metaHTML = """
+        <html><head>
+        <meta property="article:published_time" content="2026-03-14T09:30:00Z">
+        </head><body><p>Story</p></body></html>
+        """
+        XCTAssertEqual(HTMLText.extractPublishedDate(from: metaHTML), "2026-03-14")
+
+        let jsonLD = """
+        <script type="application/ld+json">{"@type":"Article","datePublished":"2025-11-02T12:00:00Z"}</script>
+        """
+        XCTAssertEqual(HTMLText.extractPublishedDate(from: jsonLD), "2025-11-02")
+        XCTAssertNil(HTMLText.extractPublishedDate(from: "<html><body>No date</body></html>"))
+    }
+
     func testExtractReadableTextUsesMetaDescriptionForSparsePages() {
         let html = """
         <html><head><title>App shell</title>
