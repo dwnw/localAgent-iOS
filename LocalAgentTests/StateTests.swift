@@ -385,13 +385,13 @@ final class StateTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_797_600_000)
 
         let agentPrompt = settings.composedSystemPrompt(agentModeEnabled: true, memorySummary: nil, now: now)
-        XCTAssertTrue(agentPrompt.contains("web_search"))
-        XCTAssertTrue(agentPrompt.contains("fetch_url"))
+        XCTAssertTrue(agentPrompt.contains("deep_research"))
+        XCTAssertTrue(agentPrompt.contains("current_datetime"))
         XCTAssertTrue(agentPrompt.contains("Current date and time"))
         XCTAssertFalse(agentPrompt.contains("Memory of earlier conversation"))
 
         let chatPrompt = settings.composedSystemPrompt(agentModeEnabled: false, memorySummary: nil, now: now)
-        XCTAssertFalse(chatPrompt.contains("web_search"))
+        XCTAssertFalse(chatPrompt.contains("deep_research"))
         XCTAssertTrue(chatPrompt.contains("LocalAgent"))
 
         let withMemory = settings.composedSystemPrompt(agentModeEnabled: true, memorySummary: "- User likes Kyoto", now: now)
@@ -507,16 +507,15 @@ final class StateTests: XCTestCase {
     func testToolSchemasAreValidForRuntime() throws {
         let box = ToolConfigBox(config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: ""))
         let bus = ToolEventBus()
-        XCTAssertEqual(AgentToolbox.toolNames.count, 3)
+        XCTAssertEqual(AgentToolbox.toolNames.count, 2)
         let json = try AgentToolbox.validatedSchemaJSON(configBox: box, bus: bus)
-        XCTAssertTrue(json.contains("\"web_search\""))
-        XCTAssertTrue(json.contains("\"fetch_url\""))
+        XCTAssertTrue(json.contains("\"deep_research\""))
         XCTAssertTrue(json.contains("\"current_datetime\""))
         XCTAssertTrue(json.contains("\"type\":\"function\""))
         // Validate the JSON is well-formed.
         let data = try XCTUnwrap(json.data(using: .utf8))
         let parsed = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-        XCTAssertEqual(parsed?.count, 3)
+        XCTAssertEqual(parsed?.count, 2)
     }
 
     @MainActor

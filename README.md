@@ -9,9 +9,9 @@ No account, no API proxy, no cloud inference. Only search queries and page reque
 ## What it does
 
 - **Local models, downloaded in-app** — one entry each for Gemma 4 E2B, Gemma 4 E4B, Qwen3 0.6B and Qwen3 1.7B as public, ungated `.litertlm` bundles from `litert-community` on Hugging Face. Gemma 4 uses the GPU-optimised bundles so a single download supports every context size from 1K to 128K. You can also import any compatible `.litertlm` file from Files.
-- **Real agent tools** — `web_search`, `fetch_url` and `current_datetime` are native LiteRT-LM tools. The model decides when to call them; LocalAgent executes them, streams the activity to the UI, and feeds results back to the model in a loop.
+- **Real agent tools** — `deep_research` and `current_datetime` are native LiteRT-LM tools. `deep_research` deterministically expands questions (including comparisons), searches multiple queries in parallel, fetches several independent pages, and returns a compact structured evidence packet with numbered sources; the model then synthesizes a cited answer.
 - **Web search out of the box** — keyless DuckDuckGo HTML search by default, plus optional Brave Search and Tavily API providers in Settings.
-- **Readable page fetch** — downloads public pages, strips scripts/styles/navigation, extracts the main article text, and blocks localhost/private-network URLs.
+- **Readable page fetch** — downloads public pages concurrently, strips scripts/styles/navigation, extracts the main article text, selects relevant evidence passages, and blocks localhost/private-network URLs.
 - **Long context** — context window picker up to the bundle maximum. Standard Gemma 4 and Qwen3 mobile bundles support 32K tokens; the dedicated **Gemma 4 128K GPU editions** advertise up to 128K tokens and unlock 64K/128K choices when the runtime reports that limit. Start modest and raise it as needed. A live token meter shows how much of the KV cache is used.
 - **Context compaction** — when a chat starts filling the window, LocalAgent can condense earlier turns into a structured memory note (chunked, with map-reduce merging) and continue in the same chat. The full transcript stays visible; the native context is rebuilt from the memory note.
 - **Thinking mode** — exposes Gemma 4 / Qwen3 reasoning as a quiet, collapsible "Thought process" row above the answer, with a configurable thinking budget.
@@ -86,7 +86,7 @@ The IPA is unsigned, so install it with a sideloading tool such as AltStore, Sid
 1. Tap the **menu** (top-left) → **Models** and download a model. Gemma 4 E2B is the default recommendation. You can also import any `.litertlm` file downloaded from Hugging Face via **Import from Files**. Each model row links to its settings page and Hugging Face page.
 2. Tap the **gear next to New chat** to open settings for the current model, or tap a model row / its gear in Models. Drag the context slider to any size in 1K steps up to 128K for Gemma 4, and change backend, MTP, thinking, response length and sampling for that model only. Model reloads when you let go of the context slider (or change backend/MTP) if it is active.
 3. Return to **Chat** (back button). The selected model loads automatically on the first message (or tap **Load**).
-4. Ask something that needs live information. The model calls `web_search`, optionally `fetch_url`, and then streams a cited answer. Tap any compact tool step to see exactly what it searched and read.
+4. Ask something that needs live information. The model calls `deep_research`, which searches multiple sources and reads several pages, then streams a cited answer. Tap any compact tool step to see the queries, sources and evidence.
 5. Watch the context indicator above the composer. At 50% a **Compact** button appears; you can also compact from a context-full notice. Compaction summarizes older turns into memory, keeps the transcript visible, and lets the chat continue.
 6. Use **menu → Settings → Agent** to switch search provider, enter an API key, test the provider, or customize the system prompt. **General** holds auto-load, theme and haptics.
 
@@ -156,8 +156,8 @@ The native KV cache is fixed at engine load (`maxNumTokens`). LocalAgent never s
 ## Privacy
 
 - Prompts, chat history and reasoning are processed and stored on-device only.
-- Search queries are sent only to the selected search provider when the model calls `web_search`.
-- Page URLs are fetched directly from the device when the model calls `fetch_url`; localhost, link-local and private-network targets are blocked. Public HTTP and HTTPS pages can be read, which is why App Transport Security allows arbitrary loads for this read-only fetcher.
+- Search queries are sent only to the selected search provider when the model calls `deep_research`.
+- Page URLs found by `deep_research` are fetched directly from the device; localhost, link-local and private-network targets are blocked. Public HTTP and HTTPS pages can be read, which is why App Transport Security allows arbitrary loads for this read-only fetcher.
 - Downloads come from Hugging Face (`litert-community` repositories).
 - Chat transcripts are stored in Application Support on-device. Downloaded models are excluded from backups.
 

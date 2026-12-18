@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Search results
 
-struct SearchResult: Codable, Hashable {
+struct SearchResult: Codable, Hashable, Sendable {
     let title: String
     let url: String
     let snippet: String
@@ -348,7 +348,7 @@ enum URLSafety {
 
 // MARK: - Page fetching
 
-struct FetchedPage: Equatable {
+struct FetchedPage: Equatable, Sendable {
     let title: String
     let url: URL
     let text: String
