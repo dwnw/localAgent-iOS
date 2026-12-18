@@ -51,7 +51,9 @@ struct LocalModel: Identifiable, Hashable, Codable, Sendable {
     let supportsTools: Bool
     let isRecommended: Bool
 
-    var isImported: Bool { downloadURL == nil }
+    /// Imported models (from Files or a Hugging Face link) use the custom
+    /// family and are stored flat in the Imported directory.
+    var isImported: Bool { family == .custom }
     /// The GPU-optimised Gemma 4 exports run on LiteRT-LM's GPU engine with a
     /// 128K context window and cannot fall back to CPU.
     var isGPUOnly: Bool { fileName.lowercased().contains("-gpu") }

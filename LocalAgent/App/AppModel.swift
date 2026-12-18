@@ -12,7 +12,6 @@ struct AppAlert: Identifiable {
 }
 
 enum AppRoute: Hashable {
-    case chats
     case models
     case settings
 }
@@ -80,6 +79,8 @@ final class AppModel {
     /// Navigation path for the root NavigationStack. The chat is the root;
     /// Models and Settings are pushed on top of it.
     var route: [AppRoute] = []
+    /// Right-side slide-over with previous chats and quick actions.
+    var isChatsOpen: Bool = false
     var alert: AppAlert?
     var isGenerating: Bool = false
     var isCompacting: Bool = false
@@ -205,18 +206,22 @@ final class AppModel {
     // MARK: Navigation
 
     func openChats() {
-        if route.last != .chats {
-            route.append(.chats)
-        }
+        isChatsOpen = true
+    }
+
+    func closeChats() {
+        isChatsOpen = false
     }
 
     func openModels() {
+        isChatsOpen = false
         if route.last != .models {
             route.append(.models)
         }
     }
 
     func openSettings() {
+        isChatsOpen = false
         if route.last != .settings {
             route.append(.settings)
         }
@@ -369,6 +374,16 @@ final class AppModel {
         }
     }
 
+    func resolveHuggingFaceLink(_ link: String) async throws -> HuggingFaceResolvedLink {
+        try await modelManager.resolveHuggingFaceLink(link)
+    }
+
+    @discardableResult
+    func beginHuggingFaceImport(resolved: HuggingFaceResolvedLink, file: HuggingFaceModelFile) throws -> LocalModel {
+        guard !isBusy else { throw ModelImportError.busy }
+        return try modelManager.beginHuggingFaceImport(from: resolved, file: file)
+    }
+
     // MARK: Chats
 
     func newChat() {
@@ -378,10 +393,12 @@ final class AppModel {
         }
         let existing = chatStore.currentChat
         if existing?.messages.isEmpty == true {
+            isChatsOpen = false
             route = []
             return
         }
         chatStore.createNewChat()
+        isChatsOpen = false
         route = []
         scheduleEngineReset()
     }
@@ -391,6 +408,7 @@ final class AppModel {
             alert = AppAlert(title: "Busy right now", message: "Stop the current response before switching chats.")
             return
         }
+        isChatsOpen = false
         guard id != chatStore.currentChatID else {
             route = []
             return

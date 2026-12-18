@@ -106,8 +106,15 @@ enum ModelStorage {
     /// file is removed by the system.
     static func installDownloadedFile(location: URL, modelID: String, fileName: String) -> InstallResult {
         let fm = FileManager.default
-        let directory = catalogDirectory(for: modelID)
-        let destination = directory.appendingPathComponent(fileName, isDirectory: false)
+        let directory: URL
+        let destination: URL
+        if modelID.hasPrefix("imported-") {
+            directory = importedDirectory
+            destination = directory.appendingPathComponent("\(modelID).litertlm", isDirectory: false)
+        } else {
+            directory = catalogDirectory(for: modelID)
+            destination = directory.appendingPathComponent(fileName, isDirectory: false)
+        }
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
             if fm.fileExists(atPath: destination.path) {

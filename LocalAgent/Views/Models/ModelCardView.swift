@@ -271,6 +271,9 @@ struct ModelRowView: View {
                 Text("\(Int(progress.fraction * 100))%")
                     .font(.system(size: 13, weight: .medium).monospacedDigit())
                     .foregroundStyle(Theme.secondaryLabel)
+            case .preparing:
+                ProgressView()
+                    .controlSize(.small)
             case .paused, .failed:
                 EmptyView()
             }
@@ -310,6 +313,18 @@ struct ModelRowView: View {
                     .foregroundStyle(Theme.secondaryLabel)
                     .buttonStyle(.plain)
                 }
+            }
+            .padding(.top, 2)
+
+        case .preparing:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Theme.secondaryLabel)
+                Text("Inspecting model bundle…")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.secondaryLabel)
+                Spacer(minLength: 0)
             }
             .padding(.top, 2)
 

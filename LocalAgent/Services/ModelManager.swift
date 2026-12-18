@@ -7,6 +7,7 @@ import LiteRTLM
 enum DownloadPhase: Equatable {
     case downloading
     case paused(String?)
+    case preparing
     case failed(String)
 }
 
@@ -32,6 +33,7 @@ enum ModelImportError: LocalizedError {
     case notAnLLM
     case invalidBundle(String)
     case diskCopyFailed(String)
+    case busy
 
     var errorDescription: String? {
         switch self {
@@ -43,6 +45,8 @@ enum ModelImportError: LocalizedError {
             return "LocalAgent couldn't read this model file. \(details)"
         case .diskCopyFailed(let details):
             return "Couldn't copy the model into LocalAgent's storage. \(details)"
+        case .busy:
+            return "Stop the current response before importing a model."
         }
     }
 }
@@ -86,6 +90,7 @@ final class ModelManager {
     var progress: [String: DownloadProgress] = [:]
     var importedModels: [LocalModel] = []
     var isImporting: Bool = false
+    var preparingModelIDs: Set<String> = []
 
     @ObservationIgnored private let downloadDelegate = ModelDownloadDelegate()
     @ObservationIgnored private var session: URLSession?
@@ -187,6 +192,7 @@ final class ModelManager {
     }
 
     func isDownloaded(_ model: LocalModel) -> Bool {
+        if preparingModelIDs.contains(model.id) { return false }
         let url = localFileURL(for: model)
         guard FileManager.default.fileExists(atPath: url.path) else { return false }
         guard model.sizeBytes > 0 else { return true }
@@ -217,6 +223,7 @@ final class ModelManager {
 
     func startDownload(_ model: LocalModel) {
         guard let url = model.downloadURL else { return }
+        guard !preparingModelIDs.contains(model.id) else { return }
         guard !isDownloaded(model) else {
             progress[model.id] = nil
             return
@@ -312,6 +319,16 @@ final class ModelManager {
         lastSampleBytes[id] = nil
         attemptResumed[id] = nil
         ModelStorage.clearResumeData(for: id)
+        // Cancelling a Hugging Face import before it finishes removes the
+        // placeholder row. Downloaded imports keep their local file and are
+        // removed only through Delete.
+        if model.isImported {
+            let path = localFileURL(for: model).path
+            if !FileManager.default.fileExists(atPath: path) {
+                importedModels.removeAll { $0.id == id }
+                saveImportedModels()
+            }
+        }
     }
 
     /// Deletes the downloaded bytes (catalog or imported) and any resume data.
@@ -361,6 +378,7 @@ final class ModelManager {
     }
 
     private func handleInstall(modelID: String, fileName: String, taskID: Int, result: ModelStorage.InstallResult) {
+        let isImportedDownload = modelID.hasPrefix("imported-")
         guard activeTaskIDs[modelID] == taskID else {
             // The download was paused or cancelled while the final file was being
             // moved. If it was only paused and the bytes are complete, keep them;
@@ -369,7 +387,11 @@ final class ModelManager {
                 let expected = expectedSizes[modelID] ?? 0
                 let actual = ModelStorage.fileSize(at: url) ?? 0
                 if let current = progress[modelID], case .paused = current.phase, expected > 0, actual == expected {
-                    progress[modelID] = nil
+                    if isImportedDownload {
+                        beginFinalizingImportedDownload(modelID: modelID, actualBytes: actual, expectedBytes: expected)
+                    } else {
+                        progress[modelID] = nil
+                    }
                     resumeData[modelID] = nil
                     ModelStorage.clearResumeData(for: modelID)
                 } else {
@@ -396,11 +418,28 @@ final class ModelManager {
                     message: "The download was incomplete (\(ModelFormat.bytes(actual)) of \(ModelFormat.bytes(expected))). Tap Retry to download it again."
                 )
             } else {
-                progress[modelID] = nil
                 resumeData[modelID] = nil
                 attemptResumed[modelID] = nil
                 ModelStorage.clearResumeData(for: modelID)
+                if isImportedDownload {
+                    beginFinalizingImportedDownload(modelID: modelID, actualBytes: actual, expectedBytes: expected)
+                } else {
+                    progress[modelID] = nil
+                }
             }
+        }
+    }
+
+    private func beginFinalizingImportedDownload(modelID: String, actualBytes: Int64, expectedBytes: Int64) {
+        preparingModelIDs.insert(modelID)
+        progress[modelID] = DownloadProgress(
+            phase: .preparing,
+            bytesDownloaded: actualBytes,
+            totalBytes: max(actualBytes, expectedBytes),
+            bytesPerSecond: 0
+        )
+        Task { @MainActor [weak self] in
+            await self?.finalizeImportedDownload(modelID: modelID)
         }
     }
 
@@ -473,6 +512,48 @@ final class ModelManager {
 
     // MARK: Importing local .litertlm files
 
+    struct BundleInspection: Sendable {
+        let sizeBytes: Int64
+        let maxContextTokens: Int
+        let defaultContextTokens: Int
+        let supportsThinking: Bool
+        let supportsTools: Bool
+    }
+
+    nonisolated static func inspectBundle(at url: URL) throws -> BundleInspection {
+        let maxContextCap = 131_072
+        do {
+            let info = try ModelInfo(throwingModelPath: url.path)
+            guard info.isLlmModel() else { throw ModelImportError.notAnLLM }
+            let llm = info.llm
+            let size = ModelStorage.fileSize(at: url) ?? 0
+            let reportedMax = info.maxContextTokens()
+            let maxContext = reportedMax > 0 ? min(reportedMax, maxContextCap) : 8192
+            let safeMax = max(1024, maxContext)
+            let defaultContext = min(8192, safeMax)
+            let tools = llm?.supportsFunctionCalling() ?? false
+            let thinking = llm?.supportsThinking() ?? false
+            return BundleInspection(
+                sizeBytes: size,
+                maxContextTokens: safeMax,
+                defaultContextTokens: defaultContext,
+                supportsThinking: thinking,
+                supportsTools: tools
+            )
+        } catch let error as ModelImportError {
+            throw error
+        } catch {
+            throw ModelImportError.invalidBundle(error.localizedDescription.truncated(to: 220))
+        }
+    }
+
+    nonisolated static func ramClass(forSizeBytes sizeBytes: Int64) -> (min: Int, recommended: Int) {
+        let gigabytes = Double(sizeBytes) / 1_000_000_000.0
+        if gigabytes >= 4 { return (8, 12) }
+        if gigabytes >= 1 { return (6, 8) }
+        return (4, 6)
+    }
+
     func importModel(from sourceURL: URL) async throws -> LocalModel {
         isImporting = true
         defer { isImporting = false }
@@ -488,7 +569,6 @@ final class ModelManager {
 
         let id = "imported-" + UUID().uuidString.prefix(8).lowercased()
         let destination = ModelStorage.importedDirectory.appendingPathComponent("\(id).litertlm", isDirectory: false)
-        let maxContextCap = 131_072
         let originalBaseName = (originalName as NSString).deletingPathExtension
 
         let model: LocalModel
@@ -506,19 +586,11 @@ final class ModelManager {
                 }
 
                 do {
-                    let info = try ModelInfo(throwingModelPath: destination.path)
-                    guard info.isLlmModel() else { throw ModelImportError.notAnLLM }
-                    let llm = info.llm
-                    let size = ModelStorage.fileSize(at: destination) ?? 0
-                    let reportedMax = info.maxContextTokens()
-                    let maxContext = reportedMax > 0 ? min(reportedMax, maxContextCap) : 8192
-                    let safeMax = max(1024, maxContext)
-                    let defaultContext = min(8192, safeMax)
+                    let inspection = try ModelManager.inspectBundle(at: destination)
                     let baseName = originalBaseName.trimmingCharacters(in: .whitespacesAndNewlines)
                     let name = baseName.isEmpty ? "Imported model" : String(baseName.prefix(40))
-                    let tools = llm?.supportsFunctionCalling() ?? false
-                    let thinking = llm?.supportsThinking() ?? false
-                    let details = "A local .litertlm bundle imported from Files. Metadata reports \(ModelFormat.context(safeMax)) max context, tool calling \(tools ? "available" : "not advertised") and thinking \(thinking ? "available" : "not advertised")."
+                    let details = "A local .litertlm bundle imported from Files. Metadata reports \(ModelFormat.context(inspection.maxContextTokens)) max context, tool calling \(inspection.supportsTools ? "available" : "not advertised") and thinking \(inspection.supportsThinking ? "available" : "not advertised")."
+                    let ram = ModelManager.ramClass(forSizeBytes: inspection.sizeBytes)
                     return LocalModel(
                         id: id,
                         name: name,
@@ -529,21 +601,18 @@ final class ModelManager {
                         repo: "",
                         fileName: "\(id).litertlm",
                         downloadURL: nil,
-                        sizeBytes: size,
-                        minRAMGB: 4,
-                        recommendedRAMGB: 6,
-                        defaultContextTokens: defaultContext,
-                        maxContextTokens: safeMax,
-                        supportsThinking: thinking,
-                        supportsTools: tools,
+                        sizeBytes: inspection.sizeBytes,
+                        minRAMGB: ram.min,
+                        recommendedRAMGB: ram.recommended,
+                        defaultContextTokens: inspection.defaultContextTokens,
+                        maxContextTokens: inspection.maxContextTokens,
+                        supportsThinking: inspection.supportsThinking,
+                        supportsTools: inspection.supportsTools,
                         isRecommended: false
                     )
-                } catch let error as ModelImportError {
-                    ModelStorage.deleteFile(at: destination)
-                    throw error
                 } catch {
                     ModelStorage.deleteFile(at: destination)
-                    throw ModelImportError.invalidBundle(error.localizedDescription.truncated(to: 220))
+                    throw error
                 }
             }.value
         } catch {
@@ -555,6 +624,119 @@ final class ModelManager {
         return model
     }
 
+    // MARK: Importing from a Hugging Face link
+
+    /// Resolves a Hugging Face model page or direct `.litertlm` link into the
+    /// model file(s) it contains. Network work happens off the main actor.
+    func resolveHuggingFaceLink(_ raw: String) async throws -> HuggingFaceResolvedLink {
+        try await HuggingFaceLink.resolve(raw)
+    }
+
+    /// Creates an imported-model row and starts the download. Once complete,
+    /// the bundle is inspected on a background task and the row is finalized
+    /// with its real context window and capability metadata.
+    func beginHuggingFaceImport(from resolved: HuggingFaceResolvedLink, file: HuggingFaceModelFile) throws -> LocalModel {
+        if let existing = importedModels.first(where: {
+            $0.repo == resolved.repoID && $0.fileName == file.fileName
+        }) {
+            if !isDownloaded(existing) {
+                startDownload(existing)
+            }
+            return existing
+        }
+
+        let id = "imported-" + UUID().uuidString.prefix(8).lowercased()
+        let name = file.displayName
+        let ram = Self.ramClass(forSizeBytes: file.sizeBytes)
+        let model = LocalModel(
+            id: id,
+            name: name,
+            shortName: name,
+            family: .custom,
+            tagline: "Imported from Hugging Face",
+            details: "A .litertlm bundle from huggingface.co/\(resolved.repoID). LocalAgent reads its context length, memory needs, tool support and thinking support automatically once the download finishes.",
+            repo: resolved.repoID,
+            fileName: file.fileName,
+            downloadURL: file.downloadURL,
+            sizeBytes: file.sizeBytes,
+            minRAMGB: ram.min,
+            recommendedRAMGB: ram.recommended,
+            defaultContextTokens: 8192,
+            maxContextTokens: 8192,
+            supportsThinking: false,
+            supportsTools: false,
+            isRecommended: false
+        )
+        importedModels.append(model)
+        saveImportedModels()
+        startDownload(model)
+        return model
+    }
+
+    private func finalizeImportedDownload(modelID: String) async {
+        let importURL = ModelStorage.importedDirectory.appendingPathComponent("\(modelID).litertlm", isDirectory: false)
+        guard let index = importedModels.firstIndex(where: { $0.id == modelID }) else {
+            ModelStorage.deleteFile(at: importURL)
+            preparingModelIDs.remove(modelID)
+            progress[modelID] = nil
+            return
+        }
+        let placeholder = importedModels[index]
+
+        let inspection: BundleInspection
+        do {
+            inspection = try await Task.detached(priority: .userInitiated) {
+                try ModelManager.inspectBundle(at: importURL)
+            }.value
+        } catch {
+            guard importedModels.contains(where: { $0.id == modelID }) else {
+                ModelStorage.deleteFile(at: importURL)
+                preparingModelIDs.remove(modelID)
+                progress[modelID] = nil
+                return
+            }
+            ModelStorage.deleteFile(at: importURL)
+            preparingModelIDs.remove(modelID)
+            let reason = (error as? ModelImportError)?.localizedDescription ?? error.localizedDescription
+            setFailure(modelID: modelID, message: "Couldn't read this model bundle. \(reason) Tap Retry to download it again.")
+            return
+        }
+
+        guard let currentIndex = importedModels.firstIndex(where: { $0.id == modelID }) else {
+            ModelStorage.deleteFile(at: importURL)
+            preparingModelIDs.remove(modelID)
+            progress[modelID] = nil
+            return
+        }
+
+        let source = placeholder.repo.isEmpty ? "Hugging Face" : "huggingface.co/\(placeholder.repo)"
+        let details = "A local .litertlm bundle imported from \(source). Metadata reports \(ModelFormat.context(inspection.maxContextTokens)) max context, tool calling \(inspection.supportsTools ? "available" : "not advertised") and thinking \(inspection.supportsThinking ? "available" : "not advertised")."
+        let ram = Self.ramClass(forSizeBytes: inspection.sizeBytes)
+        let updated = LocalModel(
+            id: placeholder.id,
+            name: placeholder.name,
+            shortName: placeholder.shortName,
+            family: .custom,
+            tagline: placeholder.tagline,
+            details: details,
+            repo: placeholder.repo,
+            fileName: placeholder.fileName,
+            downloadURL: placeholder.downloadURL,
+            sizeBytes: inspection.sizeBytes,
+            minRAMGB: ram.min,
+            recommendedRAMGB: ram.recommended,
+            defaultContextTokens: inspection.defaultContextTokens,
+            maxContextTokens: inspection.maxContextTokens,
+            supportsThinking: inspection.supportsThinking,
+            supportsTools: inspection.supportsTools,
+            isRecommended: false
+        )
+        importedModels[currentIndex] = updated
+        preparingModelIDs.remove(modelID)
+        progress[modelID] = nil
+        saveImportedModels()
+    }
+
     private func loadImportedModels() {
         guard let data = try? Data(contentsOf: ModelStorage.importedModelsIndexURL),
               let decoded = try? JSONDecoder().decode([LocalModel].self, from: data) else {
@@ -562,7 +744,9 @@ final class ModelManager {
             return
         }
         importedModels = decoded.filter { model in
-            model.downloadURL == nil && FileManager.default.fileExists(atPath: localFileURL(for: model).path)
+            // Only keep imports whose bundle file is still on disk. In-flight
+            // Hugging Face downloads are started from the Models screen.
+            FileManager.default.fileExists(atPath: localFileURL(for: model).path)
         }
     }
 

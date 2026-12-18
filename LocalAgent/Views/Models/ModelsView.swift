@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct ModelsView: View {
     @Environment(AppModel.self) private var app
     @State private var showImporter = false
+    @State private var showHuggingFaceImporter = false
 
     private var litertlmType: UTType {
         UTType(filenameExtension: "litertlm") ?? .data
@@ -32,6 +33,29 @@ struct ModelsView: View {
 
             Section {
                 Button {
+                    showHuggingFaceImporter = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "link")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Import from Hugging Face")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(Theme.label)
+                            Text("Paste a model or .litertlm file link")
+                                .font(.caption)
+                                .foregroundStyle(Theme.secondaryLabel)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .disabled(app.modelManager.isImporting || app.isBusy)
+
+                Button {
                     showImporter = true
                 } label: {
                     HStack(spacing: 12) {
@@ -43,7 +67,7 @@ struct ModelsView: View {
                             Text(app.modelManager.isImporting ? "Importing…" : "Import from Files")
                                 .font(.system(size: 16, weight: .medium))
                                 .foregroundStyle(Theme.label)
-                            Text("Add a .litertlm model")
+                            Text("Add a .litertlm model from Files")
                                 .font(.caption)
                                 .foregroundStyle(Theme.secondaryLabel)
                         }
@@ -58,11 +82,15 @@ struct ModelsView: View {
             } header: {
                 Text("Import")
             } footer: {
-                Text("Download any .litertlm file from Hugging Face to Files, then import it here. LocalAgent reads its context length, memory needs, tool support and thinking support automatically.")
+                Text("Paste a Hugging Face model page or direct .litertlm link, or download a .litertlm file to Files and import it here. LocalAgent reads its context length, memory needs, tool support and thinking support automatically.")
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Models")
+        .sheet(isPresented: $showHuggingFaceImporter) {
+            HuggingFaceImportSheet()
+                .environment(app)
+        }
         .fileImporter(
             isPresented: $showImporter,
             allowedContentTypes: [litertlmType],

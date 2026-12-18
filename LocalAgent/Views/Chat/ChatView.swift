@@ -20,6 +20,7 @@ struct ChatView: View {
     @State private var composerText = ""
     @State private var activeSheet: ChatSheet?
     @State private var isNearBottom = true
+    @State private var autoFollow = true
     @State private var forceScroll = false
     @State private var userDragged = false
     @State private var scrollNudge = 0
@@ -28,19 +29,61 @@ struct ChatView: View {
     private let bottomID = "chat-bottom-anchor"
 
     var body: some View {
-        ZStack {
-            Theme.background.ignoresSafeArea()
-            VStack(spacing: 0) {
-                topBar
-                Rectangle()
-                    .fill(Theme.separator.opacity(0.45))
-                    .frame(height: 0.5)
-                content
+        GeometryReader { geometry in
+            ZStack(alignment: .trailing) {
+                chatLayer
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        composer
+                    }
+
+                if app.isChatsOpen {
+                    Color.black.opacity(0.28)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            app.closeChats()
+                        }
+                        .transition(.opacity)
+                        .zIndex(1)
+
+                    HistoryView()
+                        .environment(app)
+                        .frame(width: drawerWidth(for: geometry.size.width))
+                        .frame(maxHeight: .infinity)
+                        .background(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: 16,
+                                bottomLeadingRadius: 16,
+                                style: .continuous
+                            )
+                            .fill(Theme.background)
+                        )
+                        .clipShape(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: 16,
+                                bottomLeadingRadius: 16,
+                                style: .continuous
+                            )
+                        )
+                        .shadow(color: Color.black.opacity(0.16), radius: 14, x: -4, y: 0)
+                        .transition(.move(edge: .trailing))
+                        .zIndex(2)
+                }
             }
+            .animation(.easeOut(duration: 0.22), value: app.isChatsOpen)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 18)
+                    .onEnded { value in
+                        guard !app.isChatsOpen else { return }
+                        let horizontal = abs(value.translation.width) > abs(value.translation.height)
+                        guard horizontal,
+                              value.startLocation.x > geometry.size.width - 28,
+                              value.translation.width < -50 else { return }
+                        app.openChats()
+                    }
+            )
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            composer
-        }
+        .background(Theme.background.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -54,6 +97,7 @@ struct ChatView: View {
         }
         .onChange(of: app.chatStore.currentChatID) { _, _ in
             isNearBottom = true
+            autoFollow = true
             forceScroll = true
             userDragged = false
             composerText = ""
@@ -62,6 +106,7 @@ struct ChatView: View {
         .onChange(of: app.isGenerating) { _, generating in
             if generating {
                 forceScroll = true
+                autoFollow = true
                 isNearBottom = true
                 userDragged = false
                 scrollNudge &+= 1
@@ -70,9 +115,27 @@ struct ChatView: View {
         .onChange(of: app.isCompacting) { _, compacting in
             if compacting {
                 forceScroll = true
+                autoFollow = true
                 isNearBottom = true
                 userDragged = false
                 scrollNudge &+= 1
+            }
+        }
+    }
+
+    private func drawerWidth(for totalWidth: CGFloat) -> CGFloat {
+        min(max(280, totalWidth * 0.84), 360)
+    }
+
+    private var chatLayer: some View {
+        ZStack {
+            Theme.background.ignoresSafeArea()
+            VStack(spacing: 0) {
+                topBar
+                Rectangle()
+                    .fill(Theme.separator.opacity(0.45))
+                    .frame(height: 0.5)
+                content
             }
         }
     }
@@ -203,24 +266,37 @@ struct ChatView: View {
                 .defaultScrollAnchor(.bottom)
                 .scrollDismissesKeyboard(.interactively)
                 .simultaneousGesture(
-                    DragGesture(minimumDistance: 8).onChanged { value in
-                        if !userDragged,
-                           abs(value.translation.height) > abs(value.translation.width),
-                           abs(value.translation.height) > 6 {
-                            userDragged = true
+                    DragGesture(minimumDistance: 8)
+                        .onChanged { value in
+                            guard abs(value.translation.height) > abs(value.translation.width),
+                                  abs(value.translation.height) > 6 else { return }
+                            // Any manual scroll immediately pauses streaming
+                            // auto-follow so the transcript never fights the finger.
+                            if !userDragged {
+                                userDragged = true
+                                autoFollow = false
+                                forceScroll = false
+                            }
                         }
-                    }
+                        .onEnded { value in
+                            guard abs(value.translation.height) > abs(value.translation.width) else { return }
+                            userDragged = false
+                            if isNearBottom {
+                                autoFollow = true
+                            }
+                        }
                 )
                 .onPreferenceChange(BottomAnchorKey.self) { bottomY in
                     let near = bottomY <= geometry.size.height + 110
                     if near {
                         if !isNearBottom { isNearBottom = true }
-                        if userDragged { userDragged = false }
+                        if !userDragged { autoFollow = true }
                     } else if !app.isBusy || userDragged {
                         // While the model is generating, growing content also moves
                         // this anchor. Only a user drag should pause auto-follow.
                         if isNearBottom { isNearBottom = false }
-                        if !userDragged { forceScroll = false }
+                        autoFollow = false
+                        forceScroll = false
                     }
                 }
                 .onChange(of: app.scrollTick) { _, _ in
@@ -233,6 +309,7 @@ struct ChatView: View {
                     if !isNearBottom {
                         Button {
                             isNearBottom = true
+                            autoFollow = true
                             forceScroll = false
                             userDragged = false
                             withAnimation(.easeOut(duration: 0.2)) {
@@ -258,7 +335,7 @@ struct ChatView: View {
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        guard forceScroll || isNearBottom else { return }
+        guard !userDragged, autoFollow || forceScroll else { return }
         proxy.scrollTo(bottomID, anchor: .bottom)
         forceScroll = false
     }
@@ -425,6 +502,7 @@ struct ChatView: View {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !app.isBusy else { return false }
         forceScroll = true
+        autoFollow = true
         isNearBottom = true
         userDragged = false
         let sent = app.sendMessage(text)
