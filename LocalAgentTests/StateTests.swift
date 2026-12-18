@@ -183,7 +183,8 @@ final class StateTests: XCTestCase {
         // The other model keeps its own values.
         XCTAssertEqual(restored.settings(for: e2b).contextTokens, 32_768)
         XCTAssertEqual(restored.settings(for: e2b).topP, 0.8, accuracy: 0.0001)
-        XCTAssertEqual(restored.settings(for: e2b).temperature, 0.7, accuracy: 0.0001)
+        XCTAssertEqual(restored.settings(for: e2b).temperature, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(restored.settings(for: e2b).topK, 64)
         XCTAssertTrue(restored.settings(for: e2b).thinkingEnabled)
         XCTAssertEqual(restored.settings(for: e2b).backendPreference, .auto)
         XCTAssertFalse(restored.agentModeEnabled)
@@ -197,6 +198,73 @@ final class StateTests: XCTestCase {
         XCTAssertTrue(restored.settings(for: qwen).thinkingEnabled)
         XCTAssertTrue(restored.agentModeEnabled)
         XCTAssertEqual(restored.searchProvider, .duckDuckGo)
+        XCTAssertEqual(restored.settings(for: e2b).temperature, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(restored.settings(for: e2b).topK, 64)
+    }
+
+    @MainActor
+    func testOldGemmaSamplingDefaultsMigrateOnce() {
+        let suiteName = "LocalAgentTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let e2b = ModelCatalog.model(withID: "gemma-4-e2b")!
+        let qwen = ModelCatalog.model(withID: "qwen3-0.6b")!
+        let oldGemma = PerModelSettings(
+            backendPreference: .auto,
+            contextTokens: 16_384,
+            speculativeDecodingEnabled: true,
+            thinkingEnabled: true,
+            thinkingBudget: 1024,
+            maxOutputTokens: 2048,
+            temperature: 0.7,
+            topP: 0.95,
+            topK: 40
+        )
+        let customizedGemma = PerModelSettings(
+            backendPreference: .auto,
+            contextTokens: 8_192,
+            speculativeDecodingEnabled: true,
+            thinkingEnabled: true,
+            thinkingBudget: 1024,
+            maxOutputTokens: 2048,
+            temperature: 0.4,
+            topP: 0.95,
+            topK: 40
+        )
+        func jsonObject<T: Encodable>(_ value: T) -> Any {
+            let encoded = try! JSONEncoder().encode(value)
+            return try! JSONSerialization.jsonObject(with: encoded)
+        }
+        let stored: [String: Any] = [
+            "selectedModelID": "gemma-4-e2b",
+            "autoLoadModel": true,
+            "agentModeEnabled": true,
+            "searchProvider": "duckDuckGo",
+            "braveAPIKey": "",
+            "tavilyAPIKey": "",
+            "customSystemPrompt": "",
+            "appearance": "system",
+            "hapticsEnabled": true,
+            "modelSettings": [
+                "gemma-4-e2b": jsonObject(oldGemma),
+                "gemma-4-e4b": jsonObject(customizedGemma)
+            ]
+        ]
+        let data = try! JSONSerialization.data(withJSONObject: stored)
+        defaults.set(data, forKey: "localagent.settings.v1")
+
+        let store = SettingsStore(defaults: defaults)
+        // Untouched old defaults move to Gemma's recommended sampler.
+        XCTAssertEqual(store.settings(for: e2b).temperature, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(store.settings(for: e2b).topK, 64)
+        // Custom sampling choices are left alone.
+        let e4b = ModelCatalog.model(withID: "gemma-4-e4b")!
+        XCTAssertEqual(store.settings(for: e4b).temperature, 0.4, accuracy: 0.0001)
+        XCTAssertEqual(store.settings(for: e4b).topK, 40)
+        // Other model families keep their defaults.
+        XCTAssertEqual(store.settings(for: qwen).temperature, 0.7, accuracy: 0.0001)
+        XCTAssertEqual(store.settings(for: qwen).topK, 40)
     }
 
     @MainActor

@@ -65,6 +65,24 @@ final class SearchTests: XCTestCase {
         XCTAssertTrue(AppOpenAPITool.parseArguments("not json").isEmpty)
     }
 
+    func testToolPayloadsAreStructuredAndSanitized() {
+        let search = AgentToolPayload.results([
+            ["number": "1", "title": "Result", "url": "https://example.com", "snippet": "Snippet"]
+        ])
+        let rows = search.rawValue as? [Any]
+        let first = rows?.first as? [String: Any]
+        XCTAssertEqual(first?["number"] as? String, "1")
+        XCTAssertEqual(first?["url"] as? String, "https://example.com")
+
+        let fetched = AgentToolPayload.object([
+            "title": "Page",
+            "content": "Safe <|tool_response|> text"
+        ])
+        let object = fetched.rawValue as? [String: Any]
+        XCTAssertEqual(object?["content"] as? String, "Safe  text")
+        XCTAssertEqual(fetched.previewText, "Safe  text")
+    }
+
     @MainActor
     func testCompactionChunking() {
         let lines = (1...60).map { "Line \($0): " + String(repeating: "word ", count: 12) }

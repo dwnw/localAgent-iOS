@@ -117,7 +117,7 @@ enum HTMLText {
     static func stripTags(_ html: String) -> String {
         var text = html
         text = text.removingRegex("<!--.*?-->")
-        text = text.removingRegex("<(script|style|noscript|svg|template|canvas|iframe|select|option)\\b[^>]*>.*?</\\1\\s*>")
+        text = text.removingRegex("<(script|style|noscript|svg|template|canvas|iframe|nav|footer|aside|form|button|dialog|select|option)\\b[^>]*>.*?</\\1\\s*>")
         text = text.replacingRegex("<br\\s*/?>", with: "\n")
         text = text.replacingRegex("<li\\b[^>]*>", with: "\n• ")
         text = text.replacingRegex("</(p|div|li|h[1-6]|tr|section|article|header|footer|blockquote|pre|table|ul|ol|dl|dt|dd|figure|figcaption)\\s*>", with: "\n")
@@ -146,28 +146,78 @@ enum HTMLText {
         return nil
     }
 
-    /// Extracts the main readable text from a full HTML document.
+    static func extractMetaDescription(from html: String) -> String? {
+        let patterns = [
+            "<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']+)[\"'][^>]*>",
+            "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+name=[\"']description[\"'][^>]*>",
+            "<meta[^>]+property=[\"']og:description[\"'][^>]+content=[\"']([^\"']+)[\"'][^>]*>",
+            "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+property=[\"']og:description[\"'][^>]*>"
+        ]
+        for pattern in patterns {
+            if let value = html.firstRegexGroup(pattern), !value.trimmed.isEmpty {
+                let cleaned = normalizeWhitespace(decodeEntities(value.removingRegex("<[^>]+>")))
+                if !cleaned.isEmpty { return cleaned }
+            }
+        }
+        return nil
+    }
+
+    /// Extracts the main readable text from a full HTML document. Scores every
+    /// `<article>` and `<main>` candidate (not just the first one) and penalizes
+    /// link-heavy blocks, so teaser cards and navigation menus do not crowd out
+    /// the actual article.
     static func extractReadableText(from html: String, maxLength: Int = 8000) -> (title: String?, text: String) {
         let title = extractTitle(from: html)
         var cleaned = html
         cleaned = cleaned.removingRegex("<!--.*?-->")
-        cleaned = cleaned.removingRegex("<(script|style|noscript|svg|template|canvas|iframe)\\b[^>]*>.*?</\\1\\s*>")
+        cleaned = cleaned.removingRegex("<(script|style|noscript|svg|template|canvas|iframe|nav|footer|aside|form|button|dialog|select|option)\\b[^>]*>.*?</\\1\\s*>")
+        let ns = cleaned as NSString
 
-        let article = cleaned.firstRegexGroup("<article\\b[^>]*>(.*?)</article>")
-        let main = cleaned.firstRegexGroup("<main\\b[^>]*>(.*?)</main>")
-        let body = cleaned.firstRegexGroup("<body\\b[^>]*>(.*?)</body>")
+        struct Candidate {
+            let html: String
+            let text: String
+            let bonus: Double
+        }
 
-        var text = ""
-        if let article {
-            text = stripTags(article)
+        var candidates: [Candidate] = []
+        for match in cleaned.regexMatches("<article\\b[^>]*>.*?</article>") {
+            let fragment = ns.substring(with: match.range)
+            let text = stripTags(fragment)
+            if !text.isEmpty { candidates.append(Candidate(html: fragment, text: text, bonus: 1.15)) }
         }
-        if text.count < 700, let main {
-            let mainText = stripTags(main)
-            if mainText.count > text.count { text = mainText }
+        if let main = cleaned.firstRegexGroup("<main\\b[^>]*>(.*?)</main>") {
+            let text = stripTags(main)
+            if !text.isEmpty { candidates.append(Candidate(html: main, text: text, bonus: 1.10)) }
         }
-        if text.count < 400 {
-            let fallback = stripTags(body ?? cleaned)
-            if fallback.count > text.count { text = fallback }
+        if let body = cleaned.firstRegexGroup("<body\\b[^>]*>(.*?)</body>") {
+            let text = stripTags(body)
+            if !text.isEmpty { candidates.append(Candidate(html: body, text: text, bonus: 1.0)) }
+        } else {
+            let text = stripTags(cleaned)
+            if !text.isEmpty { candidates.append(Candidate(html: cleaned, text: text, bonus: 0.9)) }
+        }
+
+        func score(_ candidate: Candidate) -> Double {
+            let fragmentNS = candidate.html as NSString
+            let linkChars = candidate.html.regexMatches("<a\\b[^>]*>.*?</a>").reduce(0) { total, match in
+                let anchor = fragmentNS.substring(with: match.range)
+                return total + stripTags(anchor).count
+            }
+            let density = Double(linkChars) / Double(max(1, candidate.text.count))
+            let penalty = min(0.75, density * 1.1)
+            let lines = candidate.text.split(separator: "\n").count
+            let base = Double(candidate.text.count) * (1.0 - penalty) + Double(lines) * 25.0
+            return max(0, base * candidate.bonus)
+        }
+
+        var text = candidates.max { score($0) < score($1) }?.text ?? ""
+
+        if text.count < 250, let description = extractMetaDescription(from: html) {
+            if description.count > text.count {
+                text = description
+            } else if !text.isEmpty {
+                text = description + "\n\n" + text
+            }
         }
         if text.isEmpty {
             text = "No readable text was found on this page."

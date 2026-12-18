@@ -426,12 +426,11 @@ enum PageFetcher {
             let extracted = HTMLText.extractReadableText(from: rawText, maxLength: limit)
             let fallbackTitle = finalURL.host ?? "Web page"
             let title = (extracted.title?.trimmed.isEmpty == false ? extracted.title! : fallbackTitle)
-            let header = "Title: \(title)\nURL: \(finalURL.absoluteString)\n\n"
             let truncated = extracted.text.contains("[Content truncated at")
             return FetchedPage(
                 title: title,
                 url: finalURL,
-                text: header + extracted.text,
+                text: extracted.text,
                 contentType: "text/html",
                 truncated: truncated
             )
@@ -449,7 +448,7 @@ enum PageFetcher {
             return FetchedPage(
                 title: title,
                 url: finalURL,
-                text: "Title: \(title)\nURL: \(finalURL.absoluteString)\n\n\(text)",
+                text: text,
                 contentType: "application/json",
                 truncated: pretty.count > limit
             )
@@ -462,7 +461,7 @@ enum PageFetcher {
             return FetchedPage(
                 title: title,
                 url: finalURL,
-                text: "Title: \(title)\nURL: \(finalURL.absoluteString)\n\n\(text)",
+                text: text,
                 contentType: mime.isEmpty ? "text/plain" : mime,
                 truncated: normalized.count > limit
             )

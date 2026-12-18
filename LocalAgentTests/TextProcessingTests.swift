@@ -40,6 +40,41 @@ final class TextProcessingTests: XCTestCase {
         XCTAssertFalse(extracted.text.contains("Copyright"))
     }
 
+    func testExtractReadableTextPicksMainArticleOverTeaserCards() {
+        let html = """
+        <html><head><title>News</title></head>
+        <body>
+          <nav>Home · World · Sport</nav>
+          <article><h3>Related teaser</h3><p>Short teaser card with a link <a href="/other">Read more</a>.</p></article>
+          <main>
+            <article>
+              <h1>Full report</h1>
+              <p>\(String(repeating: "The verified report contains important details. ", count: 30))</p>
+              <aside>Subscribe to our newsletter!</aside>
+            </article>
+          </main>
+          <footer>Copyright 2026</footer>
+        </body></html>
+        """
+        let extracted = HTMLText.extractReadableText(from: html, maxLength: 8000)
+        XCTAssertTrue(extracted.text.contains("Full report"))
+        XCTAssertTrue(extracted.text.contains("verified report"))
+        XCTAssertFalse(extracted.text.contains("Related teaser"))
+        XCTAssertFalse(extracted.text.contains("Subscribe to our newsletter"))
+        XCTAssertFalse(extracted.text.contains("Copyright 2026"))
+        XCTAssertFalse(extracted.text.contains("World · Sport"))
+    }
+
+    func testExtractReadableTextUsesMetaDescriptionForSparsePages() {
+        let html = """
+        <html><head><title>App shell</title>
+        <meta name="description" content="A concise description of the page that needs JavaScript.">
+        </head><body><div id="root">Loading…</div></body></html>
+        """
+        let extracted = HTMLText.extractReadableText(from: html, maxLength: 8000)
+        XCTAssertTrue(extracted.text.contains("concise description"))
+    }
+
     func testTruncateAtBoundary() {
         let text = (1...40).map { "Sentence number \($0) is here." }.joined(separator: " ")
         let truncated = HTMLText.truncateForAgent(text, maxLength: 200)
