@@ -72,7 +72,7 @@ final class ModelDownloadDelegate: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let description = task.taskDescription else { return }
-        let nsError = error as NSError?
+        let nsError: NSError? = error.map { $0 as NSError }
         let resumeData = nsError?.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         onComplete?(description, task.taskIdentifier, error?.localizedDescription, nsError?.code, resumeData)
     }
@@ -317,9 +317,19 @@ final class ModelManager {
 
     private func handleInstall(modelID: String, fileName: String, taskID: Int, result: ModelStorage.InstallResult) {
         guard activeTaskIDs[modelID] == taskID else {
-            // The download was paused or cancelled while the final file was being moved.
+            // The download was paused or cancelled while the final file was being
+            // moved. If it was only paused and the bytes are complete, keep them;
+            // otherwise remove the file (a cancel must not leave a stray model).
             if case .success(let url) = result {
-                ModelStorage.deleteFile(at: url)
+                let expected = expectedSizes[modelID] ?? 0
+                let actual = ModelStorage.fileSize(at: url) ?? 0
+                if let current = progress[modelID], case .paused = current.phase, expected > 0, actual == expected {
+                    progress[modelID] = nil
+                    resumeData[modelID] = nil
+                    ModelStorage.clearResumeData(for: modelID)
+                } else {
+                    ModelStorage.deleteFile(at: url)
+                }
             }
             return
         }
@@ -354,16 +364,10 @@ final class ModelManager {
         let modelID = parsed.modelID
         guard activeTaskIDs[modelID] == taskID else { return }
 
-        // A nil error means didFinishDownloadingTo already ran and handleInstall
-        // owns the result. If it did not, treat it as a failure.
-        guard let errorMessage else {
-            if activeTaskIDs[modelID] == taskID {
-                activeTaskIDs[modelID] = nil
-                tasks[modelID] = nil
-                setFailure(modelID: modelID, message: "The download ended unexpectedly. Tap Retry.")
-            }
-            return
-        }
+        // A nil error means didFinishDownloadingTo ran (or is about to run) and
+        // handleInstall owns the result. Ignore completion here so the two
+        // main-actor callbacks cannot race each other.
+        guard let errorMessage else { return }
 
         if errorCode == NSURLErrorCancelled {
             return

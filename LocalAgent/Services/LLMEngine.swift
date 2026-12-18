@@ -77,6 +77,7 @@ final class LLMEngine {
     @ObservationIgnored private var loadingKey: String?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var loadToken: Int = 0
+    @ObservationIgnored private var conversationCloseTask: Task<Void, Never>?
     @ObservationIgnored private let toolBus = ToolEventBus()
     @ObservationIgnored private let configBox = ToolConfigBox(
         config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
@@ -206,6 +207,13 @@ final class LLMEngine {
             appliedContext = min(max(options.requestedContextTokens, 1024), max(1024, modelMax))
         }
 
+        if inspected.supportsGPU && !inspected.supportsCPU && (options.isSimulator || options.backendPreference == .cpu) {
+            loadState = .failed("\(options.modelName) is a GPU-only bundle. Set Compute backend to Auto or GPU and run it on a physical iPhone or iPad — the Simulator and CPU mode cannot load it.")
+            loadingKey = nil
+            loadTask = nil
+            return
+        }
+
         let wantsGPU = !options.isSimulator && options.backendPreference != .cpu && inspected.supportsGPU
         let specAllowed = options.speculativeEnabled && inspected.supportsSpeculativeDecoding
         struct Attempt {
@@ -220,7 +228,9 @@ final class LLMEngine {
             if specAllowed {
                 attempts.append(Attempt(backend: .gpu, isGPU: true, usesSpeculative: false, label: "GPU without MTP"))
             }
-            attempts.append(Attempt(backend: .cpu(), isGPU: false, usesSpeculative: false, label: "CPU"))
+            if inspected.supportsCPU {
+                attempts.append(Attempt(backend: .cpu(), isGPU: false, usesSpeculative: false, label: "CPU"))
+            }
         } else {
             attempts.append(Attempt(backend: .cpu(), isGPU: false, usesSpeculative: specAllowed, label: "CPU"))
             if specAllowed {
@@ -344,16 +354,33 @@ final class LLMEngine {
         conversation = nil
         conversationChatID = nil
         conversationAgentMode = nil
-        guard let existing else { return }
-        await Task.detached(priority: .userInitiated) {
-            existing.close()
-        }.value
+        let previous = conversationCloseTask
+        guard existing != nil || previous != nil else { return }
+        // Chain closes so a new conversation is never created while the
+        // previous native conversation is still unwinding.
+        let closeTask = Task { @MainActor in
+            if let previous {
+                await previous.value
+            }
+            if let existing {
+                await Task.detached(priority: .userInitiated) {
+                    existing.close()
+                }.value
+            }
+        }
+        conversationCloseTask = closeTask
+        await closeTask.value
     }
 
-    /// Cancels current generation or compaction work. The next turn rebuilds
-    /// the conversation from the persisted transcript.
+    /// Cancels current generation or compaction work. If a model is still
+    /// loading, the load is abandoned. The next turn rebuilds the conversation
+    /// from the persisted transcript.
     func cancelCurrent() async {
-        await resetConversation()
+        if isLoading {
+            await unload()
+        } else {
+            await resetConversation()
+        }
     }
 
     private func makeConversation(chat: ChatSession, settings: SettingsStore) async throws -> Conversation {
@@ -411,31 +438,44 @@ final class LLMEngine {
         )
     }
 
-    /// Converts persisted user/assistant turns into LiteRT-LM initial messages.
-    /// Notices, failed placeholders, notices and messages covered by a memory
-    /// summary are skipped; consecutive same-role turns are merged.
-    static func replayMessages(from chat: ChatSession) -> [Message] {
+    /// A single persisted turn prepared for replay into a fresh conversation.
+    struct ReplayTurn: Equatable, Sendable {
+        let role: ChatRole
+        let text: String
+    }
+
+    /// Converts persisted user/assistant turns into replayable turns. Notices,
+    /// failed placeholders, messages covered by a memory summary and empty
+    /// messages are skipped; consecutive same-role turns are merged; leading
+    /// assistant and trailing user turns are dropped so the chat template
+    /// always sees a clean alternating history.
+    static func replayTurns(from chat: ChatSession) -> [ReplayTurn] {
         let start = min(max(0, chat.compactedThroughCount), chat.messages.count)
-        var pairs: [(role: ChatRole, text: String)] = []
+        var turns: [ReplayTurn] = []
         for message in chat.messages.dropFirst(start) {
             guard message.role == .user || message.role == .assistant else { continue }
             guard !message.isStreaming, !message.isError, message.noticeKind != .error, message.noticeKind != .compaction else { continue }
             let cleaned = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
-            if let last = pairs.last, last.role == message.role {
-                pairs[pairs.count - 1].text += "\n\n" + cleaned
+            if let last = turns.last, last.role == message.role {
+                turns[turns.count - 1] = ReplayTurn(role: last.role, text: last.text + "\n\n" + cleaned)
             } else {
-                pairs.append((role: message.role, text: cleaned))
+                turns.append(ReplayTurn(role: message.role, text: cleaned))
             }
         }
-        while pairs.first?.role == .assistant {
-            pairs.removeFirst()
+        while turns.first?.role == .assistant {
+            turns.removeFirst()
         }
-        while pairs.last?.role == .user {
-            pairs.removeLast()
+        while turns.last?.role == .user {
+            turns.removeLast()
         }
-        return pairs.map { pair in
-            Message(pair.text, role: pair.role == .user ? .user : .model)
+        return turns
+    }
+
+    /// Converts the replayable turns into LiteRT-LM initial messages.
+    static func replayMessages(from chat: ChatSession) -> [Message] {
+        replayTurns(from: chat).map { turn in
+            Message(turn.text, role: turn.role == .user ? .user : .model)
         }
     }
 

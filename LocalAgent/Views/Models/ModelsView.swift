@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -77,7 +78,7 @@ struct ModelsView: View {
                 .frame(width: 58, height: 58)
             }
 
-            Text("Download once and run with Google's LiteRT-LM runtime. Gemma 4 and Qwen3 bring web tools, thinking mode and a long context window — with no cloud inference.")
+            Text("Download once and run with Google's LiteRT-LM runtime. Gemma 4 and Qwen3 bring web tools, thinking mode and up to 128K context on GPU editions — with no cloud inference.")
                 .font(.system(size: 13.5))
                 .foregroundStyle(Color.white.opacity(0.82))
                 .lineSpacing(2.5)
@@ -107,19 +108,29 @@ struct ModelsView: View {
     @ViewBuilder private var activeSection: some View {
         switch app.engine.loadState {
         case .loading(let id):
-            let model = app.allModels.first(where: { $0.id == id }) ?? app.selectedModel
-            ActiveModelBanner(mode: .loading, model: model, backend: app.selectedBackendLabel, message: nil, fallbackNote: nil)
+            ActiveModelBanner(
+                mode: .loading,
+                model: app.allModels.first(where: { $0.id == id }) ?? app.selectedModel,
+                backend: app.selectedBackendLabel,
+                message: nil,
+                fallbackNote: nil
+            )
         case .ready(let id):
-            let model = app.allModels.first(where: { $0.id == id }) ?? app.selectedModel
             ActiveModelBanner(
                 mode: .ready,
-                model: model,
+                model: app.allModels.first(where: { $0.id == id }) ?? app.selectedModel,
                 backend: app.selectedBackendLabel,
                 message: "\(ModelFormat.context(app.engine.contextLimit)) context · uses \(ModelFormat.tokens(app.currentContextTokens)) tokens in this chat",
                 fallbackNote: app.engine.fallbackNote
             )
         case .failed(let message):
-            ActiveModelBanner(mode: .failed, model: app.selectedModel, backend: app.selectedBackendLabel, message: message, fallbackNote: nil)
+            ActiveModelBanner(
+                mode: .failed,
+                model: app.selectedModel,
+                backend: app.selectedBackendLabel,
+                message: message,
+                fallbackNote: nil
+            )
         case .idle:
             EmptyView()
         }

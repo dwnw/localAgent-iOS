@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct SuggestionItem: Identifiable {
@@ -68,9 +69,9 @@ struct EmptyStateView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Try an agent task")
                         .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .tracking(0.7)
                         .foregroundStyle(Theme.textTertiary)
                         .textCase(.uppercase)
-                        .tracking(0.7)
                         .padding(.leading, 4)
 
                     ForEach(Self.suggestions) { suggestion in

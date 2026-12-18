@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Model family & catalog
 
-enum ModelFamily: String, Codable, Hashable {
+enum ModelFamily: String, Codable, Hashable, Sendable {
     case gemma
     case qwen
     case custom
@@ -25,7 +25,7 @@ enum ModelFamily: String, Codable, Hashable {
 }
 
 /// A `.litertlm` model bundle that LocalAgent knows how to download and run.
-struct LocalModel: Identifiable, Hashable, Codable {
+struct LocalModel: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let name: String
     let shortName: String
@@ -52,6 +52,9 @@ struct LocalModel: Identifiable, Hashable, Codable {
     let isRecommended: Bool
 
     var isImported: Bool { downloadURL == nil }
+    /// The GPU-optimised Gemma 4 exports run on LiteRT-LM's GPU engine with a
+    /// 128K context window and cannot fall back to CPU.
+    var isGPUOnly: Bool { fileName.lowercased().contains("-gpu") }
     var sizeLabel: String { ModelFormat.bytes(sizeBytes) }
     var contextLabel: String { ModelFormat.context(maxContextTokens) }
     var ramLabel: String { "\(minRAMGB) GB+ RAM" }
@@ -97,7 +100,7 @@ enum ModelFormat {
 
     static func speed(_ bytesPerSecond: Double) -> String {
         guard bytesPerSecond > 0 else { return "—" }
-        return "\(bytes(bytesPerSecond))/s"
+        return "\(bytes(Int64(bytesPerSecond)))/s"
     }
 
     static func duration(_ seconds: Double) -> String {
@@ -148,6 +151,44 @@ enum ModelCatalog {
             recommendedRAMGB: 12,
             defaultContextTokens: 8_192,
             maxContextTokens: 32_768,
+            supportsThinking: true,
+            supportsTools: true,
+            isRecommended: false
+        ),
+        LocalModel(
+            id: "gemma-4-e2b-128k",
+            name: "Gemma 4 E2B 128K",
+            shortName: "Gemma 4 E2B 128K",
+            family: .gemma,
+            tagline: "The full 128K context window, powered by Metal.",
+            details: "The GPU-optimised Gemma 4 E2B export that unlocks a 128K-token context window on a physical iPhone or iPad. Ideal for long research sessions and big transcripts. It requires the Metal GPU and a larger memory budget than the standard 32K edition; start with 8K–16K context and raise it as needed.",
+            repo: "litert-community/gemma-4-E2B-it-litert-lm",
+            fileName: "gemma-4-E2B-it-gpu.litertlm",
+            downloadURL: URL(string: "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it-gpu.litertlm?download=true"),
+            sizeBytes: 2_386_877_044,
+            minRAMGB: 8,
+            recommendedRAMGB: 12,
+            defaultContextTokens: 16_384,
+            maxContextTokens: 131_072,
+            supportsThinking: true,
+            supportsTools: true,
+            isRecommended: false
+        ),
+        LocalModel(
+            id: "gemma-4-e4b-128k",
+            name: "Gemma 4 E4B 128K",
+            shortName: "Gemma 4 E4B 128K",
+            family: .gemma,
+            tagline: "Deeper reasoning with room to roam: 128K tokens.",
+            details: "The GPU-optimised Gemma 4 E4B export with a 128K-token context window. Best for high-memory iPhones and iPads doing long, multi-step research. Requires the Metal GPU and at least 12 GB of RAM; start with a modest context window and increase it for demanding sessions.",
+            repo: "litert-community/gemma-4-E4B-it-litert-lm",
+            fileName: "gemma-4-E4B-it-gpu.litertlm",
+            downloadURL: URL(string: "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it-gpu.litertlm?download=true"),
+            sizeBytes: 3_357_796_980,
+            minRAMGB: 12,
+            recommendedRAMGB: 16,
+            defaultContextTokens: 8_192,
+            maxContextTokens: 131_072,
             supportsThinking: true,
             supportsTools: true,
             isRecommended: false
@@ -245,6 +286,13 @@ enum DeviceCapabilities {
         // half-gigabyte of tolerance so a 6 GB phone is not rejected as 5.6 GB.
         let supported = ram + 0.5 >= Double(model.minRAMGB)
         if isSimulator {
+            if model.isGPUOnly {
+                return ModelCompatibility(
+                    isSupported: false,
+                    message: "This 128K GPU edition needs a physical iPhone or iPad with Metal. The Simulator is CPU-only, so pick the standard edition there.",
+                    isIdeal: false
+                )
+            }
             return ModelCompatibility(
                 isSupported: supported,
                 message: "The Simulator runs CPU-only and slowly. Use a real iPhone for agent work.",

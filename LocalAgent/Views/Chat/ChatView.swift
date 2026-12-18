@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct ChatView: View {
@@ -270,7 +271,7 @@ struct ChatComposerBar: View {
                     Capsule().fill(Theme.surfaceStrong)
                     Capsule()
                         .fill(progressColor)
-                        .frame(width: max(3, geometry.size.width * app.contextFraction))
+                        .frame(width: max(3, geometry.size.width * CGFloat(app.contextFraction)))
                 }
             }
             .frame(width: 52, height: 5)

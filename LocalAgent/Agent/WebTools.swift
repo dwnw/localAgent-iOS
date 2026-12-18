@@ -178,7 +178,7 @@ struct WebSearchService {
     private static func fetchHTML(url: URL) async throws -> String {
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
-        request.setValue(mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -215,7 +215,7 @@ struct WebSearchService {
         request.timeoutInterval = 20
         request.setValue(key, forHTTPHeaderField: "X-Subscription-Token")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw WebSearchError.requestFailed("Brave Search did not return an HTTP response.") }
         guard (200...299).contains(http.statusCode) else {
@@ -265,7 +265,7 @@ struct WebSearchService {
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue(mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
         let body: [String: Any] = [
             "api_key": key,
             "query": query,
@@ -313,6 +313,7 @@ enum URLSafety {
     static func normalizedPublicURL(from input: String) -> URL? {
         var raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return nil }
+        guard raw.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
         if !raw.contains("://") {
             raw = "https://" + raw
         }
@@ -415,7 +416,8 @@ enum PageFetcher {
         guard !data.isEmpty else { throw PageFetchError.emptyResponse }
         guard data.count <= maximumBytes else { throw PageFetchError.tooLarge }
 
-        let headerType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").split(separator: ";").first.map(String.init)?.lowercased() ?? ""
+        let contentTypeHeader = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let headerType = String(contentTypeHeader.split(separator: ";").first ?? "").trimmingCharacters(in: .whitespaces).lowercased()
         let mime = (http.mimeType ?? headerType).lowercased()
         let rawText = decodeText(data)
         let looksLikeHTML = mime.contains("html") || rawText.prefix(600).lowercased().contains("<html") || rawText.prefix(600).lowercased().contains("<!doctype html")

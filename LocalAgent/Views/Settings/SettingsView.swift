@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct SettingsView: View {
@@ -441,9 +442,9 @@ struct SystemPromptView: View {
 
                     Text("Built-in prompt preview")
                         .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                        .tracking(0.6)
                         .foregroundStyle(Theme.textTertiary)
                         .textCase(.uppercase)
-                        .tracking(0.6)
                         .padding(.top, 6)
 
                     Text(settings.agentModeEnabled ? SettingsStore.defaultAgentPrompt : SettingsStore.defaultChatPrompt)

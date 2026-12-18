@@ -256,9 +256,9 @@ struct ToolActivityList: View {
                     .foregroundStyle(Theme.accent)
                 Text("Agent activity")
                     .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                    .tracking(0.6)
                     .foregroundStyle(Theme.textSecondary)
                     .textCase(.uppercase)
-                    .tracking(0.6)
                 Spacer()
                 if runningCount > 0 {
                     Text("\(runningCount) running")
@@ -274,7 +274,8 @@ struct ToolActivityList: View {
             .padding(.top, 10)
             .padding(.bottom, 7)
 
-            ForEach(Array(activities.enumerated()), id: \.element.id) { index, activity in
+            ForEach(activities.indices, id: \.self) { index in
+                let activity = activities[index]
                 if index > 0 {
                     Rectangle()
                         .fill(Theme.border.opacity(0.7))
@@ -419,9 +420,9 @@ struct SourcesStrip: View {
         VStack(alignment: .leading, spacing: 7) {
             Text("Sources")
                 .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                .tracking(0.6)
                 .foregroundStyle(Theme.textTertiary)
                 .textCase(.uppercase)
-                .tracking(0.6)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(sources) { source in

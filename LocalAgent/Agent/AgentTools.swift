@@ -182,6 +182,14 @@ enum AgentToolbox {
         ["web_search", "fetch_url", "current_datetime"]
     }
 
+    /// Builds the tools and runs them through LiteRT-LM's own `ToolManager` so
+    /// the generated schemas are validated by the runtime before any model loads.
+    static func validatedSchemaJSON(configBox: ToolConfigBox, bus: ToolEventBus) throws -> String {
+        let tools = makeTools(configBox: configBox, bus: bus)
+        let manager = try ToolManager(tools: tools)
+        return manager.toolsJsonDescription
+    }
+
     private static func stringArgument(_ args: [String: Any], _ key: String) -> String? {
         if let value = args[key] as? String {
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)

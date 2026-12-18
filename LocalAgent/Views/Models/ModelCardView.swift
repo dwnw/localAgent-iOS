@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 // MARK: - Model glyph
@@ -222,6 +223,9 @@ struct ModelCardView: View {
             result.append((icon: "brain.head.profile", text: "Thinking", tint: Theme.accentTertiary))
         }
         result.append((icon: "memorychip", text: model.ramLabel, tint: Theme.textSecondary))
+        if model.isGPUOnly {
+            result.append((icon: "bolt.fill", text: "Metal GPU only", tint: Theme.warning))
+        }
         if model.isImported {
             result.append((icon: "shippingbox.fill", text: "Imported", tint: Theme.textSecondary))
         }
@@ -304,7 +308,8 @@ struct ModelCardView: View {
 
     private var chipsView: some View {
         FlowLayout(spacing: 6) {
-            ForEach(Array(chips.enumerated()), id: \.offset) { _, chip in
+            ForEach(chips.indices, id: \.self) { index in
+                let chip = chips[index]
                 InfoChip(icon: chip.icon, text: chip.text, tint: chip.tint)
             }
         }

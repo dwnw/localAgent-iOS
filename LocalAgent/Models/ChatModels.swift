@@ -3,13 +3,13 @@ import Observation
 
 // MARK: - Chat transcript models
 
-enum ChatRole: String, Codable, Hashable {
+enum ChatRole: String, Codable, Hashable, Sendable {
     case user
     case assistant
     case notice
 }
 
-enum NoticeKind: String, Codable, Hashable {
+enum NoticeKind: String, Codable, Hashable, Sendable {
     case info
     case warning
     case error
@@ -17,13 +17,13 @@ enum NoticeKind: String, Codable, Hashable {
     case compaction
 }
 
-enum ToolActivityStatus: String, Codable, Hashable {
+enum ToolActivityStatus: String, Codable, Hashable, Sendable {
     case running
     case succeeded
     case failed
 }
 
-struct SourceReference: Codable, Hashable, Identifiable {
+struct SourceReference: Codable, Hashable, Identifiable, Sendable {
     let title: String
     let url: URL
     let domain: String
@@ -52,7 +52,7 @@ struct SourceReference: Codable, Hashable, Identifiable {
     }
 }
 
-struct ToolActivity: Codable, Hashable, Identifiable {
+struct ToolActivity: Codable, Hashable, Identifiable, Sendable {
     let id: UUID
     let toolName: String
     let displayName: String
@@ -96,14 +96,14 @@ struct ToolActivity: Codable, Hashable, Identifiable {
     }
 }
 
-struct MessageStats: Codable, Hashable {
+struct MessageStats: Codable, Hashable, Sendable {
     var tokensPerSecond: Double?
     var timeToFirstToken: Double?
     var totalDuration: Double?
     var completionTokens: Int?
 }
 
-struct ChatMessage: Codable, Identifiable, Hashable {
+struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
     let id: UUID
     let role: ChatRole
     var text: String
@@ -178,7 +178,7 @@ struct ChatMessage: Codable, Identifiable, Hashable {
     }
 }
 
-struct ChatSession: Codable, Identifiable, Hashable {
+struct ChatSession: Codable, Identifiable, Hashable, Sendable {
     let id: UUID
     var title: String
     var createdAt: Date

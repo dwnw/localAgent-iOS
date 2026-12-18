@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 
 extension AppearanceSetting {
     var colorScheme: ColorScheme? {

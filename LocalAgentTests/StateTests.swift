@@ -1,5 +1,4 @@
 import XCTest
-import LiteRTLM
 @testable import LocalAgent
 
 final class StateTests: XCTestCase {
@@ -124,19 +123,19 @@ final class StateTests: XCTestCase {
             ChatMessage(role: .assistant, text: "Third answer")
         ]
         chat.compactedThroughCount = 2
-        let replay = LLMEngine.replayMessages(from: chat)
+        let replay = LLMEngine.replayTurns(from: chat)
         XCTAssertEqual(replay.count, 3)
         XCTAssertEqual(replay[0].role, .user)
-        XCTAssertEqual(replay[0].toString, "Second question")
-        XCTAssertEqual(replay[1].role, .model)
-        XCTAssertEqual(replay[1].toString, "Second answer\n\nSecond answer part two")
-        XCTAssertEqual(replay[2].toString, "Third answer")
+        XCTAssertEqual(replay[0].text, "Second question")
+        XCTAssertEqual(replay[1].role, .assistant)
+        XCTAssertEqual(replay[1].text, "Second answer\n\nSecond answer part two")
+        XCTAssertEqual(replay[2].text, "Third answer")
 
         chat.compactedThroughCount = 0
-        let fullReplay = LLMEngine.replayMessages(from: chat)
-        XCTAssertEqual(fullReplay.first?.toString, "Old question")
-        XCTAssertEqual(fullReplay.last?.toString, "Third answer")
-        XCTAssertEqual(fullReplay.filter { $0.toString == "Failed" }.count, 0)
+        let fullReplay = LLMEngine.replayTurns(from: chat)
+        XCTAssertEqual(fullReplay.first?.text, "Old question")
+        XCTAssertEqual(fullReplay.last?.text, "Third answer")
+        XCTAssertEqual(fullReplay.filter { $0.text == "Failed" }.count, 0)
     }
 
     func testCompatibilityLogic() {
@@ -151,16 +150,37 @@ final class StateTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(e2b.maxContextTokens, 32_768)
         let message = DeviceCapabilities.compatibility(for: e2b).message
         XCTAssertFalse(message.isEmpty)
+
+        let longContext = ModelCatalog.model(withID: "gemma-4-e2b-128k")!
+        XCTAssertEqual(longContext.maxContextTokens, 131_072)
+        XCTAssertTrue(longContext.isGPUOnly)
+        XCTAssertEqual(ModelCatalog.model(withID: "gemma-4-e4b-128k")?.maxContextTokens, 131_072)
+        let ids = ModelCatalog.builtIn.map { $0.id }
+        XCTAssertEqual(Set(ids).count, ids.count)
+        XCTAssertEqual(ModelCatalog.builtIn.count, 6)
+        for model in ModelCatalog.builtIn {
+            XCTAssertNotNil(model.downloadURL)
+            XCTAssertGreaterThan(model.sizeBytes, 100_000_000)
+        }
+    }
+
+    @MainActor
+    func testSendingWithoutDownloadedModelIsBlocked() throws {
+        let app = AppModel()
+        if app.modelManager.isDownloaded(app.selectedModel) {
+            throw XCTSkip("A model is already installed in this Simulator; skipping the not-downloaded path.")
+        }
+        XCTAssertFalse(app.sendMessage("Hello there"))
+        XCTAssertFalse(app.isGenerating)
+        XCTAssertEqual(app.alert?.showsModelsButton, true)
     }
 
     @MainActor
     func testToolSchemasAreValidForRuntime() throws {
         let box = ToolConfigBox(config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: ""))
         let bus = ToolEventBus()
-        let tools = AgentToolbox.makeTools(configBox: box, bus: bus)
-        XCTAssertEqual(tools.count, 3)
-        let manager = try ToolManager(tools: tools)
-        let json = manager.toolsJsonDescription
+        XCTAssertEqual(AgentToolbox.toolNames.count, 3)
+        let json = try AgentToolbox.validatedSchemaJSON(configBox: box, bus: bus)
         XCTAssertTrue(json.contains("\"web_search\""))
         XCTAssertTrue(json.contains("\"fetch_url\""))
         XCTAssertTrue(json.contains("\"current_datetime\""))

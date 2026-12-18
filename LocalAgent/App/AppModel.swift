@@ -90,6 +90,8 @@ final class AppModel {
     @ObservationIgnored private var generationTask: Task<Void, Never>?
     @ObservationIgnored private var compactionTask: Task<Void, Never>?
     @ObservationIgnored private var hasBootstrapped = false
+    @ObservationIgnored private var pendingEngineReset: Task<Void, Never>?
+    @ObservationIgnored private var needsReloadAfterBusy = false
 
     init() {
         normalizeModelSelection()
@@ -242,18 +244,19 @@ final class AppModel {
         }
         let changed = settings.selectedModelID != model.id
         settings.selectedModelID = model.id
-        if settings.contextTokens > model.maxContextTokens || settings.contextTokens < 1024 {
+        if changed || settings.contextTokens > model.maxContextTokens || settings.contextTokens < 1024 {
             settings.contextTokens = min(model.defaultContextTokens, model.maxContextTokens)
         }
         if modelManager.isDownloaded(model) {
             Task { @MainActor [weak self] in await self?.loadSelectedModel() }
         } else if changed {
-            Task { @MainActor [weak self] in await self?.engine.unload() }
+            scheduleEngineUnload()
         }
     }
 
-    func loadSelectedModel() async {
-        guard !isBusy else { return }
+    func loadSelectedModel(allowWhileBusy: Bool = false) async {
+        if isBusy && !allowWhileBusy { return }
+        await awaitPendingEngineReset()
         await normalizeSelectionForLoadedImportsIfNeeded()
         let model = selectedModel
         guard let fileURL = modelManager.downloadedFileURL(for: model) else {
@@ -285,12 +288,16 @@ final class AppModel {
     }
 
     func reloadActiveModelIfNeeded() {
-        guard !isBusy else { return }
         guard modelManager.isDownloaded(selectedModel) else { return }
         let isActiveOrAttempted = engine.readyModelID == selectedModel.id
             || engine.isLoading
             || engine.errorMessage != nil
         guard isActiveOrAttempted else { return }
+        if isBusy {
+            needsReloadAfterBusy = true
+            return
+        }
+        needsReloadAfterBusy = false
         Task { @MainActor [weak self] in await self?.loadSelectedModel() }
     }
 
@@ -305,6 +312,7 @@ final class AppModel {
             alert = AppAlert(title: "Busy right now", message: "Stop the current response or compaction before unloading the model.")
             return
         }
+        await awaitPendingEngineReset()
         await engine.unload()
     }
 
@@ -313,6 +321,7 @@ final class AppModel {
             alert = AppAlert(title: "Busy right now", message: "Stop the current response or compaction before deleting a model.")
             return
         }
+        await awaitPendingEngineReset()
         for chat in chatStore.chats where chat.lastModelID == model.id {
             chatStore.mutateChat(chat.id) { session in
                 session.lastModelID = nil
@@ -368,7 +377,7 @@ final class AppModel {
         }
         chatStore.createNewChat()
         selectedTab = .chat
-        Task { @MainActor [weak self] in await self?.engine.resetConversation() }
+        scheduleEngineReset()
     }
 
     func selectChat(_ id: UUID) {
@@ -382,7 +391,7 @@ final class AppModel {
         }
         chatStore.selectChat(id)
         selectedTab = .chat
-        Task { @MainActor [weak self] in await self?.engine.resetConversation() }
+        scheduleEngineReset()
     }
 
     func deleteChat(_ id: UUID) {
@@ -393,7 +402,7 @@ final class AppModel {
         let wasCurrent = chatStore.currentChatID == id
         chatStore.deleteChat(id)
         if wasCurrent {
-            Task { @MainActor [weak self] in await self?.engine.resetConversation() }
+            scheduleEngineReset()
         }
     }
 
@@ -403,11 +412,37 @@ final class AppModel {
             return
         }
         chatStore.deleteAllChats()
-        Task { @MainActor [weak self] in await self?.engine.resetConversation() }
+        scheduleEngineReset()
     }
 
     func persistNow() {
         chatStore.saveNow()
+    }
+
+    /// Engine resets are chained so a reset triggered by switching chats can
+    /// never close a conversation that a newer turn has already created.
+    private func scheduleEngineReset() {
+        let previous = pendingEngineReset
+        pendingEngineReset = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            guard let self else { return }
+            await self.engine.resetConversation()
+        }
+    }
+
+    private func scheduleEngineUnload() {
+        let previous = pendingEngineReset
+        pendingEngineReset = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            guard let self else { return }
+            await self.engine.unload()
+        }
+    }
+
+    private func awaitPendingEngineReset() async {
+        if let pending = pendingEngineReset {
+            await pending.value
+        }
     }
 
     // MARK: Sending a message
@@ -462,15 +497,28 @@ final class AppModel {
             isStopping = false
             generationTask = nil
             chatStore.saveNow()
+            if needsReloadAfterBusy {
+                needsReloadAfterBusy = false
+                reloadActiveModelIfNeeded()
+            }
         }
 
+        await awaitPendingEngineReset()
         let expectedModelID = selectedModel.id
         if engine.readyModelID != expectedModelID || !engine.isReady {
-            await loadSelectedModel()
+            await loadSelectedModel(allowWhileBusy: true)
         }
         guard engine.isReady, engine.readyModelID == expectedModelID else {
-            let message = engine.errorMessage ?? "The model couldn't be loaded."
-            finishTurnWithError(chatID: chatID, messageID: assistantID, rawError: message)
+            if isStopping || Task.isCancelled {
+                finishTurnStopped(chatID: chatID, messageID: assistantID)
+            } else {
+                let message = engine.errorMessage ?? "The model couldn't be loaded."
+                finishTurnWithError(chatID: chatID, messageID: assistantID, rawError: message)
+            }
+            return
+        }
+        if isStopping || Task.isCancelled {
+            finishTurnStopped(chatID: chatID, messageID: assistantID)
             return
         }
 
@@ -631,8 +679,8 @@ final class AppModel {
         if lower.contains("cancel") {
             return ("Generation was stopped.", .info)
         }
-        let mentionsContext = lower.contains("context") || lower.contains("max_num_tokens") || lower.contains("token limit") || lower.contains("kv cache")
-        let mentionsLimit = lower.contains("limit") || lower.contains("exceed") || lower.contains("full") || lower.contains("too long") || lower.contains("maximum") || lower.contains("out of range") || lower.contains("too many")
+        let mentionsLimit = lower.contains("limit") || lower.contains("exceed") || lower.contains("full") || lower.contains("too long") || lower.contains("maximum") || lower.contains("max ") || lower.contains("out of range") || lower.contains("too many") || lower.contains("overflow") || lower.contains("capacity") || lower.contains("budget")
+        let mentionsContext = lower.contains("context") || lower.contains("max_num_tokens") || lower.contains("kv cache") || lower.contains("token limit") || ((lower.contains("token") || lower.contains("prompt") || lower.contains("input")) && mentionsLimit)
         if mentionsContext && mentionsLimit {
             return ("This chat has filled the model's context window. Compact the conversation to continue with a memory summary, or start a new chat.", .contextFull)
         }
@@ -685,7 +733,13 @@ final class AppModel {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.loadSelectedModel()
-                guard self.engine.isReady, self.engine.readyModelID == model.id, !self.isGenerating, !self.isCompacting else { return }
+                guard self.engine.isReady, self.engine.readyModelID == model.id else {
+                    if let error = self.engine.errorMessage {
+                        self.alert = AppAlert(title: "Couldn't compact context", message: error)
+                    }
+                    return
+                }
+                guard !self.isGenerating, !self.isCompacting else { return }
                 self.beginCompaction(chat: chat, model: model)
             }
         }
@@ -695,6 +749,7 @@ final class AppModel {
         isCompacting = true
         isStopping = false
         compactionStatus = "Reading conversation…"
+        scrollTick &+= 1
         if settings.hapticsEnabled { Haptics.impact(.light) }
         compactionTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -710,9 +765,14 @@ final class AppModel {
             compactionStatus = nil
             compactionTask = nil
             chatStore.saveNow()
+            if needsReloadAfterBusy {
+                needsReloadAfterBusy = false
+                reloadActiveModelIfNeeded()
+            }
         }
 
         do {
+            await awaitPendingEngineReset()
             let start = min(max(0, chatSnapshot.compactedThroughCount), chatSnapshot.messages.count)
             var parts: [String] = []
             for message in chatSnapshot.messages.dropFirst(start) {
@@ -809,7 +869,7 @@ final class AppModel {
     private static func friendlyCompactionError(_ raw: String) -> String {
         let lower = raw.lowercased()
         let short = raw.replacingOccurrences(of: "\n", with: " ").trimmed.truncated(to: 260)
-        if (lower.contains("context") || lower.contains("token")) && (lower.contains("limit") || lower.contains("exceed") || lower.contains("full") || lower.contains("too long")) {
+        if (lower.contains("context") || lower.contains("token") || lower.contains("prompt") || lower.contains("input")) && (lower.contains("limit") || lower.contains("exceed") || lower.contains("full") || lower.contains("too long") || lower.contains("maximum") || lower.contains("budget")) {
             return "The conversation is too large for the model's context window to summarize in one pass. Start a new chat, or use a larger context window in Settings (if your device supports it)."
         }
         if lower.contains("memory") || lower.contains("alloc") || lower.contains("resource") {
@@ -893,6 +953,7 @@ final class AppModel {
         let wasReady = engine.isReady
         Task { @MainActor [weak self] in
             guard let self else { return }
+            await self.awaitPendingEngineReset()
             await self.engine.unload()
             if wasReady {
                 self.alert = AppAlert(
@@ -913,7 +974,7 @@ final class AppModel {
         if modelManager.isDownloaded(selectedModel) {
             Task { @MainActor [weak self] in await self?.loadSelectedModel() }
         } else {
-            Task { @MainActor [weak self] in await self?.engine.unload() }
+            scheduleEngineUnload()
         }
     }
 }

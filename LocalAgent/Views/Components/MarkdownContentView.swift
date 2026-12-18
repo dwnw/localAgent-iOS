@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 enum InlineMarkdown {
@@ -159,8 +160,8 @@ struct MarkdownBlockView: View {
                 .frame(width: 3)
             Text(InlineMarkdown.attributed(text))
                 .font(.system(size: 15))
-                .foregroundStyle(Theme.textSecondary)
                 .italic()
+                .foregroundStyle(Theme.textSecondary)
                 .lineSpacing(3)
                 .tint(Theme.accent)
                 .textSelection(.enabled)
