@@ -797,7 +797,7 @@ final class LLMEngine {
         }
     }
 
-    static func cleanedRewrittenQuery(_ raw: String) -> String? {
+    nonisolated static func cleanedRewrittenQuery(_ raw: String) -> String? {
         let lines = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n")
