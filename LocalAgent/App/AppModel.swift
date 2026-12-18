@@ -89,6 +89,7 @@ final class AppModel {
     var isTestingSearch: Bool = false
     var isTestingResearch: Bool = false
     var isResearching: Bool = false
+    var isVerifyingAnswer: Bool = false
     var researchStatus: String?
     var scrollTick: Int = 0
 
@@ -554,6 +555,7 @@ final class AppModel {
             activeResearchTask?.cancel()
             activeResearchTask = nil
             isResearching = false
+            isVerifyingAnswer = false
             researchStatus = nil
             isGenerating = false
             isStopping = false
@@ -647,6 +649,7 @@ final class AppModel {
         }
 
         var finishedNormally = false
+        var finishInfo: LLMFinishInfo?
 
         do {
             let stream = engine.streamTurn(
@@ -685,14 +688,27 @@ final class AppModel {
 
                 case .finished(let info):
                     finishedNormally = true
-                    finishTurnSuccess(
+                    finishInfo = info
+                }
+            }
+
+            if finishedNormally, let info = finishInfo {
+                var repaired = false
+                if let research {
+                    repaired = await verifyAndRepairIfNeeded(
                         chatID: chatID,
                         messageID: assistantID,
-                        modelID: expectedModelID,
-                        info: info,
                         research: research
                     )
                 }
+                finishTurnSuccess(
+                    chatID: chatID,
+                    messageID: assistantID,
+                    modelID: expectedModelID,
+                    info: info,
+                    research: research,
+                    repaired: repaired
+                )
             }
 
             if !finishedNormally {
@@ -744,11 +760,24 @@ final class AppModel {
             startedAt: startedAt,
             finishedAt: nil
         )
+        let runtime = settings.settings(for: selectedModel)
+        let contextLimit = engine.contextLimit > 0 ? engine.contextLimit : runtime.contextTokens
+        let evidenceBudget = AgentHarness.evidenceBudgetCharacters(
+            contextTokens: contextLimit,
+            compact: compact,
+            maxOutputTokens: runtime.maxOutputTokens,
+            thinkingBudget: runtime.thinkingBudget,
+            thinkingEnabled: runtime.thinkingEnabled
+        )
         let config = ToolRuntimeConfig(
             provider: settings.searchProvider,
             braveAPIKey: settings.braveAPIKey,
             tavilyAPIKey: settings.tavilyAPIKey,
-            compactModel: compact
+            compactModel: compact,
+            contextLimit: contextLimit,
+            maxOutputTokens: runtime.maxOutputTokens,
+            thinkingBudget: runtime.thinkingBudget,
+            thinkingEnabled: runtime.thinkingEnabled
         )
         let service = ResearchService(config: config)
         return Task {
@@ -757,6 +786,8 @@ final class AppModel {
                     query: researchQuery,
                     maxSources: compact ? 3 : 4,
                     compact: compact,
+                    evidenceBudgetCharacters: evidenceBudget,
+                    now: Date(),
                     onProgress: { [weak self] status in
                         Task { @MainActor [weak self] in
                             guard let self, self.isResearching else { return }
@@ -866,12 +897,47 @@ final class AppModel {
         }
     }
 
+    private func verifyAndRepairIfNeeded(
+        chatID: UUID,
+        messageID: UUID,
+        research: ResearchResult
+    ) async -> Bool {
+        guard let chat = chatStore.chats.first(where: { $0.id == chatID }),
+              let message = chat.messages.first(where: { $0.id == messageID }) else { return false }
+        let draft = message.text
+        guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !(isStopping || Task.isCancelled) else { return false }
+        let verification = AgentHarness.verifyAnswer(draft, research: research)
+        guard verification.needsRepair else { return false }
+        isVerifyingAnswer = true
+        defer { isVerifyingAnswer = false }
+        guard let repaired = await engine.repairAnswer(
+            draft: draft,
+            research: research,
+            issues: verification.issues,
+            settings: settings
+        ) else {
+            return false
+        }
+        guard !(isStopping || Task.isCancelled) else { return false }
+        let cleaned = repaired.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return false }
+        let after = AgentHarness.verifyAnswer(cleaned, research: research)
+        guard after.issues.count < verification.issues.count else { return false }
+        chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
+            message.text = cleaned
+        }
+        scrollTick &+= 1
+        return true
+    }
+
     private func finishTurnSuccess(
         chatID: UUID,
         messageID: UUID,
         modelID: String,
         info: LLMFinishInfo,
-        research: ResearchResult?
+        research: ResearchResult?,
+        repaired: Bool
     ) {
         var finalText = ""
         chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
@@ -901,12 +967,12 @@ final class AppModel {
             finalText = message.text
         }
 
-        var citationReport: AgentHarness.CitationReport?
+        var verification: AgentHarness.AnswerVerification?
         if let research {
             let trimmed = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                let report = AgentHarness.verifyCitations(in: trimmed, research: research)
-                citationReport = report
+                let report = AgentHarness.verifyAnswer(trimmed, research: research)
+                verification = report
                 if let warning = report.warningMessage {
                     chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
                         if message.noticeKind == nil || message.noticeKind == .info {
@@ -926,11 +992,18 @@ final class AppModel {
             chat.updatedAt = Date()
             if let research {
                 var updated = research
-                if let citationReport {
+                if repaired {
                     updated.trace.append(ResearchTraceEvent(
                         timestamp: Date(),
-                        phase: "citations",
-                        detail: citationReport.summary
+                        phase: "repair",
+                        detail: "Draft answer automatically repaired after verification."
+                    ))
+                }
+                if let verification {
+                    updated.trace.append(ResearchTraceEvent(
+                        timestamp: Date(),
+                        phase: "verify",
+                        detail: verification.summary
                     ))
                 }
                 chat.researchState = updated

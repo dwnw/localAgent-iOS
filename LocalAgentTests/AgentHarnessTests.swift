@@ -135,6 +135,76 @@ final class AgentHarnessTests: XCTestCase {
         XCTAssertTrue(noResearch.isValid)
     }
 
+    func testAnswerVerificationChecksAspectsNumbersAndCitations() {
+        let research = ResearchResult(
+            query: "iPhone 18 Pro vs Galaxy S26 Ultra camera battery",
+            entities: ["iPhone 18 Pro", "Galaxy S26 Ultra"],
+            searches: [],
+            aspects: ["camera", "battery"],
+            requestedAspects: ["camera", "battery"],
+            highlights: [],
+            sources: [
+                ResearchSource(
+                    number: 1,
+                    title: "Review",
+                    url: "https://example.com/review",
+                    domain: "example.com",
+                    published: nil,
+                    passages: ["The iPhone 18 Pro has a 48MP camera and 36 hours of battery life."]
+                )
+            ],
+            evidenceCharacters: 72
+        )
+        let good = AgentHarness.verifyAnswer(
+            "The iPhone 18 Pro has a 48MP camera [1] and 36 hours of battery life [1].",
+            research: research
+        )
+        XCTAssertTrue(good.isValid)
+        XCTAssertTrue(good.missingAspects.isEmpty)
+        XCTAssertTrue(good.unsupportedNumbers.isEmpty)
+
+        let badNumber = AgentHarness.verifyAnswer(
+            "The iPhone 18 Pro has a 999MP camera [1] and 36 hours of battery life [1].",
+            research: research
+        )
+        XCTAssertTrue(badNumber.needsRepair)
+        XCTAssertEqual(badNumber.unsupportedNumbers, ["999"])
+
+        let missingAspect = AgentHarness.verifyAnswer(
+            "The iPhone 18 Pro has a 48MP camera [1].",
+            research: research
+        )
+        XCTAssertTrue(missingAspect.needsRepair)
+        XCTAssertEqual(missingAspect.missingAspects, ["battery"])
+
+        let badCitation = AgentHarness.verifyAnswer(
+            "The iPhone 18 Pro has a 48MP camera [2] and 36 hours of battery life [2].",
+            research: research
+        )
+        XCTAssertTrue(badCitation.needsRepair)
+        XCTAssertEqual(badCitation.citations.invalidNumbers, [2])
+    }
+
+    func testEvidenceBudgetScalesWithContext() {
+        let small = AgentHarness.evidenceBudgetCharacters(
+            contextTokens: 4_096,
+            compact: true,
+            maxOutputTokens: 2048,
+            thinkingBudget: 1024,
+            thinkingEnabled: true
+        )
+        let large = AgentHarness.evidenceBudgetCharacters(
+            contextTokens: 16_384,
+            compact: true,
+            maxOutputTokens: 2048,
+            thinkingBudget: 1024,
+            thinkingEnabled: true
+        )
+        XCTAssertLessThan(small, large)
+        XCTAssertGreaterThanOrEqual(small, 1_200)
+        XCTAssertLessThanOrEqual(large, 5_500)
+    }
+
     func testCleanedRewrittenQueryStripsFormatting() {
         XCTAssertEqual(
             LLMEngine.cleanedRewrittenQuery("Query: **iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications**\nExplanation here"),

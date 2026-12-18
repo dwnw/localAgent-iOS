@@ -256,10 +256,19 @@ enum AgentHarness {
         return CitationReport(citedNumbers: sorted, invalidNumbers: invalid, sourceCount: sourceCount)
     }
 
-    /// Wraps the user's question with a compact, source-numbered evidence packet
-    /// for the final synthesis turn.
-    static func modelPrompt(prompt: String, research: ResearchResult?) -> String {
-        guard let research else { return prompt }
+    static func evidenceBudgetCharacters(
+        contextTokens: Int,
+        compact: Bool,
+        maxOutputTokens: Int = 2048,
+        thinkingBudget: Int = 1024,
+        thinkingEnabled: Bool = false
+    ) -> Int {
+        let thinkingReserve = thinkingEnabled ? (thinkingBudget == -1 ? 1024 : max(512, thinkingBudget)) : 0
+        let available = max(512, contextTokens - maxOutputTokens - thinkingReserve - 700)
+        return max(1200, min(compact ? 5500 : 9000, available * 3))
+    }
+
+    static func evidenceText(for research: ResearchResult) -> String {
         var lines: [String] = []
         lines.append("Research query: \(research.query)")
         if !research.aspects.isEmpty {
@@ -284,7 +293,101 @@ enum AgentHarness {
                 lines.append("Excerpt: \(passage)")
             }
         }
-        let evidence = lines.joined(separator: "\n")
+        return lines.joined(separator: "\n")
+    }
+
+    struct AnswerVerification: Equatable, Sendable {
+        let citations: CitationReport
+        let missingAspects: [String]
+        let unsupportedNumbers: [String]
+
+        var issues: [String] {
+            var result: [String] = []
+            if let citationWarning = citations.warningMessage {
+                result.append(citationWarning)
+            }
+            if !missingAspects.isEmpty {
+                result.append("Answer does not cover requested aspect(s): \(missingAspects.joined(separator: ", ")).")
+            }
+            if !unsupportedNumbers.isEmpty {
+                result.append("Number(s) not found in any source: \(unsupportedNumbers.joined(separator: ", ")).")
+            }
+            return result
+        }
+
+        var needsRepair: Bool { !issues.isEmpty }
+        var isValid: Bool { !needsRepair }
+        var summary: String {
+            if issues.isEmpty {
+                return "Verified: citations valid\(citations.hasCitations ? ", all requested aspects covered, numbers grounded." : ".")"
+            }
+            return "Issues: \(issues.joined(separator: " "))"
+        }
+        var warningMessage: String? {
+            guard !issues.isEmpty else { return nil }
+            return issues.joined(separator: " ")
+        }
+    }
+
+    /// Deterministic post-generation verification: citation validity, requested
+    /// aspect coverage, and numeric grounding against retrieved evidence.
+    static func verifyAnswer(_ answer: String, research: ResearchResult?) -> AnswerVerification {
+        let citationReport = verifyCitations(in: answer, research: research)
+        guard let research, !research.sources.isEmpty else {
+            return AnswerVerification(
+                citations: citationReport,
+                missingAspects: [],
+                unsupportedNumbers: []
+            )
+        }
+        let requested = research.requestedAspects ?? []
+        let answerTokens = ResearchPlanner.tokenize(answer)
+        let missingAspects = requested.filter { aspect in
+            var terms = ResearchPlanner.aspectTerms(aspect)
+            if aspect == "specs" {
+                terms.formUnion([
+                    "display", "screen", "chip", "chipset", "processor", "ram",
+                    "storage", "battery", "camera", "dimensions", "weight",
+                    "spec", "specs", "specification", "specifications"
+                ])
+            }
+            return terms.intersection(answerTokens).isEmpty
+        }
+        let evidenceText = research.sources
+            .flatMap { [$0.title] + $0.passages }
+            .joined(separator: " ") + " " + research.highlights.map(\.text).joined(separator: " ")
+        let evidenceNumbers = normalizedNumbers(in: evidenceText)
+        let answerWithoutCitations = answer.replacingRegex("\\[\\d+(?:\\s*,\\s*\\d+)*\\]", with: " ")
+        let answerNumbers = normalizedNumbers(in: answerWithoutCitations)
+        let unsupported = answerNumbers.filter { number in
+            guard !evidenceNumbers.contains(number) else { return false }
+            return number.count >= 2 || number.contains(".")
+        }.sorted()
+        return AnswerVerification(
+            citations: citationReport,
+            missingAspects: missingAspects,
+            unsupportedNumbers: unsupported
+        )
+    }
+
+    private static func normalizedNumbers(in text: String) -> Set<String> {
+        let ns = text as NSString
+        let matches = text.regexMatches("\\d[\\d,]*(?:\\.\\d+)?")
+        var numbers = Set<String>()
+        for match in matches {
+            let raw = ns.substring(with: match.range)
+                .replacingOccurrences(of: ",", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if !raw.isEmpty { numbers.insert(raw) }
+        }
+        return numbers
+    }
+
+    /// Wraps the user's question with a compact, source-numbered evidence packet
+    /// for the final synthesis turn.
+    static func modelPrompt(prompt: String, research: ResearchResult?) -> String {
+        guard let research else { return prompt }
+        let evidence = evidenceText(for: research)
         return """
         Research is already complete. Answer the user's question using only the evidence below. Do not call deep_research again unless the evidence is clearly missing or the user explicitly asks for more research.
 

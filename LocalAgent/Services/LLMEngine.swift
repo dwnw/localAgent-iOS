@@ -399,11 +399,16 @@ final class LLMEngine {
     }
 
     private func makeConversation(chat: ChatSession, settings: SettingsStore) async throws -> Conversation {
+        let runtimeConfig = settings.settings(for: loadedModel ?? ModelCatalog.builtIn[0])
         configBox.update(ToolRuntimeConfig(
             provider: settings.searchProvider,
             braveAPIKey: settings.braveAPIKey,
             tavilyAPIKey: settings.tavilyAPIKey,
-            compactModel: loadedModel?.id == "gemma-4-e2b"
+            compactModel: loadedModel?.id == "gemma-4-e2b",
+            contextLimit: contextLimit > 0 ? contextLimit : runtimeConfig.contextTokens,
+            maxOutputTokens: runtimeConfig.maxOutputTokens,
+            thinkingBudget: runtimeConfig.thinkingBudget,
+            thinkingEnabled: runtimeConfig.thinkingEnabled
         ))
         let agentMode = settings.agentModeEnabled
         let runtime = runtimeSettings(settings)
@@ -721,6 +726,72 @@ final class LLMEngine {
                 temporary.close()
             }.value
             return Self.cleanedRewrittenQuery(responseText)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Repairs a draft answer that failed deterministic verification (bad or
+    /// missing citations, missing aspects, or numbers unsupported by evidence).
+    /// Returns `nil` on failure so the original draft is kept with a warning.
+    func repairAnswer(
+        draft: String,
+        research: ResearchResult,
+        issues: [String],
+        settings: SettingsStore
+    ) async -> String? {
+        guard let engine, isReady, !issues.isEmpty else { return nil }
+        let evidence = AgentHarness.evidenceText(for: research)
+        let issueList = issues.map { "- \($0)" }.joined(separator: "\n")
+        let system = """
+        You revise a draft answer so it is fully grounded in the supplied research evidence. Fix every listed issue: use only facts, numbers, quotes, and URLs found in the evidence, cite claims with the source numbers like [1], cover every requested aspect, and remove unsupported details. Keep the answer concise and direct. Output only the revised Markdown answer.
+        """
+        let userPrompt = """
+        Issues to fix:
+        \(issueList)
+
+        Draft answer:
+        \(draft)
+
+        <research_evidence>
+        \(evidence)
+        </research_evidence>
+
+        Revised answer:
+        """
+        do {
+            let sampler = try SamplerConfig(topK: 40, topP: 0.9, temperature: 0.2)
+            let noThinking = ThinkingConfig(enableThinking: false, thinkingTokenBudget: 0)
+            let config = ConversationConfig(
+                systemMessage: Message(system, role: .system),
+                initialMessages: [],
+                tools: [],
+                samplerConfig: sampler,
+                enableToolCallStreaming: false,
+                thinkingConfig: noThinking,
+                automaticToolCalling: false,
+                enableResponseFormat: false
+            )
+            let temporary = try await engine.createConversation(with: config)
+            let responseText: String
+            do {
+                let response = try await temporary.sendMessage(
+                    Message(userPrompt),
+                    maxOutputTokens: max(256, effectiveMaxOutputTokens(settings: settings)),
+                    thinkingConfig: noThinking
+                )
+                responseText = response.toString
+            } catch {
+                await Task.detached(priority: .userInitiated) {
+                    temporary.close()
+                }.value
+                return nil
+            }
+            await Task.detached(priority: .userInitiated) {
+                temporary.close()
+            }.value
+            let cleaned = responseText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? nil : cleaned
         } catch {
             return nil
         }

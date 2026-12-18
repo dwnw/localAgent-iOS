@@ -430,7 +430,16 @@ struct ChatView: View {
 
     private var statusLine: some View {
         HStack(spacing: 8) {
-            if app.isResearching {
+            if app.isVerifyingAnswer {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Theme.secondaryLabel)
+                Text("Checking answer against sources…")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            } else if app.isResearching {
                 ProgressView()
                     .controlSize(.small)
                     .tint(Theme.secondaryLabel)

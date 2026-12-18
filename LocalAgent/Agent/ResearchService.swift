@@ -653,6 +653,9 @@ struct ResearchResult: Codable, Hashable, Sendable {
     let entities: [String]
     let searches: [String]
     let aspects: [String]
+    /// Aspects explicitly requested by the user (as opposed to default
+    /// comparison aspects used only for scoring).
+    let requestedAspects: [String]?
     let highlights: [ResearchHighlight]
     let sources: [ResearchSource]
     let evidenceCharacters: Int
@@ -663,6 +666,7 @@ struct ResearchResult: Codable, Hashable, Sendable {
         entities: [String],
         searches: [String],
         aspects: [String],
+        requestedAspects: [String]? = nil,
         highlights: [ResearchHighlight],
         sources: [ResearchSource],
         evidenceCharacters: Int,
@@ -672,6 +676,7 @@ struct ResearchResult: Codable, Hashable, Sendable {
         self.entities = entities
         self.searches = searches
         self.aspects = aspects
+        self.requestedAspects = requestedAspects
         self.highlights = highlights
         self.sources = sources
         self.evidenceCharacters = evidenceCharacters
@@ -717,9 +722,13 @@ struct ResearchService: Sendable {
         query: String,
         maxSources: Int = 4,
         compact: Bool = false,
+        evidenceBudgetCharacters: Int = 9000,
         now: Date = Date(),
         onProgress: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws -> ResearchResult {
+        let startedAt = Date()
+        let deadline = startedAt.addingTimeInterval(24)
+        let safeBudget = max(1200, evidenceBudgetCharacters)
         let plan = ResearchPlanner.plan(query: query, now: now)
         let currentYear = Calendar(identifier: .gregorian).component(.year, from: now)
         let yearString = String(currentYear)
@@ -759,7 +768,7 @@ struct ResearchService: Sendable {
                 year: yearString
             )
             var tagged = initialTagged
-            if !extraQueries.isEmpty {
+            if !extraQueries.isEmpty && Date() < deadline {
                 onProgress("Resolving product names…")
                 let extraTagged = await searchAll(queries: extraQueries)
                 let offset = plan.searches.count
@@ -768,6 +777,8 @@ struct ResearchService: Sendable {
                 }
                 allSearches.append(contentsOf: extraQueries)
                 record("refine", "Resolved \(resolvedEntities.joined(separator: " / ")) with \(extraQueries.count) follow-up queries")
+            } else if !extraQueries.isEmpty {
+                record("budget", "Skipped entity-refinement searches due to time budget")
             }
             roundSelected = selectSources(
                 from: tagged,
@@ -778,7 +789,15 @@ struct ResearchService: Sendable {
             guard !roundSelected.isEmpty else { throw ResearchError.noResults }
         }
 
-        let maxPassages = compact ? 2 : 3
+        let sourceBudget = max(600, Int(Double(safeBudget) * 0.7))
+        let perSourceBudget = max(180, sourceBudget / max(1, maxTotalSources))
+        let maxPassages = max(1, min(compact ? 2 : 3, perSourceBudget / 230))
+        let passageCharLimit = max(140, min(450, perSourceBudget / max(1, maxPassages)))
+        let highlightAspectCount = min(plan.aspects.count, compact ? 3 : 5)
+        let highlightCharLimit = max(
+            120,
+            min(380, max(1, Int(Double(safeBudget) * 0.3) / max(1, highlightAspectCount * 2)))
+        )
         var sources: [ResearchSource] = []
         var contentSignatures: [Set<String>] = []
         var highlights: [ResearchHighlight] = []
@@ -818,7 +837,7 @@ struct ResearchService: Sendable {
                         from: page.text,
                         plan: plan,
                         maxPassages: maxPassages
-                    )
+                    ).map { $0.truncated(to: passageCharLimit) }
                 } else {
                     title = item.result.title
                     urlString = item.result.url
@@ -851,10 +870,15 @@ struct ResearchService: Sendable {
             if sources.isEmpty {
                 throw ResearchError.noReadableSources
             }
-            highlights = buildHighlights(sources: sources, plan: plan, compact: compact)
+            highlights = buildHighlights(
+                sources: sources,
+                plan: plan,
+                compact: compact,
+                maxChars: highlightCharLimit
+            )
             record("round", "Round \(round + 1): \(sources.count) sources, \(highlights.count) highlights")
 
-            if round >= 1 || plan.directURL != nil {
+            if round >= 2 || plan.directURL != nil {
                 break
             }
 
@@ -874,6 +898,10 @@ struct ResearchService: Sendable {
                 "coverage",
                 "Missing aspects: \(missingAspects.isEmpty ? "none" : missingAspects.joined(separator: ", ")); missing entities: \(missingEntities.isEmpty ? "none" : missingEntities.joined(separator: ", "))"
             )
+            guard Date() < deadline else {
+                record("budget", "Time budget reached before filling missing evidence")
+                break
+            }
             let gapQueries = ResearchPlanner.gapQueries(
                 plan: plan,
                 entities: resolvedEntities,
@@ -911,6 +939,7 @@ struct ResearchService: Sendable {
             entities: resolvedEntities,
             searches: allSearches,
             aspects: plan.aspects,
+            requestedAspects: plan.requestedAspects,
             highlights: highlights,
             sources: sources,
             evidenceCharacters: evidenceCharacters,
@@ -921,7 +950,8 @@ struct ResearchService: Sendable {
     private func buildHighlights(
         sources: [ResearchSource],
         plan: ResearchPlanner.Plan,
-        compact: Bool
+        compact: Bool,
+        maxChars: Int
     ) -> [ResearchHighlight] {
         let requested = plan.requestedAspects
         let ordered = requested + plan.aspects.filter { !requested.contains($0) }
@@ -953,7 +983,7 @@ struct ResearchService: Sendable {
                 highlights.append(ResearchHighlight(
                     aspect: aspect,
                     sourceNumber: candidate.source.number,
-                    text: candidate.text.truncated(to: compact ? 300 : 380)
+                    text: candidate.text.truncated(to: min(compact ? 300 : 380, maxChars))
                 ))
             }
         }

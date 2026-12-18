@@ -10,17 +10,29 @@ struct ToolRuntimeConfig: Sendable {
     var braveAPIKey: String
     var tavilyAPIKey: String
     var compactModel: Bool
+    var contextLimit: Int
+    var maxOutputTokens: Int
+    var thinkingBudget: Int
+    var thinkingEnabled: Bool
 
     init(
         provider: SearchProvider,
         braveAPIKey: String,
         tavilyAPIKey: String,
-        compactModel: Bool = false
+        compactModel: Bool = false,
+        contextLimit: Int = 16_384,
+        maxOutputTokens: Int = 2048,
+        thinkingBudget: Int = 1024,
+        thinkingEnabled: Bool = false
     ) {
         self.provider = provider
         self.braveAPIKey = braveAPIKey
         self.tavilyAPIKey = tavilyAPIKey
         self.compactModel = compactModel
+        self.contextLimit = contextLimit
+        self.maxOutputTokens = maxOutputTokens
+        self.thinkingBudget = thinkingBudget
+        self.thinkingEnabled = thinkingEnabled
     }
 }
 
@@ -404,11 +416,20 @@ enum AgentToolbox {
                 let maxSources = min(max(Self.intArgument(args, "max_sources") ?? 4, 2), 6)
                 let config = configBox.current()
                 let service = ResearchService(config: config)
+                let budget = AgentHarness.evidenceBudgetCharacters(
+                    contextTokens: config.contextLimit,
+                    compact: config.compactModel,
+                    maxOutputTokens: config.maxOutputTokens,
+                    thinkingBudget: config.thinkingBudget,
+                    thinkingEnabled: config.thinkingEnabled
+                )
                 do {
                     let result = try await service.run(
                         query: query,
                         maxSources: maxSources,
                         compact: config.compactModel,
+                        evidenceBudgetCharacters: budget,
+                        now: Date(),
                         onProgress: progress
                     )
                     let payload = AgentHarness.researchPayload(for: result)
