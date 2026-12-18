@@ -124,18 +124,42 @@ final class StateTests: XCTestCase {
         ]
         chat.compactedThroughCount = 2
         let replay = LLMEngine.replayTurns(from: chat)
-        XCTAssertEqual(replay.count, 3)
+        XCTAssertEqual(replay.count, 4)
         XCTAssertEqual(replay[0].role, .user)
         XCTAssertEqual(replay[0].text, "Second question")
         XCTAssertEqual(replay[1].role, .assistant)
         XCTAssertEqual(replay[1].text, "Second answer\n\nSecond answer part two")
-        XCTAssertEqual(replay[2].text, "Third answer")
+        XCTAssertEqual(replay[2].role, .user)
+        XCTAssertEqual(replay[2].text, "Third question")
+        XCTAssertEqual(replay[3].role, .assistant)
+        XCTAssertEqual(replay[3].text, "Third answer")
 
         chat.compactedThroughCount = 0
         let fullReplay = LLMEngine.replayTurns(from: chat)
+        XCTAssertEqual(fullReplay.count, 6)
         XCTAssertEqual(fullReplay.first?.text, "Old question")
         XCTAssertEqual(fullReplay.last?.text, "Third answer")
         XCTAssertEqual(fullReplay.filter { $0.text == "Failed" }.count, 0)
+
+        // A failed turn in the middle leaves two user messages in a row; the
+        // trailing unanswered user turn is dropped so the next prompt is not duplicated.
+        var failedChat = ChatSession()
+        failedChat.messages = [
+            ChatMessage(role: .user, text: "Question one"),
+            ChatMessage(role: .assistant, text: "", isError: true, notice: "boom", noticeKind: .error)
+        ]
+        XCTAssertTrue(LLMEngine.replayTurns(from: failedChat).isEmpty)
+
+        failedChat.messages = [
+            ChatMessage(role: .user, text: "Question zero"),
+            ChatMessage(role: .assistant, text: "Answer zero"),
+            ChatMessage(role: .user, text: "Question one"),
+            ChatMessage(role: .assistant, text: "", isError: true, notice: "boom", noticeKind: .error)
+        ]
+        let recovered = LLMEngine.replayTurns(from: failedChat)
+        XCTAssertEqual(recovered.count, 2)
+        XCTAssertEqual(recovered[0].text, "Question zero")
+        XCTAssertEqual(recovered[1].text, "Answer zero")
     }
 
     func testCompatibilityLogic() {
