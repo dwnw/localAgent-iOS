@@ -1,5 +1,7 @@
 # LocalAgent for iOS
 
+[![iOS CI](https://github.com/dwnw/localAgent-iOS/actions/workflows/ios.yml/badge.svg)](https://github.com/dwnw/localAgent-iOS/actions/workflows/ios.yml)
+
 A private, on-device AI agent for iPhone and iPad. LocalAgent runs small language models locally with Google's [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) runtime, gives them live web tools, and keeps long conversations going with a long context window and explicit memory compaction.
 
 No account, no API proxy, no cloud inference. Only search queries and page requests leave the device when the agent uses a web tool.
@@ -148,7 +150,7 @@ The native KV cache is fixed at engine load (`maxNumTokens`). LocalAgent never s
 
 - Prompts, chat history and reasoning are processed and stored on-device only.
 - Search queries are sent only to the selected search provider when the model calls `web_search`.
-- Page URLs are fetched directly from the device when the model calls `fetch_url`; localhost and private-network targets are blocked.
+- Page URLs are fetched directly from the device when the model calls `fetch_url`; localhost, link-local and private-network targets are blocked. Public HTTP and HTTPS pages can be read, which is why App Transport Security allows arbitrary loads for this read-only fetcher.
 - Downloads come from Hugging Face (`litert-community` repositories).
 - Chat transcripts are stored in Application Support on-device. Downloaded models are excluded from backups.
 

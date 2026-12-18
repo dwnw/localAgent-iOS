@@ -241,10 +241,15 @@ final class ModelManager {
         task.cancel(byProducingResumeData: { [weak self] data in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // Ignore stale callbacks if the download was resumed, cancelled or
+                // already completed while resume data was being produced.
+                guard self.activeTaskIDs[id] == nil,
+                      let current = self.progress[id],
+                      case .paused = current.phase else { return }
                 if let data, !data.isEmpty {
                     self.resumeData[id] = data
                     ModelStorage.saveResumeData(data, for: id)
-                } else if let current = self.progress[id], case .paused = current.phase {
+                } else {
                     // No resume blob: the next attempt has to start from zero.
                     self.resumeData[id] = nil
                     ModelStorage.clearResumeData(for: id)

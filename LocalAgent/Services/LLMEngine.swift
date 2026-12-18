@@ -259,7 +259,7 @@ final class LLMEngine {
                 engine = candidate
                 contextLimit = appliedContext
                 capabilities = LLMRuntimeCapabilities(
-                    maxContextTokens: modelMax,
+                    maxContextTokens: inspected.maxContextTokens,
                     isDynamicContext: inspected.isDynamicContext,
                     supportsThinking: inspected.supportsThinking,
                     supportsFunctionCalling: inspected.supportsFunctionCalling,

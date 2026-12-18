@@ -35,7 +35,12 @@ struct CompactionLimits {
     let wordBudget: Int
 
     init(contextLimit: Int) {
-        if contextLimit >= 16_384 {
+        if contextLimit >= 65_536 {
+            chunkChars = 24_000
+            summaryChars = 8_000
+            wordBudget = 450
+            maxOutputTokens = 1000
+        } else if contextLimit >= 16_384 {
             chunkChars = 12_000
             summaryChars = 6_000
             wordBudget = 350
@@ -140,7 +145,9 @@ final class AppModel {
             if !caps.isDynamicContext, caps.maxContextTokens > 0 {
                 return [caps.maxContextTokens]
             }
-            let maxContext = caps.maxContextTokens > 0 ? caps.maxContextTokens : model.maxContextTokens
+            let maxContext = caps.maxContextTokens > 0
+                ? caps.maxContextTokens
+                : max(model.maxContextTokens, engine.contextLimit)
             return Self.contextChoices(upTo: maxContext)
         }
         return Self.contextChoices(upTo: model.maxContextTokens)
@@ -239,7 +246,7 @@ final class AppModel {
         }
         let compatibility = DeviceCapabilities.compatibility(for: model)
         guard compatibility.isSupported else {
-            alert = AppAlert(title: "Not enough memory", message: compatibility.message)
+            alert = AppAlert(title: "Can't run this model", message: compatibility.message)
             return
         }
         let changed = settings.selectedModelID != model.id
@@ -269,7 +276,7 @@ final class AppModel {
         }
         let compatibility = DeviceCapabilities.compatibility(for: model)
         guard compatibility.isSupported else {
-            alert = AppAlert(title: "Not enough memory", message: compatibility.message)
+            alert = AppAlert(title: "Can't run this model", message: compatibility.message)
             return
         }
         await engine.load(model: model, fileURL: fileURL, settings: settings)
@@ -463,7 +470,7 @@ final class AppModel {
         }
         let compatibility = DeviceCapabilities.compatibility(for: model)
         guard compatibility.isSupported else {
-            alert = AppAlert(title: "Not enough memory", message: compatibility.message, showsModelsButton: true)
+            alert = AppAlert(title: "Can't run this model", message: compatibility.message, showsModelsButton: true)
             return false
         }
 

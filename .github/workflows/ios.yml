@@ -44,13 +44,21 @@ jobs:
             -derivedDataPath build/DerivedData \
             -quiet
 
+      - name: Pick an iPhone Simulator
+        id: sim
+        run: |
+          DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c 'import json, sys; data = json.load(sys.stdin)["devices"]; devices = [(runtime, d["name"], d["udid"]) for runtime, items in data.items() if "iOS" in runtime for d in items if d.get("isAvailable") and d["name"].startswith("iPhone")]; print(sorted(devices)[-1][2] if devices else "")')
+          test -n "$DEVICE_ID"
+          echo "Picked simulator $DEVICE_ID"
+          echo "id=$DEVICE_ID" >> "$GITHUB_OUTPUT"
+
       - name: Build for simulator
         run: |
           set -o pipefail
           xcodebuild build-for-testing \
             -project LocalAgent.xcodeproj \
             -scheme LocalAgent \
-            -destination 'generic/platform=iOS Simulator' \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.id }}" \
             -derivedDataPath build/DerivedData \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
@@ -60,13 +68,10 @@ jobs:
       - name: Run unit tests
         run: |
           set -o pipefail
-          DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c 'import json, sys; data = json.load(sys.stdin)["devices"]; devices = [(runtime, d["name"], d["udid"]) for runtime, items in data.items() if "iOS" in runtime for d in items if d.get("isAvailable") and d["name"].startswith("iPhone")]; print(sorted(devices)[-1][2] if devices else "")')
-          test -n "$DEVICE_ID"
-          echo "Testing on simulator $DEVICE_ID"
           xcodebuild test-without-building \
             -project LocalAgent.xcodeproj \
             -scheme LocalAgent \
-            -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.id }}" \
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             -quiet
