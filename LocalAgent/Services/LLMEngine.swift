@@ -204,12 +204,20 @@ final class LLMEngine {
             return
         }
 
-        let modelMax = inspected.maxContextTokens > 0 ? inspected.maxContextTokens : options.fallbackMaxContext
+        // `maxContextTokens()` reports the bundle's default context, which can
+        // be much lower than what a dynamic runtime actually accepts (for
+        // example Gemma 4 works up to 128K even when metadata defaults lower).
+        // For dynamic bundles the catalog maximum is the real upper bound; for
+        // static graphs the reported size is fixed.
+        let metadataContext = inspected.maxContextTokens > 0 ? inspected.maxContextTokens : options.fallbackMaxContext
+        let effectiveMaxContext: Int
         let appliedContext: Int
-        if !inspected.isDynamicContext, inspected.maxContextTokens > 0 {
-            appliedContext = inspected.maxContextTokens
+        if inspected.isDynamicContext {
+            effectiveMaxContext = max(metadataContext, options.fallbackMaxContext)
+            appliedContext = min(max(options.requestedContextTokens, 1024), max(1024, effectiveMaxContext))
         } else {
-            appliedContext = min(max(options.requestedContextTokens, 1024), max(1024, modelMax))
+            effectiveMaxContext = max(1024, metadataContext)
+            appliedContext = effectiveMaxContext
         }
 
         if inspected.supportsGPU && !inspected.supportsCPU && (options.isSimulator || options.backendPreference == .cpu) {
@@ -265,7 +273,7 @@ final class LLMEngine {
                 loadedModel = options.model
                 contextLimit = appliedContext
                 capabilities = LLMRuntimeCapabilities(
-                    maxContextTokens: inspected.maxContextTokens,
+                    maxContextTokens: effectiveMaxContext,
                     isDynamicContext: inspected.isDynamicContext,
                     supportsThinking: inspected.supportsThinking,
                     supportsFunctionCalling: inspected.supportsFunctionCalling,
