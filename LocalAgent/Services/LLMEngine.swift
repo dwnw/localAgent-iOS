@@ -402,7 +402,8 @@ final class LLMEngine {
         configBox.update(ToolRuntimeConfig(
             provider: settings.searchProvider,
             braveAPIKey: settings.braveAPIKey,
-            tavilyAPIKey: settings.tavilyAPIKey
+            tavilyAPIKey: settings.tavilyAPIKey,
+            compactModel: loadedModel?.id == "gemma-4-e2b"
         ))
         let agentMode = settings.agentModeEnabled
         let runtime = runtimeSettings(settings)

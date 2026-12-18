@@ -9,6 +9,19 @@ struct ToolRuntimeConfig: Sendable {
     var provider: SearchProvider
     var braveAPIKey: String
     var tavilyAPIKey: String
+    var compactModel: Bool
+
+    init(
+        provider: SearchProvider,
+        braveAPIKey: String,
+        tavilyAPIKey: String,
+        compactModel: Bool = false
+    ) {
+        self.provider = provider
+        self.braveAPIKey = braveAPIKey
+        self.tavilyAPIKey = tavilyAPIKey
+        self.compactModel = compactModel
+    }
 }
 
 final class ToolConfigBox: @unchecked Sendable {
@@ -61,7 +74,13 @@ final class ToolEventBus: @unchecked Sendable {
 enum AgentToolPayload: Sendable {
     case object([String: String])
     case results([[String: String]])
-    case research(query: String, searches: [String], sources: [[String: String]])
+    case research(
+        query: String,
+        searches: [String],
+        aspects: [String],
+        highlights: [[String: String]],
+        sources: [[String: String]]
+    )
     case text(String)
 
     var rawValue: Any {
@@ -82,11 +101,23 @@ enum AgentToolPayload: Sendable {
                 array.append(dictionary)
             }
             return array
-        case .research(let query, let searches, let sources):
+        case .research(let query, let searches, let aspects, let highlights, let sources):
             var dictionary: [String: Any] = [
                 "query": Self.sanitize(query),
-                "searches": searches.map { Self.sanitize($0) }
+                "searches": searches.map { Self.sanitize($0) },
+                "aspects": aspects.map { Self.sanitize($0) }
             ]
+            if !highlights.isEmpty {
+                var highlightArray: [Any] = []
+                for highlight in highlights {
+                    var entry: [String: Any] = [:]
+                    for (key, value) in highlight {
+                        entry[key] = Self.sanitize(value)
+                    }
+                    highlightArray.append(entry)
+                }
+                dictionary["highlights"] = highlightArray
+            }
             var sourceArray: [Any] = []
             for source in sources {
                 var entry: [String: Any] = [:]
@@ -121,14 +152,37 @@ enum AgentToolPayload: Sendable {
                 let snippet = Self.sanitize(row["snippet"] ?? "")
                 return "\(number). \(title)\n\(url)\n\(snippet)"
             }.joined(separator: "\n\n")
-        case .research(_, _, let sources):
-            return sources.enumerated().map { index, source in
-                let number = source["number"] ?? "\(index + 1)"
-                let title = Self.sanitize(source["title"] ?? "")
-                let url = Self.sanitize(source["url"] ?? "")
-                let evidence = Self.sanitize(source["evidence"] ?? "")
-                return "\(number). \(title)\n\(url)\n\(evidence)"
-            }.joined(separator: "\n\n")
+        case .research(_, let searches, let aspects, let highlights, let sources):
+            var parts: [String] = []
+            if !searches.isEmpty {
+                let lines = searches.enumerated().map { index, query in
+                    "\(index + 1). \(Self.sanitize(query))"
+                }.joined(separator: "\n")
+                parts.append("Planned searches:\n\(lines)")
+            }
+            if !aspects.isEmpty {
+                parts.append("Aspects: \(aspects.map { Self.sanitize($0) }.joined(separator: ", "))")
+            }
+            if !highlights.isEmpty {
+                let lines = highlights.map { highlight in
+                    let aspect = Self.sanitize(highlight["aspect"] ?? "")
+                    let source = Self.sanitize(highlight["source"] ?? "?")
+                    let text = Self.sanitize(highlight["text"] ?? "")
+                    return "[\(source)] \(aspect): \(text)"
+                }.joined(separator: "\n")
+                parts.append("Aspect highlights:\n\(lines)")
+            }
+            if !sources.isEmpty {
+                let lines = sources.enumerated().map { index, source in
+                    let number = source["number"] ?? "\(index + 1)"
+                    let title = Self.sanitize(source["title"] ?? "")
+                    let url = Self.sanitize(source["url"] ?? "")
+                    let evidence = Self.sanitize(source["evidence"] ?? "")
+                    return "\(number). \(title)\n\(url)\n\(evidence)"
+                }.joined(separator: "\n\n")
+                parts.append("Sources:\n\(lines)")
+            }
+            return parts.joined(separator: "\n\n")
         }
     }
 
@@ -178,7 +232,7 @@ struct AgentToolSpec: Sendable {
     let description: String
     let parametersJSON: String
     let describe: @Sendable ([String: Any]) -> String
-    let run: @Sendable ([String: Any]) async -> AgentToolResult
+    let run: @Sendable ([String: Any], @escaping @Sendable (String) -> Void) async -> AgentToolResult
 
     var definitionJSON: String {
         var parameters: Any = ["type": "object", "properties": [String: Any]()]
@@ -225,7 +279,18 @@ struct AppOpenAPITool: ToolProtocol, Sendable {
             startedAt: startedAt
         ))
 
-        let result = await spec.run(arguments)
+        let result = await spec.run(arguments) { [bus, spec, activityID, detail, startedAt] progress in
+            bus.emit(ToolActivity(
+                id: activityID,
+                toolName: spec.name,
+                displayName: spec.displayName,
+                iconName: spec.iconName,
+                detail: detail,
+                status: .running,
+                resultSummary: progress,
+                startedAt: startedAt
+            ))
+        }
         let finishedAt = Date()
         let preview = result.resultPreview ?? result.outputPreview
         bus.emit(ToolActivity(
@@ -236,7 +301,7 @@ struct AppOpenAPITool: ToolProtocol, Sendable {
             detail: detail,
             status: result.isError ? .failed : .succeeded,
             resultSummary: result.resultSummary,
-            resultPreview: preview.truncated(to: 1200),
+            resultPreview: preview.truncated(to: 1800),
             sources: result.sources,
             startedAt: startedAt,
             finishedAt: finishedAt,
@@ -332,7 +397,7 @@ enum AgentToolbox {
                 let query = Self.stringArgument(args, "query") ?? ""
                 return query.isEmpty ? "Planning research…" : "“\(query)”"
             },
-            run: { args in
+            run: { args, progress in
                 guard let query = Self.stringArgument(args, "query") else {
                     return .error("deep_research requires a non-empty \"query\" argument.")
                 }
@@ -340,7 +405,12 @@ enum AgentToolbox {
                 let config = configBox.current()
                 let service = ResearchService(config: config)
                 do {
-                    let result = try await service.run(query: query, maxSources: maxSources)
+                    let result = try await service.run(
+                        query: query,
+                        maxSources: maxSources,
+                        compact: config.compactModel,
+                        onProgress: progress
+                    )
                     let rows: [[String: String]] = result.sources.map { source in
                         var row = [
                             "number": "\(source.number)",
@@ -354,6 +424,13 @@ enum AgentToolbox {
                         }
                         return row
                     }
+                    let highlights: [[String: String]] = result.highlights.map { highlight in
+                        [
+                            "aspect": highlight.aspect,
+                            "source": "\(highlight.sourceNumber)",
+                            "text": highlight.text
+                        ]
+                    }
                     let sourceReferences: [SourceReference] = result.sources.compactMap { source in
                         guard let url = URL(string: source.url) else { return nil }
                         return SourceReference(
@@ -362,23 +439,19 @@ enum AgentToolbox {
                             snippet: source.passages.first.map { $0.truncated(to: 180) }
                         )
                     }
-                    let preview = result.sources.map { source in
-                        let evidence = source.passages.joined(separator: "\n\n")
-                        var header = "\(source.number). \(source.title)\n\(source.url)"
-                        if let published = source.published, !published.isEmpty {
-                            header += "\nPublished: \(published)"
-                        }
-                        return "\(header)\n\(evidence)"
-                    }.joined(separator: "\n\n")
+                    let payload = AgentToolPayload.research(
+                        query: result.query,
+                        searches: result.searches,
+                        aspects: result.aspects,
+                        highlights: highlights,
+                        sources: rows
+                    )
                     let sourceWord = result.sources.count == 1 ? "source" : "sources"
+                    let queryWord = result.searches.count == 1 ? "query" : "queries"
                     return AgentToolResult(
-                        payload: .research(
-                            query: result.query,
-                            searches: result.searches,
-                            sources: rows
-                        ),
-                        resultSummary: "\(result.sources.count) \(sourceWord) · \(result.evidenceCharacters) chars",
-                        resultPreview: preview,
+                        payload: payload,
+                        resultSummary: "\(result.sources.count) \(sourceWord) · \(result.searches.count) \(queryWord) · \(result.evidenceCharacters) chars",
+                        resultPreview: payload.previewText,
                         sources: sourceReferences,
                         isError: false
                     )
@@ -404,7 +477,7 @@ enum AgentToolbox {
             }
             """,
             describe: { _ in "Checking the local clock" },
-            run: { _ in
+            run: { _, _ in
                 let now = Date()
                 let timeZone = TimeZone.current
                 let locale = Locale(identifier: "en_US_POSIX")

@@ -132,6 +132,8 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertTrue(result.sources.allSatisfy { !$0.passages.isEmpty })
         XCTAssertTrue(result.searches.count >= 3)
         XCTAssertGreaterThan(result.evidenceCharacters, 0)
+        XCTAssertFalse(result.highlights.isEmpty)
+        XCTAssertTrue(result.highlights.allSatisfy { result.sources.map(\.number).contains($0.sourceNumber) })
     }
 
     func testDirectURLResearchFetchesThatPage() async throws {

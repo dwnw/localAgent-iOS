@@ -300,6 +300,9 @@ struct ToolActivitySection: View {
 
     private func title(for activity: ToolActivity) -> String {
         if activity.status == .running {
+            if let summary = activity.resultSummary, !summary.isEmpty {
+                return summary
+            }
             switch activity.toolName {
             case "deep_research": return "Researching multiple sources…"
             case "web_search": return "Searching the web…"

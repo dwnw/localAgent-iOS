@@ -111,6 +111,15 @@ enum ResearchPlanner {
         }
     }
 
+    static func aspectTerms(_ aspect: String) -> Set<String> {
+        var terms: Set<String> = [aspect]
+        if let entry = aspectLexicon.first(where: { $0.name == aspect }) {
+            terms.formUnion(entry.keywords)
+            terms.formUnion(tokenize(entry.keywords.joined(separator: " ")))
+        }
+        return terms
+    }
+
     private static func comparisonPair(in query: String) -> (String, String)? {
         let patterns = [
             "(?:what(?:'s| is| are)?(?: the)? )?differences? between (.+?) and (.+)",
@@ -534,9 +543,17 @@ struct ResearchSource: Equatable, Sendable {
     let passages: [String]
 }
 
+struct ResearchHighlight: Equatable, Sendable {
+    let aspect: String
+    let sourceNumber: Int
+    let text: String
+}
+
 struct ResearchResult: Equatable, Sendable {
     let query: String
     let searches: [String]
+    let aspects: [String]
+    let highlights: [ResearchHighlight]
     let sources: [ResearchSource]
     let evidenceCharacters: Int
 }
@@ -575,15 +592,22 @@ struct ResearchService: Sendable {
         let score: Double
     }
 
-    func run(query: String, maxSources: Int = 4, now: Date = Date()) async throws -> ResearchResult {
+    func run(
+        query: String,
+        maxSources: Int = 4,
+        compact: Bool = false,
+        now: Date = Date(),
+        onProgress: @escaping @Sendable (String) -> Void = { _ in }
+    ) async throws -> ResearchResult {
         let plan = ResearchPlanner.plan(query: query, now: now)
         let currentYear = Calendar(identifier: .gregorian).component(.year, from: now)
         let yearString = String(currentYear)
-        let sourceLimit = min(max(maxSources, 2), 6)
+        let sourceLimit = min(max(maxSources, 2), compact ? 3 : 6)
         let selected: [RankedResult]
         var allSearches = plan.searches
 
         if let directURL = plan.directURL {
+            onProgress("Reading page…")
             let host = URL(string: directURL)?.host ?? directURL
             selected = [
                 RankedResult(
@@ -593,6 +617,7 @@ struct ResearchService: Sendable {
                 )
             ]
         } else {
+            onProgress("Searching \(plan.searches.count) queries…")
             let initialTagged = await searchAll(queries: plan.searches)
             guard !initialTagged.isEmpty else { throw ResearchError.noResults }
             let extraQueries = ResearchPlanner.refinementQueries(
@@ -602,6 +627,7 @@ struct ResearchService: Sendable {
             )
             var tagged = initialTagged
             if !extraQueries.isEmpty {
+                onProgress("Resolving product names…")
                 let extraTagged = await searchAll(queries: extraQueries)
                 let offset = plan.searches.count
                 for item in extraTagged {
@@ -618,9 +644,12 @@ struct ResearchService: Sendable {
             guard !selected.isEmpty else { throw ResearchError.noResults }
         }
 
+        onProgress("Reading \(selected.count) pages…")
         let fetched = await fetchAll(selected)
+        onProgress("Selecting evidence…")
         var sources: [ResearchSource] = []
         var contentSignatures: [Set<String>] = []
+        let maxPassages = compact ? 2 : 3
         for (index, item) in selected.enumerated() {
             let page = fetched[index]
             let title: String
@@ -641,7 +670,11 @@ struct ResearchService: Sendable {
                 let host = page.url.host ?? ""
                 domain = host.replacingOccurrences(of: "www.", with: "")
                 published = page.publishedDate
-                passages = ResearchEvidence.selectPassages(from: page.text, plan: plan)
+                passages = ResearchEvidence.selectPassages(
+                    from: page.text,
+                    plan: plan,
+                    maxPassages: maxPassages
+                )
             } else {
                 title = item.result.title
                 urlString = item.result.url
@@ -669,15 +702,58 @@ struct ResearchService: Sendable {
         }
 
         guard !sources.isEmpty else { throw ResearchError.noReadableSources }
+        let highlights = buildHighlights(sources: sources, plan: plan, compact: compact)
         let evidenceCharacters = sources.reduce(0) { total, source in
             total + source.passages.reduce(0) { $0 + $1.count }
         }
         return ResearchResult(
             query: plan.originalQuery,
             searches: allSearches,
+            aspects: plan.aspects,
+            highlights: highlights,
             sources: sources,
             evidenceCharacters: evidenceCharacters
         )
+    }
+
+    private func buildHighlights(
+        sources: [ResearchSource],
+        plan: ResearchPlanner.Plan,
+        compact: Bool
+    ) -> [ResearchHighlight] {
+        let aspects = Array(plan.aspects.prefix(compact ? 3 : 4))
+        guard !aspects.isEmpty else { return [] }
+        let entityTerms = plan.entities.reduce(into: Set<String>()) {
+            $0.formUnion(ResearchPlanner.entityTokens($1))
+        }
+        var highlights: [ResearchHighlight] = []
+
+        for aspect in aspects {
+            let terms = ResearchPlanner.aspectTerms(aspect)
+            var candidates: [(source: ResearchSource, text: String, score: Double)] = []
+            for source in sources {
+                for passage in source.passages {
+                    let tokens = ResearchPlanner.tokenize(passage)
+                    let aspectHits = tokens.intersection(terms).count
+                    guard aspectHits > 0 else { continue }
+                    let entityHits = tokens.intersection(entityTerms).count
+                    let score = Double(aspectHits) * 1.5 + Double(entityHits) * 1.2
+                    candidates.append((source, passage, score))
+                }
+            }
+            candidates.sort { $0.score > $1.score }
+            var usedSources = Set<Int>()
+            for candidate in candidates {
+                guard usedSources.count < 2 else { break }
+                guard usedSources.insert(candidate.source.number).inserted else { continue }
+                highlights.append(ResearchHighlight(
+                    aspect: aspect,
+                    sourceNumber: candidate.source.number,
+                    text: candidate.text.truncated(to: compact ? 300 : 380)
+                ))
+            }
+        }
+        return highlights
     }
 
     private func searchAll(queries: [String]) async -> [(queryIndex: Int, result: SearchResult)] {

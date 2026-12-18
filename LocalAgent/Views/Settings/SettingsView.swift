@@ -63,7 +63,20 @@ struct AgentSettingsSection: View {
                     }
                 }
             }
-            .disabled(app.isTestingSearch)
+            .disabled(app.isTestingSearch || app.isTestingResearch)
+
+            Button {
+                Task { @MainActor in await app.testDeepResearch() }
+            } label: {
+                HStack {
+                    Text("Test deep research")
+                    Spacer()
+                    if app.isTestingResearch {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+            }
+            .disabled(app.isTestingSearch || app.isTestingResearch)
 
             NavigationLink {
                 SystemPromptView()

@@ -87,6 +87,7 @@ final class AppModel {
     var isStopping: Bool = false
     var compactionStatus: String?
     var isTestingSearch: Bool = false
+    var isTestingResearch: Bool = false
     var scrollTick: Int = 0
 
     // MARK: Services
@@ -983,6 +984,45 @@ final class AppModel {
             }
         } catch {
             alert = AppAlert(title: "Web search failed", message: error.localizedDescription)
+        }
+    }
+
+    func testDeepResearch() async {
+        guard !isTestingResearch else { return }
+        isTestingResearch = true
+        defer { isTestingResearch = false }
+        let compact = selectedModel.id == "gemma-4-e2b"
+        let config = ToolRuntimeConfig(
+            provider: settings.searchProvider,
+            braveAPIKey: settings.braveAPIKey,
+            tavilyAPIKey: settings.tavilyAPIKey,
+            compactModel: compact
+        )
+        let service = ResearchService(config: config)
+        do {
+            let result = try await service.run(
+                query: "iPhone vs Samsung latest flagship camera battery review",
+                maxSources: 3,
+                compact: compact
+            )
+            let queries = result.searches.enumerated().map { index, query in
+                "\(index + 1). \(query)"
+            }.joined(separator: "\n")
+            let sources = result.sources.map { source in
+                "\(source.number). \(source.title) — \(source.domain)"
+            }.joined(separator: "\n")
+            let highlight = result.highlights.first.map { highlight in
+                "[\(highlight.aspect)] \(highlight.text.truncated(to: 220))"
+            } ?? "No aspect highlights extracted."
+            alert = AppAlert(
+                title: "Deep research is working",
+                message: "Ran \(result.searches.count) searches, read \(result.sources.count) sources and extracted \(result.evidenceCharacters) characters of evidence with \(result.highlights.count) aspect highlights.\n\nSearches:\n\(queries)\n\nSources:\n\(sources)\n\nExample highlight:\n\(highlight)"
+            )
+        } catch {
+            alert = AppAlert(
+                title: "Deep research failed",
+                message: error.localizedDescription
+            )
         }
     }
 

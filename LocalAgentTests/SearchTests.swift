@@ -85,13 +85,18 @@ final class SearchTests: XCTestCase {
         let research = AgentToolPayload.research(
             query: "compare phones",
             searches: ["a", "b"],
+            aspects: ["camera", "battery"],
+            highlights: [["aspect": "camera", "source": "1", "text": "Better zoom"]],
             sources: [["number": "1", "title": "Review", "url": "https://example.com", "evidence": "Details"]]
         )
         let researchObject = research.rawValue as? [String: Any]
         XCTAssertEqual(researchObject?["query"] as? String, "compare phones")
+        XCTAssertEqual(researchObject?["aspects"] as? [String], ["camera", "battery"])
         let sourceObjects = researchObject?["sources"] as? [Any]
         let firstSource = sourceObjects?.first as? [String: Any]
         XCTAssertEqual(firstSource?["number"] as? String, "1")
+        XCTAssertTrue(research.previewText.contains("Planned searches"))
+        XCTAssertTrue(research.previewText.contains("Aspect highlights"))
     }
 
     @MainActor
