@@ -1,8 +1,8 @@
 import Foundation
 import SwiftUI
 
-/// A compact right-side slide-over with a toolbar for quick actions and the
-/// list of previous chats. It leaves the chat visible on the left instead of
+/// A compact left-side slide-over with a toolbar for quick actions and the
+/// list of previous chats. It leaves the chat visible on the right instead of
 /// taking over the whole screen.
 struct HistoryView: View {
     @Environment(AppModel.self) private var app
@@ -28,16 +28,16 @@ struct HistoryView: View {
             }
         }
         .background(Theme.background)
-        .offset(x: max(0, dragOffset))
+        .offset(x: min(0, dragOffset))
         .simultaneousGesture(
             DragGesture(minimumDistance: 20)
                 .onChanged { value in
                     guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                    dragOffset = max(0, value.translation.width)
+                    dragOffset = min(0, value.translation.width)
                 }
                 .onEnded { value in
                     let horizontal = abs(value.translation.width) > abs(value.translation.height)
-                    if horizontal && (value.translation.width > 70 || value.predictedEndTranslation.width > 140) {
+                    if horizontal && (value.translation.width < -70 || value.predictedEndTranslation.width < -140) {
                         app.closeChats()
                     }
                     withAnimation(.easeOut(duration: 0.18)) {

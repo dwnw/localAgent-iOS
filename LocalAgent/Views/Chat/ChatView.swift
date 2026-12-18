@@ -30,7 +30,7 @@ struct ChatView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            ZStack(alignment: .trailing) {
+            ZStack(alignment: .leading) {
                 chatLayer
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         composer
@@ -52,21 +52,21 @@ struct ChatView: View {
                         .frame(maxHeight: .infinity)
                         .background(
                             UnevenRoundedRectangle(
-                                topLeadingRadius: 16,
-                                bottomLeadingRadius: 16,
+                                bottomTrailingRadius: 16,
+                                topTrailingRadius: 16,
                                 style: .continuous
                             )
                             .fill(Theme.background)
                         )
                         .clipShape(
                             UnevenRoundedRectangle(
-                                topLeadingRadius: 16,
-                                bottomLeadingRadius: 16,
+                                bottomTrailingRadius: 16,
+                                topTrailingRadius: 16,
                                 style: .continuous
                             )
                         )
-                        .shadow(color: Color.black.opacity(0.16), radius: 14, x: -4, y: 0)
-                        .transition(.move(edge: .trailing))
+                        .shadow(color: Color.black.opacity(0.16), radius: 14, x: 4, y: 0)
+                        .transition(.move(edge: .leading))
                         .zIndex(2)
                 }
             }
@@ -77,8 +77,8 @@ struct ChatView: View {
                         guard !app.isChatsOpen else { return }
                         let horizontal = abs(value.translation.width) > abs(value.translation.height)
                         guard horizontal,
-                              value.startLocation.x > geometry.size.width - 28,
-                              value.translation.width < -50 else { return }
+                              value.startLocation.x < 28,
+                              value.translation.width > 50 else { return }
                         app.openChats()
                     }
             )

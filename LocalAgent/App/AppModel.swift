@@ -79,7 +79,7 @@ final class AppModel {
     /// Navigation path for the root NavigationStack. The chat is the root;
     /// Models and Settings are pushed on top of it.
     var route: [AppRoute] = []
-    /// Right-side slide-over with previous chats and quick actions.
+    /// Left-side slide-over with previous chats and quick actions.
     var isChatsOpen: Bool = false
     var alert: AppAlert?
     var isGenerating: Bool = false
