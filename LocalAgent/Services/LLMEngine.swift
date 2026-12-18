@@ -523,6 +523,12 @@ final class LLMEngine {
                         thinkingConfig: self.messageThinkingConfig(settings: settings)
                     )
 
+                    // Coalesce fast token streams into ~20 UI updates per second so
+                    // markdown parsing and SwiftUI layout stay smooth.
+                    var pendingText = ""
+                    var pendingThinking = ""
+                    var lastFlush = Date()
+
                     for try await chunk in stream {
                         if Task.isCancelled { break }
                         if let reason = chunk.finishReason {
@@ -530,14 +536,39 @@ final class LLMEngine {
                             continue
                         }
                         for (channel, value) in chunk.channels where channel != "tool_call" && !value.isEmpty {
-                            if firstTokenAt == nil { firstTokenAt = Date() }
-                            continuation.yield(.thinking(value))
+                            pendingThinking += value
                         }
                         for content in chunk.contents {
                             if case .text(let text) = content, !text.isEmpty {
-                                if firstTokenAt == nil { firstTokenAt = Date() }
-                                continuation.yield(.text(text))
+                                pendingText += text
                             }
+                        }
+                        if !pendingText.isEmpty || !pendingThinking.isEmpty {
+                            let now = Date()
+                            if now.timeIntervalSince(lastFlush) >= 0.05 || pendingText.count + pendingThinking.count >= 72 {
+                                if !pendingThinking.isEmpty {
+                                    if firstTokenAt == nil { firstTokenAt = now }
+                                    continuation.yield(.thinking(pendingThinking))
+                                    pendingThinking = ""
+                                }
+                                if !pendingText.isEmpty {
+                                    if firstTokenAt == nil { firstTokenAt = now }
+                                    continuation.yield(.text(pendingText))
+                                    pendingText = ""
+                                }
+                                lastFlush = now
+                            }
+                        }
+                    }
+
+                    if !Task.isCancelled {
+                        if !pendingThinking.isEmpty {
+                            if firstTokenAt == nil { firstTokenAt = Date() }
+                            continuation.yield(.thinking(pendingThinking))
+                        }
+                        if !pendingText.isEmpty {
+                            if firstTokenAt == nil { firstTokenAt = Date() }
+                            continuation.yield(.text(pendingText))
                         }
                     }
 

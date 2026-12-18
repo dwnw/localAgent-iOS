@@ -6,321 +6,221 @@ struct SuggestionItem: Identifiable {
     let icon: String
     let title: String
     let prompt: String
-    let color: Color
 }
 
 struct EmptyStateView: View {
     @Environment(AppModel.self) private var app
+    var onOpenModelPicker: () -> Void
     var onSuggestion: (String) -> Void
 
     private static let suggestions: [SuggestionItem] = [
         SuggestionItem(
             id: "news",
-            icon: "globe.americas.fill",
-            title: "Research live",
-            prompt: "What are the biggest AI announcements this week? Search the web and cite your sources.",
-            color: Color(hex: 0x3F6CF5)
+            icon: "globe",
+            title: "Research the latest AI news with sources",
+            prompt: "What are the biggest AI announcements this week? Use web search and cite your sources."
         ),
         SuggestionItem(
             id: "compare",
-            icon: "scale.3d",
-            title: "Compare options",
-            prompt: "Compare the latest iPhone Pro and Galaxy Ultra cameras using recent reviews. Give me a short verdict with sources.",
-            color: Color(hex: 0x1FA9BA)
+            icon: "arrow.left.arrow.right",
+            title: "Compare two products using recent reviews",
+            prompt: "Compare the latest iPhone Pro and Galaxy Ultra cameras using recent reviews. Give me a short verdict with sources."
         ),
         SuggestionItem(
             id: "plan",
-            icon: "map.fill",
-            title: "Plan a trip",
-            prompt: "Plan a three-day trip to Kyoto for someone who loves food and walking. Check current opening hours and seasonal tips.",
-            color: Color(hex: 0x9B51E0)
+            icon: "map",
+            title: "Plan a three-day trip to Kyoto",
+            prompt: "Plan a three-day trip to Kyoto for someone who loves food and walking. Check current opening hours and seasonal tips."
         ),
         SuggestionItem(
             id: "explain",
-            icon: "lightbulb.fill",
-            title: "Explain something",
-            prompt: "Explain how an on-device language model fits inside an iPhone's memory, in simple terms.",
-            color: Color(hex: 0xE07A2F)
+            icon: "sparkles",
+            title: "Explain how on-device AI works",
+            prompt: "Explain how an on-device language model fits inside an iPhone's memory, in simple terms."
         )
     ]
 
+    private var model: LocalModel { app.selectedModel }
+    private var isDownloaded: Bool { app.modelManager.isDownloaded(model) }
+    private var installedModels: [LocalModel] { app.allModels.filter { app.modelManager.isDownloaded($0) } }
+    private var compatibility: ModelCompatibility { DeviceCapabilities.compatibility(for: model) }
+    private var canChat: Bool { isDownloaded && compatibility.isSupported }
+
+    private var failureMessage: String? {
+        if case .failed(let message) = app.engine.loadState { return message }
+        return nil
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                AgentOrbView()
-                    .padding(.top, 14)
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(spacing: 18) {
+                    Spacer(minLength: 30)
 
-                VStack(spacing: 8) {
-                    Text("Private intelligence,\nright on your iPhone.")
-                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                    BrandMark(size: 46)
+
+                    Text("How can I help you today?")
+                        .font(.system(size: 25, weight: .semibold))
+                        .foregroundStyle(Theme.label)
                         .multilineTextAlignment(.center)
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineSpacing(2)
-                    Text("Chat, research the live web, and get sourced answers — all on-device. No account. No cloud.")
-                        .font(.system(size: 15))
-                        .foregroundStyle(Theme.textSecondary)
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(3)
-                        .padding(.horizontal, 8)
-                }
 
-                statusCard
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Try an agent task")
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                        .tracking(0.7)
-                        .foregroundStyle(Theme.textTertiary)
-                        .textCase(.uppercase)
-                        .padding(.leading, 4)
-
-                    ForEach(Self.suggestions) { suggestion in
-                        Button {
-                            onSuggestion(suggestion.prompt)
-                        } label: {
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(suggestion.color.opacity(0.14))
-                                    Image(systemName: suggestion.icon)
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(suggestion.color)
-                                }
-                                .frame(width: 40, height: 40)
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(suggestion.title)
-                                        .font(.system(size: 15, weight: .semibold, design: .rounded))
-                                        .foregroundStyle(Theme.textPrimary)
-                                    Text(suggestion.prompt)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(Theme.textSecondary)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-                                }
-                                Spacer(minLength: 4)
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundStyle(Theme.textTertiary)
-                            }
-                            .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .cardStyle(cornerRadius: 18)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(app.isBusy)
+                    if canChat {
+                        suggestionsView
+                    } else {
+                        setupCard
                     }
-                }
 
-                HStack(spacing: 8) {
-                    Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Theme.success)
-                    Text("Inference never leaves your iPhone. Only search queries and page requests do.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.textTertiary)
-                        .multilineTextAlignment(.leading)
+                    if let failureMessage {
+                        errorCard(failureMessage)
+                    }
+
+                    Spacer(minLength: 16)
+
+                    Text("Private and on-device")
+                        .font(.caption)
+                        .foregroundStyle(Theme.tertiaryLabel)
                 }
-                .padding(.horizontal, 8)
-                .padding(.top, 2)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 18)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .top)
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 8)
-            .padding(.bottom, 28)
+            .scrollDismissesKeyboard(.interactively)
         }
-        .scrollDismissesKeyboard(.interactively)
     }
 
-    // MARK: Model status card
+    // MARK: Suggestions
 
-    @ViewBuilder private var statusCard: some View {
-        let model = app.selectedModel
-        switch app.engine.loadState {
-        case .loading(let id) where id == model.id:
-            HStack(spacing: 12) {
-                ProgressView().tint(Theme.accent)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Warming up \(model.name)…")
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Theme.textPrimary)
-                    Text("Loading weights into memory on \(app.selectedBackendLabel). This can take a few seconds.")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Theme.textSecondary)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .cardStyle(cornerRadius: 18)
-
-        case .failed(let message):
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Theme.warning)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("\(model.name) couldn't load")
-                            .font(.system(size: 15, weight: .semibold, design: .rounded))
-                            .foregroundStyle(Theme.textPrimary)
-                        Text(message)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(Theme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                HStack(spacing: 10) {
-                    Button("Try again") {
-                        Task { await app.loadSelectedModel() }
-                    }
-                    .buttonStyle(SoftButtonStyle(tint: Theme.accent))
-                    Button("Models") {
-                        app.selectedTab = .models
-                    }
-                    .buttonStyle(SoftButtonStyle(tint: Theme.textSecondary))
-                }
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .cardStyle(cornerRadius: 18)
-
-        default:
-            if app.modelManager.isDownloaded(model) {
-                if app.isSelectedModelReady {
-                    EmptyView()
-                } else {
+    private var suggestionsView: some View {
+        VStack(spacing: 8) {
+            ForEach(Self.suggestions) { item in
+                Button {
+                    onSuggestion(item.prompt)
+                } label: {
                     HStack(spacing: 12) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Theme.accent.opacity(0.13))
-                            Image(systemName: "cpu.fill")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(Theme.accent)
-                        }
-                        .frame(width: 42, height: 42)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("\(model.name) is downloaded")
-                                .font(.system(size: 15, weight: .semibold, design: .rounded))
-                                .foregroundStyle(Theme.textPrimary)
-                            Text("Load it on-device to start chatting. \(ModelFormat.context(model.maxContextTokens)) max context · \(model.sizeLabel).")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(Theme.textSecondary)
-                        }
+                        Image(systemName: item.icon)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Theme.secondaryLabel)
+                            .frame(width: 22)
+                        Text(item.title)
+                            .font(.system(size: 15))
+                            .foregroundStyle(Theme.label)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
                         Spacer(minLength: 4)
-                        Button("Load") {
-                            Task { await app.loadSelectedModel() }
-                        }
-                        .buttonStyle(SoftButtonStyle(tint: Theme.accent))
-                        .frame(width: 82)
                     }
-                    .padding(14)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .cardStyle(cornerRadius: 18)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Theme.secondaryBackground)
+                    )
+                    .contentShape(Rectangle())
                 }
-            } else {
-                notInstalledCard(model: model)
+                .buttonStyle(.plain)
+                .disabled(app.isBusy)
             }
         }
+        .frame(maxWidth: 520)
     }
 
-    @ViewBuilder private func notInstalledCard(model: LocalModel) -> some View {
-        let compatibility = DeviceCapabilities.compatibility(for: model)
-        let progress = app.modelManager.progress[model.id]
+    // MARK: Setup
+
+    private var setupCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Theme.accentGradient)
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-                .frame(width: 42, height: 42)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("No model installed yet")
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Theme.textPrimary)
-                    Text("Start with \(model.name) (\(model.sizeLabel)) or choose a smaller model. Download once, then run offline.")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Theme.textSecondary)
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 22, weight: .regular))
+                    .foregroundStyle(Theme.accent)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(setupTitle)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.label)
+                    Text(setupMessage)
+                        .font(.footnote)
+                        .foregroundStyle(Theme.secondaryLabel)
+                        .lineSpacing(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            if let progress, compatibility.isSupported {
-                downloadProgressView(progress, model: model)
-            } else if compatibility.isSupported {
-                HStack(spacing: 10) {
-                    Button {
-                        app.modelManager.startDownload(model)
-                    } label: {
-                        Label("Download \(model.sizeLabel)", systemImage: "arrow.down")
-                    }
-                    .buttonStyle(PrimaryButtonStyle())
-                    Button("Browse models") {
-                        app.selectedTab = .models
-                    }
-                    .buttonStyle(SoftButtonStyle(tint: Theme.accent))
-                    .frame(width: 128)
-                }
-                if !compatibility.isIdeal {
-                    Text(compatibility.message)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.warning)
-                }
-            } else {
-                Text(compatibility.message)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Theme.warning)
-                Button("Browse smaller models") {
+            Button {
+                if installedModels.isEmpty || !compatibility.isSupported {
                     app.selectedTab = .models
+                } else {
+                    onOpenModelPicker()
                 }
-                .buttonStyle(PrimaryButtonStyle())
+            } label: {
+                Text(setupButtonTitle)
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
             }
+            .buttonStyle(.borderedProminent)
+            .tint(Theme.accent)
+            .disabled(app.isBusy)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cardStyle(cornerRadius: 18, highlighted: true)
+        .padding(16)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Theme.secondaryBackground)
+        )
     }
 
-    @ViewBuilder private func downloadProgressView(_ progress: DownloadProgress, model: LocalModel) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            switch progress.phase {
-            case .downloading:
-                ProgressView(value: progress.fraction)
-                    .tint(Theme.accent)
-                HStack {
-                    Text("Downloading \(Int(progress.fraction * 100))% · \(ModelFormat.bytes(progress.bytesDownloaded)) of \(ModelFormat.bytes(progress.totalBytes))")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Theme.textSecondary)
-                    Spacer()
-                    Button("Pause") { app.modelManager.pauseDownload(model) }
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                }
-            case .paused(let reason):
-                if let reason {
-                    Text(reason).font(.system(size: 12)).foregroundStyle(Theme.warning)
-                }
-                HStack(spacing: 10) {
-                    Button("Resume download") { app.modelManager.resumeDownload(model) }
-                        .buttonStyle(PrimaryButtonStyle())
-                    Button("Models") { app.selectedTab = .models }
-                        .buttonStyle(SoftButtonStyle(tint: Theme.textSecondary))
-                        .frame(width: 96)
-                }
-            case .failed(let message):
-                Text(message)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) {
-                    Button("Retry download") { app.modelManager.startDownload(model) }
-                        .buttonStyle(PrimaryButtonStyle())
-                    Button("Models") { app.selectedTab = .models }
-                        .buttonStyle(SoftButtonStyle(tint: Theme.textSecondary))
-                        .frame(width: 96)
-                }
-            }
+    private var setupTitle: String {
+        if isDownloaded && !compatibility.isSupported {
+            return "\(model.name) can't run on this device"
         }
+        return "Set up a local model"
+    }
+
+    private var setupMessage: String {
+        if isDownloaded && !compatibility.isSupported {
+            return compatibility.message
+        }
+        if !isDownloaded && !compatibility.isSupported {
+            return compatibility.message
+        }
+        return "Download a model once and it runs entirely on this device. You can switch models any time in the Models tab."
+    }
+
+    private var setupButtonTitle: String {
+        if !compatibility.isSupported || installedModels.isEmpty {
+            return "Choose a model"
+        }
+        return "Select installed model"
+    }
+
+    private func errorCard(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.orange)
+                    .padding(.top, 1)
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            Button("Try again") {
+                Task { @MainActor in await app.loadSelectedModel() }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(Theme.accent)
+            .disabled(app.isBusy)
+            .padding(.leading, 21)
+        }
+        .padding(12)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Theme.orange.opacity(0.08))
+        )
     }
 }

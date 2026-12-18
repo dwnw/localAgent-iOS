@@ -14,12 +14,14 @@ enum InlineMarkdown {
     }
 }
 
+/// Renders the model's Markdown as clean, native-looking blocks: headings,
+/// paragraphs, lists, quotes, code and dividers.
 struct MarkdownContentView: View {
     let markdown: String
 
     var body: some View {
         let blocks = MarkdownParser.parse(markdown)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             ForEach(blocks.indices, id: \.self) { index in
                 MarkdownBlockView(block: blocks[index])
             }
@@ -47,33 +49,33 @@ struct MarkdownBlockView: View {
             quoteView(text)
         case .divider:
             Rectangle()
-                .fill(Theme.border)
-                .frame(height: 1)
-                .padding(.vertical, 2)
+                .fill(Theme.separator.opacity(0.5))
+                .frame(height: 0.5)
+                .padding(.vertical, 3)
         }
     }
 
     private func headingView(level: Int, text: String) -> some View {
-        let attributed = InlineMarkdown.attributed(text)
         let size: CGFloat
         switch level {
-        case 1: size = 23
-        case 2: size = 20
-        case 3: size = 18
+        case 1: size = 21
+        case 2: size = 19
+        case 3: size = 17
         default: size = 16
         }
-        return Text(attributed)
-            .font(.system(size: size, weight: .bold, design: .rounded))
-            .foregroundStyle(Theme.textPrimary)
-            .padding(.top, level <= 2 ? 4 : 2)
+        return Text(InlineMarkdown.attributed(text))
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(Theme.label)
+            .padding(.top, 3)
             .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func paragraphView(_ text: String) -> some View {
         Text(InlineMarkdown.attributed(text))
-            .font(.system(size: 16, weight: .regular))
-            .foregroundStyle(Theme.textPrimary)
+            .font(.system(size: 16.5))
+            .foregroundStyle(Theme.label)
             .lineSpacing(4)
             .tint(Theme.accent)
             .textSelection(.enabled)
@@ -82,15 +84,15 @@ struct MarkdownBlockView: View {
     }
 
     private func bulletListView(_ items: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 6) {
             ForEach(items.indices, id: \.self) { index in
-                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text("•")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(Theme.accent)
+                        .font(.system(size: 16.5, weight: .medium))
+                        .foregroundStyle(Theme.secondaryLabel)
                     Text(InlineMarkdown.attributed(items[index]))
-                        .font(.system(size: 16))
-                        .foregroundStyle(Theme.textPrimary)
+                        .font(.system(size: 16.5))
+                        .foregroundStyle(Theme.label)
                         .lineSpacing(3)
                         .tint(Theme.accent)
                         .textSelection(.enabled)
@@ -99,20 +101,20 @@ struct MarkdownBlockView: View {
                 }
             }
         }
-        .padding(.leading, 2)
     }
 
     private func numberedListView(_ items: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 6) {
             ForEach(items.indices, id: \.self) { index in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text("\(index + 1).")
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
-                        .foregroundStyle(Theme.accent)
-                        .frame(minWidth: 20, alignment: .trailing)
+                        .font(.system(size: 15.5, weight: .medium))
+                        .foregroundStyle(Theme.secondaryLabel)
+                        .monospacedDigit()
+                        .frame(minWidth: 18, alignment: .trailing)
                     Text(InlineMarkdown.attributed(items[index]))
-                        .font(.system(size: 16))
-                        .foregroundStyle(Theme.textPrimary)
+                        .font(.system(size: 16.5))
+                        .foregroundStyle(Theme.label)
                         .lineSpacing(3)
                         .tint(Theme.accent)
                         .textSelection(.enabled)
@@ -121,52 +123,36 @@ struct MarkdownBlockView: View {
                 }
             }
         }
-        .padding(.leading, 2)
     }
 
     private func codeBlockView(language: String?, code: String) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if let language, !language.isEmpty {
-                Text(language.uppercased())
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(Theme.textTertiary)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 9)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
-                    .font(.system(size: 13, weight: .regular, design: .monospaced))
-                    .foregroundStyle(Theme.textPrimary)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-            }
+        ScrollView(.horizontal, showsIndicators: false) {
+            Text(code)
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(Theme.label)
+                .textSelection(.enabled)
+                .padding(12)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Theme.surfaceAlt)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Theme.border, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Theme.secondaryBackground)
         )
     }
 
     private func quoteView(_ text: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(Theme.accent.opacity(0.65))
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(Theme.separator)
                 .frame(width: 3)
             Text(InlineMarkdown.attributed(text))
-                .font(.system(size: 15))
-                .italic()
-                .foregroundStyle(Theme.textSecondary)
+                .font(.system(size: 15.5))
+                .foregroundStyle(Theme.secondaryLabel)
                 .lineSpacing(3)
                 .tint(Theme.accent)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 1)
     }
 }

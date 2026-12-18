@@ -1,340 +1,406 @@
 import Foundation
 import SwiftUI
 
+private struct BottomAnchorKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct ChatView: View {
     @Environment(AppModel.self) private var app
+
     @State private var composerText = ""
     @State private var showChats = false
+    @State private var showModelPicker = false
+    @State private var isNearBottom = true
+    @State private var forceScroll = false
+    @State private var userDragged = false
     @FocusState private var composerFocused: Bool
+
+    private let bottomID = "chat-bottom-anchor"
 
     var body: some View {
         ZStack {
             Theme.background.ignoresSafeArea()
             VStack(spacing: 0) {
-                header
+                topBar
                 Rectangle()
-                    .fill(Theme.border.opacity(0.65))
+                    .fill(Theme.separator.opacity(0.45))
                     .frame(height: 0.5)
                 content
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            ChatComposerBar(text: $composerText, isFocused: $composerFocused) { prompt in
-                submit(prompt)
-            }
+            composer
         }
         .sheet(isPresented: $showChats) {
             ChatsSheet()
                 .environment(app)
         }
-    }
-
-    // MARK: Header
-
-    private var statusColor: Color {
-        let model = app.selectedModel
-        switch app.engine.loadState {
-        case .ready(let id) where id == model.id:
-            return Theme.success
-        case .loading(let id) where id == model.id:
-            return Theme.warning
-        case .failed:
-            return Theme.danger
-        default:
-            return app.modelManager.isDownloaded(model) ? Theme.accent : Theme.textTertiary
+        .sheet(isPresented: $showModelPicker) {
+            ModelPickerSheet()
+                .environment(app)
+        }
+        .onChange(of: app.chatStore.currentChatID) { _, _ in
+            isNearBottom = true
+            forceScroll = true
+            userDragged = false
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 10) {
-            Button {
+    // MARK: Top bar
+
+    private var selectedIsDownloaded: Bool {
+        app.modelManager.isDownloaded(app.selectedModel)
+    }
+
+    private var isSelectedLoading: Bool {
+        app.engine.loadState == .loading(app.selectedModel.id)
+    }
+
+    private var statusColor: Color {
+        switch app.engine.loadState {
+        case .ready(let id) where id == app.selectedModel.id:
+            return Theme.green
+        case .failed:
+            return Theme.red
+        default:
+            return selectedIsDownloaded ? Theme.accent : Theme.tertiaryLabel
+        }
+    }
+
+    private var modelTitle: String {
+        selectedIsDownloaded ? app.selectedModel.shortName : "Select model"
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 4) {
+            TopBarIconButton(systemName: "line.3.horizontal", accessibilityLabel: "Chat history") {
                 showChats = true
-            } label: {
-                Image(systemName: "sidebar.left")
             }
-            .buttonStyle(IconButtonStyle(size: 38))
-            .accessibilityLabel("Chats")
 
-            Spacer(minLength: 2)
+            Spacer(minLength: 4)
 
             Button {
-                app.selectedTab = .models
+                showModelPicker = true
             } label: {
-                VStack(spacing: 2) {
-                    HStack(spacing: 6) {
-                        AgentAvatar(size: 22)
-                        Text("LocalAgent")
-                            .font(.system(size: 18, weight: .bold, design: .rounded))
-                            .foregroundStyle(Theme.textPrimary)
-                    }
-                    HStack(spacing: 5) {
+                HStack(spacing: 6) {
+                    if isSelectedLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(Theme.secondaryLabel)
+                            .frame(width: 10, height: 10)
+                    } else {
                         Circle()
                             .fill(statusColor)
                             .frame(width: 6, height: 6)
-                        Text(app.headerStatus)
-                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(1)
                     }
+                    Text(modelTitle)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Theme.label)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.tertiaryLabel)
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Current model: \(app.headerStatus). Opens Models.")
+            .accessibilityLabel("Model: \(modelTitle). Tap to change.")
 
-            Spacer(minLength: 2)
+            Spacer(minLength: 4)
 
-            Button {
+            TopBarIconButton(
+                systemName: "square.and.pencil",
+                accessibilityLabel: "New chat",
+                isEnabled: !app.isBusy
+            ) {
                 app.newChat()
-            } label: {
-                Image(systemName: "square.and.pencil")
             }
-            .buttonStyle(IconButtonStyle(size: 38))
-            .disabled(app.isBusy)
-            .opacity(app.isBusy ? 0.4 : 1)
-            .accessibilityLabel("New chat")
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 6)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 10)
+        .frame(height: 50)
     }
 
-    // MARK: Conversation body
+    // MARK: Conversation
 
     @ViewBuilder private var content: some View {
         if let chat = app.currentChat, !chat.messages.isEmpty {
             messageScroll(chat: chat)
+                .id(chat.id)
         } else {
-            EmptyStateView { prompt in
-                submit(prompt)
-            }
+            EmptyStateView(
+                onOpenModelPicker: { showModelPicker = true },
+                onSuggestion: { prompt in submit(prompt, clearComposer: false) }
+            )
         }
     }
 
     private func messageScroll(chat: ChatSession) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
-                    ForEach(chat.messages) { message in
-                        MessageRow(message: message)
-                            .id(message.id)
+        GeometryReader { geometry in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 22) {
+                        ForEach(chat.messages) { message in
+                            MessageRow(message: message)
+                                .id(message.id)
+                        }
+
+                        if app.isCompacting {
+                            CompactionProgressRow(status: app.compactionStatus ?? "Compacting conversation…")
+                        }
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id(bottomID)
+                            .background(
+                                GeometryReader { marker in
+                                    Color.clear.preference(
+                                        key: BottomAnchorKey.self,
+                                        value: marker.frame(in: .named("chatScroll")).maxY
+                                    )
+                                }
+                            )
                     }
-                    if app.isCompacting {
-                        CompactionProgressCard(status: app.compactionStatus ?? "Writing memory…")
-                            .id("compaction-progress")
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 20)
+                }
+                .coordinateSpace(name: "chatScroll")
+                .defaultScrollAnchor(.bottom)
+                .scrollDismissesKeyboard(.interactively)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8).onChanged { value in
+                        if !userDragged,
+                           abs(value.translation.height) > abs(value.translation.width),
+                           abs(value.translation.height) > 6 {
+                            userDragged = true
+                        }
                     }
-                    Color.clear
-                        .frame(height: 1)
-                        .id("bottom-anchor")
+                )
+                .onPreferenceChange(BottomAnchorKey.self) { bottomY in
+                    let near = bottomY <= geometry.size.height + 110
+                    if near {
+                        if !isNearBottom { isNearBottom = true }
+                        if userDragged { userDragged = false }
+                    } else if !app.isBusy || userDragged {
+                        // While the model is generating, growing content also moves
+                        // this anchor. Only a user drag should pause auto-follow.
+                        if isNearBottom { isNearBottom = false }
+                        if !userDragged { forceScroll = false }
+                    }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 16)
-                .padding(.bottom, 24)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: app.scrollTick) { _, _ in
-                withAnimation(.easeOut(duration: 0.16)) {
-                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                .onChange(of: app.scrollTick) { _, _ in
+                    scrollToBottom(proxy)
                 }
-            }
-            .onChange(of: app.chatStore.currentChatID) { _, _ in
-                if let lastID = app.currentChat?.messages.last?.id {
-                    proxy.scrollTo(lastID, anchor: .bottom)
-                }
-            }
-            .onAppear {
-                if let lastID = chat.messages.last?.id {
-                    proxy.scrollTo(lastID, anchor: .bottom)
+                .overlay(alignment: .bottomTrailing) {
+                    if !isNearBottom {
+                        Button {
+                            isNearBottom = true
+                            forceScroll = false
+                            userDragged = false
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(bottomID, anchor: .bottom)
+                            }
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(Theme.label)
+                                .frame(width: 36, height: 36)
+                                .background(Circle().fill(Theme.secondaryBackground))
+                                .overlay(Circle().stroke(Theme.separator.opacity(0.35), lineWidth: 0.5))
+                                .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 10)
+                        .accessibilityLabel("Scroll to latest")
+                    }
                 }
             }
         }
     }
 
-    private func submit(_ prompt: String) {
-        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if app.sendMessage(trimmed) {
-            composerText = ""
-            composerFocused = false
-        }
+    private func scrollToBottom(_ proxy: ScrollViewProxy) {
+        guard forceScroll || isNearBottom else { return }
+        proxy.scrollTo(bottomID, anchor: .bottom)
+        forceScroll = false
     }
-}
 
-// MARK: - Composer
-
-struct ChatComposerBar: View {
-    @Environment(AppModel.self) private var app
-    @Binding var text: String
-    var isFocused: FocusState<Bool>.Binding
-    var onSubmit: (String) -> Void
+    // MARK: Composer
 
     private var trimmedText: String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
+        composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSend: Bool {
+        !trimmedText.isEmpty
     }
 
     private var primaryDisabled: Bool {
         if app.isStopping { return true }
         if app.isBusy { return false }
-        return trimmedText.isEmpty
+        return !canSend
     }
 
-    private var progressColor: Color {
-        if app.contextFraction >= 0.85 { return Theme.warning }
-        if app.contextFraction >= 0.6 { return Theme.accentTertiary }
-        return Theme.accent
+    private var sendCircleColor: Color {
+        if app.isBusy { return Theme.label }
+        return canSend ? Theme.accent : Theme.fill
     }
 
-    var body: some View {
-        VStack(spacing: 8) {
-            if app.isCompacting {
-                compactingRow
-            } else {
-                contextRow
-            }
+    private var sendIconColor: Color {
+        if app.isBusy { return Theme.background }
+        return canSend ? Color.white : Theme.tertiaryLabel
+    }
 
-            HStack(alignment: .bottom, spacing: 10) {
-                HStack(alignment: .bottom, spacing: 8) {
-                    Image(systemName: app.settings.agentModeEnabled ? "globe.americas.fill" : "sparkles")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                        .padding(.bottom, 12)
+    private var composer: some View {
+        VStack(spacing: 6) {
+            statusLine
 
-                    TextField("Message LocalAgent…", text: $text, axis: .vertical)
-                        .font(.system(size: 16))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1...6)
-                        .focused(isFocused)
-                        .submitLabel(.send)
-                        .onSubmit {
-                            if !app.isBusy { onSubmit(text) }
-                        }
-                        .padding(.vertical, 11)
-                        .disabled(app.isCompacting)
-                }
-                .padding(.horizontal, 14)
-                .background(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .fill(Theme.surface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .stroke(isFocused.wrappedValue ? Theme.accent.opacity(0.6) : Theme.border, lineWidth: isFocused.wrappedValue ? 1.5 : 1)
-                )
-                .shadow(color: Color.black.opacity(0.06), radius: 12, x: 0, y: 4)
+            HStack(alignment: .bottom, spacing: 4) {
+                TextField("Message", text: $composerText, axis: .vertical)
+                    .font(.system(size: 16.5))
+                    .foregroundStyle(Theme.label)
+                    .lineLimit(1...6)
+                    .focused($composerFocused)
+                    .submitLabel(.send)
+                    .onSubmit {
+                        if !app.isBusy { sendFromComposer() }
+                    }
+                    .padding(.leading, 16)
+                    .padding(.vertical, 11)
+                    .padding(.trailing, 2)
 
                 Button(action: primaryAction) {
                     ZStack {
-                        if app.isBusy {
-                            Circle().fill(Theme.danger)
-                        } else {
-                            Circle().fill(Theme.accentGradient)
-                        }
+                        Circle()
+                            .fill(sendCircleColor)
+                            .frame(width: 36, height: 36)
                         if app.isStopping {
                             ProgressView()
-                                .tint(.white)
-                                .scaleEffect(0.8)
+                                .controlSize(.small)
+                                .tint(Theme.background)
                         } else {
                             Image(systemName: app.isBusy ? "stop.fill" : "arrow.up")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(sendIconColor)
                         }
                     }
-                    .frame(width: 46, height: 46)
-                    .shadow(color: (app.isBusy ? Theme.danger : Theme.accent).opacity(0.3), radius: 8, x: 0, y: 4)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .disabled(primaryDisabled)
-                .opacity(primaryDisabled ? 0.45 : 1)
+                .padding(.trailing, 2)
+                .padding(.bottom, 1)
                 .accessibilityLabel(app.isBusy ? "Stop" : "Send message")
             }
+            .background(
+                RoundedRectangle(cornerRadius: 25, style: .continuous)
+                    .fill(Theme.secondaryBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 25, style: .continuous)
+                    .stroke(composerFocused ? Theme.accent.opacity(0.45) : Theme.separator.opacity(0.3), lineWidth: composerFocused ? 1.2 : 0.8)
+            )
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
-        .padding(.bottom, 8)
-        .background(.ultraThinMaterial)
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
+        .background(Theme.background)
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(Theme.border.opacity(0.65))
+                .fill(Theme.separator.opacity(0.3))
                 .frame(height: 0.5)
         }
     }
 
-    private var contextRow: some View {
+    private var statusLine: some View {
         HStack(spacing: 8) {
-            Image(systemName: "memorychip")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Theme.textTertiary)
-            Text("Context \(ModelFormat.tokens(app.currentContextTokens)) / \(ModelFormat.context(app.contextLimit))")
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(Theme.textSecondary)
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Theme.surfaceStrong)
-                    Capsule()
-                        .fill(progressColor)
-                        .frame(width: max(3, geometry.size.width * CGFloat(app.contextFraction)))
-                }
-            }
-            .frame(width: 52, height: 5)
-
-            Spacer(minLength: 2)
-
-            if app.currentContextTokens > 0 && app.contextFraction >= 0.45 {
+            if app.isCompacting {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Theme.secondaryLabel)
+                Text(app.compactionStatus ?? "Compacting conversation…")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            } else {
                 Button {
-                    app.compactCurrentChat()
+                    app.settings.agentModeEnabled.toggle()
+                    if app.settings.hapticsEnabled { Haptics.impact(.light) }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("Compact")
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        Image(systemName: app.settings.agentModeEnabled ? "globe.americas.fill" : "globe")
+                            .font(.system(size: 10, weight: .medium))
+                        Text(app.settings.agentModeEnabled ? "Web search on" : "Web search off")
+                            .font(.caption)
                     }
-                    .foregroundStyle(Theme.accent)
+                    .foregroundStyle(app.settings.agentModeEnabled ? Theme.accent : Theme.tertiaryLabel)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .disabled(app.isBusy)
-                .accessibilityLabel("Compact conversation into memory")
-            }
+                .accessibilityLabel(app.settings.agentModeEnabled ? "Web search on. Tap to turn off." : "Web search off. Tap to turn on.")
 
-            if app.settings.agentModeEnabled {
-                HStack(spacing: 3) {
-                    Image(systemName: "globe.americas.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text("Web agent")
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                Spacer(minLength: 4)
+
+                if app.currentContextTokens > 0 {
+                    Text("Context \(ModelFormat.tokens(app.currentContextTokens))/\(ModelFormat.context(app.contextLimit))")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(app.contextFraction >= 0.85 ? Theme.orange : Theme.tertiaryLabel)
+                        .lineLimit(1)
                 }
-                .foregroundStyle(Theme.accentSecondary)
-            } else {
-                Text("Chat only")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Theme.textTertiary)
+
+                if app.currentContextTokens > 0 && app.contextFraction >= 0.5 {
+                    Button("Compact") {
+                        app.compactCurrentChat()
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Theme.accent)
+                    .buttonStyle(.plain)
+                    .disabled(app.isBusy)
+                }
             }
         }
+        .frame(height: 18)
         .padding(.horizontal, 4)
-        .frame(height: 16)
-    }
-
-    private var compactingRow: some View {
-        HStack(spacing: 8) {
-            ProgressView()
-                .scaleEffect(0.6)
-                .frame(width: 14, height: 14)
-                .tint(Theme.accent)
-            Text(app.compactionStatus ?? "Compacting conversation…")
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(Theme.textSecondary)
-            Spacer()
-            Text("Tap stop to cancel")
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.textTertiary)
-        }
-        .padding(.horizontal, 4)
-        .frame(height: 16)
     }
 
     private func primaryAction() {
         if app.isBusy {
             app.stopCurrentWork()
         } else {
-            onSubmit(text)
+            sendFromComposer()
         }
+    }
+
+    private func sendFromComposer() {
+        guard canSend, !app.isBusy else { return }
+        if submit(composerText, clearComposer: true) {
+            composerFocused = false
+        }
+    }
+
+    @discardableResult
+    private func submit(_ prompt: String, clearComposer: Bool) -> Bool {
+        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !app.isBusy else { return false }
+        forceScroll = true
+        isNearBottom = true
+        userDragged = false
+        let sent = app.sendMessage(text)
+        if sent {
+            if clearComposer { composerText = "" }
+        } else {
+            forceScroll = false
+        }
+        return sent
     }
 }

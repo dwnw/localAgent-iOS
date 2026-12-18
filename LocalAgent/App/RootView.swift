@@ -21,23 +21,24 @@ struct RootView: View {
         TabView(selection: $bindableApp.selectedTab) {
             ChatView()
                 .tabItem {
-                    Label("Chat", systemImage: "bubble.left.and.bubble.right.fill")
+                    Label("Chat", systemImage: "bubble.left.and.bubble.right")
                 }
                 .tag(AppTab.chat)
 
             ModelsView()
                 .tabItem {
-                    Label("Models", systemImage: "cpu.fill")
+                    Label("Models", systemImage: "square.stack.3d.up")
                 }
                 .tag(AppTab.models)
 
             SettingsView()
                 .tabItem {
-                    Label("Settings", systemImage: "slider.horizontal.3")
+                    Label("Settings", systemImage: "gearshape")
                 }
                 .tag(AppTab.settings)
         }
         .tint(Theme.accent)
+        .toolbarBackground(.visible, for: .tabBar)
         .preferredColorScheme(app.settings.appearance.colorScheme)
         .task {
             await app.bootstrap()

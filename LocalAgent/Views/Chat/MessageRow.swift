@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import UIKit
 
@@ -7,32 +8,32 @@ struct MessageRow: View {
     var body: some View {
         switch message.role {
         case .user:
-            UserMessageView(message: message)
+            UserMessageRow(message: message)
         case .assistant:
-            AssistantMessageView(message: message)
+            AssistantMessageRow(message: message)
         case .notice:
-            CompactionNoticeView(message: message)
+            CompactionNoticeRow(message: message)
         }
     }
 }
 
 // MARK: - User
 
-struct UserMessageView: View {
+struct UserMessageRow: View {
     let message: ChatMessage
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            Spacer(minLength: 44)
+        HStack(alignment: .bottom, spacing: 0) {
+            Spacer(minLength: 52)
             Text(message.text)
-                .font(.system(size: 16, weight: .regular))
-                .foregroundStyle(.white)
+                .font(.system(size: 16.5))
+                .foregroundStyle(Theme.label)
                 .lineSpacing(3)
                 .textSelection(.enabled)
-                .padding(.horizontal, 15)
-                .padding(.vertical, 11)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
                 .background(
-                    Theme.userBubbleGradient,
+                    Theme.accentSoft,
                     in: RoundedRectangle(cornerRadius: 20, style: .continuous)
                 )
                 .contextMenu {
@@ -50,7 +51,7 @@ struct UserMessageView: View {
 
 // MARK: - Assistant
 
-struct AssistantMessageView: View {
+struct AssistantMessageRow: View {
     @Environment(AppModel.self) private var app
     let message: ChatMessage
 
@@ -60,152 +61,122 @@ struct AssistantMessageView: View {
         message.toolActivities.contains { $0.status == .running }
     }
 
-    private var thinkingIsActive: Bool {
-        message.isStreaming && message.thinking.isEmpty == false && message.text.isEmpty && !hasRunningTool
+    private var isThinking: Bool {
+        message.isStreaming && !message.thinking.isEmpty && message.text.isEmpty && !hasRunningTool
     }
 
-    private var showTypingIndicator: Bool {
-        message.isStreaming && message.text.isEmpty && !hasRunningTool && !thinkingIsActive
+    private var showWaiting: Bool {
+        message.isStreaming && message.text.isEmpty && !isThinking && !hasRunningTool
     }
 
-    private var streamingStatus: String {
-        if let running = message.toolActivities.last(where: { $0.status == .running }) {
-            return "Using \(running.displayName.lowercased())…"
+    private var waitingText: String {
+        if message.toolActivities.isEmpty {
+            return app.settings.thinkingEnabled ? "Thinking…" : "Working…"
         }
-        if thinkingIsActive { return "Thinking…" }
-        if message.text.isEmpty { return "Working…" }
-        return "Writing…"
+        return "Working…"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
-                AgentAvatar(size: 22)
-                Text("LocalAgent")
-                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                    .foregroundStyle(Theme.textSecondary)
-                if message.isStreaming {
-                    Text(streamingStatus)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Theme.textTertiary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                Text(DateDisplay.clock(message.createdAt))
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.textTertiary)
-            }
-
             if !message.thinking.isEmpty {
-                ThinkingCard(text: message.thinking, isActive: thinkingIsActive)
+                ThinkingSection(text: message.thinking, isActive: isThinking)
             }
 
             if !message.toolActivities.isEmpty {
-                ToolActivityList(activities: message.toolActivities)
+                ToolActivitySection(activities: message.toolActivities)
             }
 
             if !message.text.isEmpty {
                 MarkdownContentView(markdown: message.text)
-                if message.isStreaming {
-                    StreamingCursor()
-                }
             }
 
-            if showTypingIndicator {
-                TypingIndicator()
+            if showWaiting {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(Theme.secondaryLabel)
+                    Text(waitingText)
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.secondaryLabel)
+                }
+                .padding(.vertical, 2)
             }
 
             if let notice = message.notice, !notice.isEmpty {
-                NoticeBanner(message: message, notice: notice, kind: message.noticeKind ?? (message.isError ? .error : .info))
+                NoticeRow(
+                    message: message,
+                    notice: notice,
+                    kind: message.noticeKind ?? (message.isError ? .error : .info)
+                )
             }
 
             if !message.sources.isEmpty {
-                SourcesStrip(sources: message.sources)
+                SourcesSection(sources: message.sources)
             }
 
-            if !message.isStreaming {
-                footer
+            if !message.isStreaming && !message.text.isEmpty {
+                HStack {
+                    Spacer()
+                    Button {
+                        copyText()
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(copied ? Theme.green : Theme.tertiaryLabel)
+                            .frame(width: 28, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(copied ? "Copied" : "Copy response")
+                }
+                .padding(.top, -4)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var footer: some View {
-        HStack(spacing: 12) {
-            if let stats = message.stats {
-                if let speed = stats.tokensPerSecond, speed > 0 {
-                    Label(String(format: "%.1f tok/s", speed), systemImage: "bolt.fill")
-                }
-                if let tokens = stats.completionTokens, tokens > 0 {
-                    Text("\(tokens) tokens")
-                }
-                if let ttft = stats.timeToFirstToken, ttft > 0.05 {
-                    Text(String(format: "%.1fs to first token", ttft))
-                }
-            }
-            Spacer(minLength: 4)
-            if !message.text.isEmpty {
-                Button {
-                    copyText()
-                } label: {
-                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(copied ? Theme.success : Theme.textTertiary)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .font(.system(size: 11, weight: .medium, design: .rounded))
-        .foregroundStyle(Theme.textTertiary)
-        .padding(.top, 1)
-    }
-
     private func copyText() {
         UIPasteboard.general.string = message.text
         if app.settings.hapticsEnabled { Haptics.impact(.light) }
-        withAnimation(.easeInOut(duration: 0.15)) { copied = true }
+        copied = true
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            withAnimation(.easeInOut(duration: 0.2)) { copied = false }
+            copied = false
         }
     }
 }
 
 // MARK: - Thinking
 
-struct ThinkingCard: View {
+struct ThinkingSection: View {
     let text: String
     let isActive: Bool
 
     @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+                withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 6) {
                     if isActive {
                         ProgressView()
-                            .scaleEffect(0.55)
-                            .frame(width: 14, height: 14)
-                            .tint(Theme.accentTertiary)
+                            .controlSize(.small)
+                            .tint(Theme.secondaryLabel)
                     } else {
-                        Image(systemName: "brain.head.profile")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Theme.accentTertiary)
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.secondaryLabel)
                     }
                     Text(isActive ? "Thinking…" : "Thought process")
-                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Theme.textSecondary)
-                    Spacer(minLength: 4)
-                    Text(expanded ? "Hide" : "Show")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Theme.textTertiary)
-                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Theme.secondaryLabel)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Theme.tertiaryLabel)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                    Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
             }
@@ -213,255 +184,156 @@ struct ThinkingCard: View {
 
             if expanded {
                 Text(text.trimmingCharacters(in: .whitespacesAndNewlines))
-                    .font(.system(size: 12.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(Theme.textSecondary)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(Theme.secondaryLabel)
                     .lineSpacing(3)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 11)
+                    .overlay(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Theme.separator.opacity(0.7))
+                            .frame(width: 2)
+                    }
+                    .padding(.leading, 3)
             }
-        }
-        .padding(11)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Theme.surfaceAlt.opacity(0.75))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Theme.border.opacity(0.8), lineWidth: 1)
-        )
-        .onAppear { expanded = isActive }
-        .onChange(of: isActive) { _, active in
-            withAnimation(.easeInOut(duration: 0.2)) { expanded = active }
         }
     }
 }
 
 // MARK: - Tool activity
 
-struct ToolActivityList: View {
+struct ToolActivitySection: View {
     let activities: [ToolActivity]
 
     @State private var expandedIDs: Set<UUID> = []
 
-    private var runningCount: Int {
-        activities.filter { $0.status == .running }.count
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "wrench.and.screwdriver.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
-                Text("Agent activity")
-                    .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                    .tracking(0.6)
-                    .foregroundStyle(Theme.textSecondary)
-                    .textCase(.uppercase)
-                Spacer()
-                if runningCount > 0 {
-                    Text("\(runningCount) running")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                } else {
-                    Text("\(activities.count) step\(activities.count == 1 ? "" : "s")")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Theme.textTertiary)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 7)
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(activities) { activity in
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { toggle(activity.id) }
+                    } label: {
+                        HStack(spacing: 7) {
+                            statusIcon(activity)
+                                .frame(width: 16, height: 16)
+                            Text(title(for: activity))
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(Theme.secondaryLabel)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Theme.tertiaryLabel)
+                                .rotationEffect(.degrees(expandedIDs.contains(activity.id) ? 90 : 0))
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
 
-            ForEach(activities.indices, id: \.self) { index in
-                let activity = activities[index]
-                if index > 0 {
-                    Rectangle()
-                        .fill(Theme.border.opacity(0.7))
-                        .frame(height: 0.5)
-                        .padding(.leading, 52)
+                    if expandedIDs.contains(activity.id) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if !activity.detail.isEmpty {
+                                Text(activity.detail)
+                                    .font(.footnote)
+                                    .foregroundStyle(Theme.secondaryLabel)
+                                    .lineLimit(4)
+                            }
+                            if let preview = activity.resultPreview, !preview.isEmpty {
+                                Text(preview)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(Theme.secondaryLabel)
+                                    .lineSpacing(2)
+                                    .lineLimit(10)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(10)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Theme.secondaryBackground)
+                                    )
+                            }
+                        }
+                        .padding(.leading, 23)
+                        .padding(.trailing, 2)
+                    }
                 }
-                ToolActivityRow(
-                    activity: activity,
-                    isExpanded: expandedIDs.contains(activity.id),
-                    onToggle: { toggle(activity.id) }
-                )
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Theme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Theme.border, lineWidth: 1)
-        )
     }
 
     private func toggle(_ id: UUID) {
-        withAnimation(.easeInOut(duration: 0.18)) {
-            if expandedIDs.contains(id) {
-                expandedIDs.remove(id)
-            } else {
-                expandedIDs.insert(id)
-            }
-        }
-    }
-}
-
-struct ToolActivityRow: View {
-    let activity: ToolActivity
-    let isExpanded: Bool
-    let onToggle: () -> Void
-
-    private var tint: Color {
-        switch activity.status {
-        case .running: return Theme.accent
-        case .succeeded: return Theme.accentSecondary
-        case .failed: return Theme.warning
+        if expandedIDs.contains(id) {
+            expandedIDs.remove(id)
+        } else {
+            expandedIDs.insert(id)
         }
     }
 
-    var body: some View {
-        Button(action: onToggle) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top, spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(tint.opacity(0.13))
-                        Image(systemName: activity.iconName)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(tint)
-                    }
-                    .frame(width: 30, height: 30)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(activity.displayName)
-                                .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                                .foregroundStyle(Theme.textPrimary)
-                            statusIcon
-                            if let duration = activity.duration {
-                                Text(String(format: "%.1fs", duration))
-                                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                                    .foregroundStyle(Theme.textTertiary)
-                            }
-                        }
-                        Text(activity.detail)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(isExpanded ? 4 : 1)
-                            .multilineTextAlignment(.leading)
-                        if activity.status != .running, let summary = activity.resultSummary, !summary.isEmpty {
-                            Text(summary)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(activity.status == .failed ? Theme.warning : Theme.success)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Theme.textTertiary)
-                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
-                        .padding(.top, 8)
-                }
-
-                if isExpanded, let preview = activity.resultPreview, !preview.isEmpty {
-                    Text(preview)
-                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineSpacing(2)
-                        .lineLimit(12)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Theme.surfaceAlt)
-                        )
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    @ViewBuilder private var statusIcon: some View {
+    @ViewBuilder private func statusIcon(_ activity: ToolActivity) -> some View {
         switch activity.status {
         case .running:
             ProgressView()
-                .scaleEffect(0.5)
-                .frame(width: 12, height: 12)
-                .tint(Theme.accent)
+                .controlSize(.small)
+                .tint(Theme.secondaryLabel)
         case .succeeded:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(Theme.success)
+            Image(systemName: activity.iconName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.secondaryLabel)
         case .failed:
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Theme.warning)
+            Image(systemName: "exclamationmark.circle")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.orange)
         }
+    }
+
+    private func title(for activity: ToolActivity) -> String {
+        if activity.status == .running {
+            switch activity.toolName {
+            case "web_search": return "Searching the web…"
+            case "fetch_url": return "Reading page…"
+            case "current_datetime": return "Checking the time…"
+            default: return "\(activity.displayName)…"
+            }
+        }
+        if activity.status == .failed {
+            return "\(activity.displayName) failed"
+        }
+        if let summary = activity.resultSummary, !summary.isEmpty {
+            return "\(activity.displayName) · \(summary)"
+        }
+        return activity.displayName
     }
 }
 
 // MARK: - Sources
 
-struct SourcesStrip: View {
+struct SourcesSection: View {
     let sources: [SourceReference]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 6) {
             Text("Sources")
-                .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                .tracking(0.6)
-                .foregroundStyle(Theme.textTertiary)
-                .textCase(.uppercase)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.tertiaryLabel)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     ForEach(sources) { source in
                         Link(destination: source.url) {
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "globe")
-                                        .font(.system(size: 10, weight: .semibold))
-                                    Text(source.domain)
-                                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                        .lineLimit(1)
-                                }
-                                .foregroundStyle(Theme.accent)
-
-                                Text(source.title)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(Theme.textPrimary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-
-                                Spacer(minLength: 0)
-
-                                HStack(spacing: 3) {
-                                    Text("Open source")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.system(size: 9, weight: .bold))
-                                }
-                                .foregroundStyle(Theme.textTertiary)
+                            HStack(spacing: 5) {
+                                Image(systemName: "globe")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text(source.domain)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
                             }
-                            .padding(11)
-                            .frame(width: 194, height: 102, alignment: .topLeading)
+                            .foregroundStyle(Theme.secondaryLabel)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
                             .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(Theme.surface)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(Theme.border, lineWidth: 1)
+                                Capsule(style: .continuous)
+                                    .fill(Theme.fill)
                             )
                         }
                         .buttonStyle(.plain)
@@ -475,7 +347,7 @@ struct SourcesStrip: View {
 
 // MARK: - Notices
 
-struct NoticeBanner: View {
+struct NoticeRow: View {
     @Environment(AppModel.self) private var app
     let message: ChatMessage
     let notice: String
@@ -483,223 +355,128 @@ struct NoticeBanner: View {
 
     private var tint: Color {
         switch kind {
-        case .error: return Theme.danger
-        case .warning, .contextFull: return Theme.warning
-        case .info, .compaction: return Theme.accent
+        case .error: return Theme.red
+        case .warning, .contextFull: return Theme.orange
+        case .info, .compaction: return Theme.secondaryLabel
         }
     }
 
-    private var icon: String {
+    private var iconName: String {
         switch kind {
-        case .error: return "exclamationmark.octagon.fill"
-        case .warning, .contextFull: return "exclamationmark.triangle.fill"
-        case .info, .compaction: return "info.circle.fill"
+        case .error: return "exclamationmark.circle"
+        case .warning, .contextFull: return "exclamationmark.triangle"
+        case .info, .compaction: return "info.circle"
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 9) {
-                Image(systemName: icon)
-                    .font(.system(size: 13, weight: .semibold))
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: iconName)
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(tint)
                     .padding(.top, 1)
                 Text(notice)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(kind == .error ? Theme.textPrimary : Theme.textSecondary)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.secondaryLabel)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
+
             if kind == .contextFull && app.canCompactCurrentChat && !app.isBusy {
                 HStack(spacing: 8) {
-                    Button {
+                    Button("Compact into memory") {
                         app.compactCurrentChat()
-                    } label: {
-                        Label("Compact into memory", systemImage: "arrow.triangle.2.circlepath")
                     }
-                    .buttonStyle(SoftButtonStyle(tint: Theme.accent))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(Theme.accent)
 
                     Button("New chat") {
                         app.newChat()
                     }
-                    .buttonStyle(SoftButtonStyle(tint: Theme.textSecondary))
-                    .frame(width: 100)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(Theme.secondaryLabel)
                 }
+                .padding(.leading, 21)
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(tint.opacity(0.09))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(tint.opacity(0.26), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(kind == .info ? Color.clear : tint.opacity(0.08))
         )
     }
 }
 
-// MARK: - Compaction notice
+// MARK: - Compaction
 
-struct CompactionNoticeView: View {
+struct CompactionNoticeRow: View {
     let message: ChatMessage
 
     @State private var showMemory = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(Theme.accent.opacity(0.13))
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(Theme.accent)
-                }
-                .frame(width: 30, height: 30)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Memory refreshed")
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
-                        .foregroundStyle(Theme.textPrimary)
-                    Text(message.text)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineSpacing(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Rectangle()
+                    .fill(Theme.separator.opacity(0.5))
+                    .frame(height: 0.5)
+                Label("Context compacted", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.tertiaryLabel)
+                    .fixedSize()
+                Rectangle()
+                    .fill(Theme.separator.opacity(0.5))
+                    .frame(height: 0.5)
             }
 
             if !message.thinking.isEmpty {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { showMemory.toggle() }
+                    withAnimation(.easeInOut(duration: 0.16)) { showMemory.toggle() }
                 } label: {
-                    HStack(spacing: 5) {
-                        Text(showMemory ? "Hide memory note" : "View memory note")
-                        Image(systemName: "chevron.down")
-                            .rotationEffect(.degrees(showMemory ? 180 : 0))
-                    }
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
+                    Text(showMemory ? "Hide memory" : "Show memory")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.accent)
                 }
                 .buttonStyle(.plain)
-                .padding(.leading, 40)
 
                 if showMemory {
                     Text(message.thinking)
-                        .font(.system(size: 12, weight: .regular, design: .monospaced))
-                        .foregroundStyle(Theme.textSecondary)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.secondaryLabel)
                         .lineSpacing(3)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(11)
+                        .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Theme.surfaceAlt)
+                                .fill(Theme.secondaryBackground)
                         )
-                        .padding(.leading, 40)
                 }
             }
         }
-        .padding(13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cardStyle(cornerRadius: 18)
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(Theme.accent.opacity(0.28), lineWidth: 1)
-        )
+        .frame(maxWidth: .infinity)
     }
 }
 
-// MARK: - Small animated bits
-
-struct TypingIndicator: View {
-    @Environment(AppModel.self) private var app
-    @State private var phase = 0
-
-    private var statusText: String {
-        if app.settings.agentModeEnabled && app.settings.thinkingEnabled {
-            return "Thinking"
-        }
-        return "Working"
-    }
-
-    var body: some View {
-        HStack(spacing: 7) {
-            HStack(spacing: 4) {
-                ForEach(0..<3, id: \.self) { index in
-                    Circle()
-                        .fill(Theme.accent)
-                        .frame(width: 6, height: 6)
-                        .opacity(phase == index ? 1 : 0.28)
-                        .scaleEffect(phase == index ? 1.15 : 1)
-                }
-            }
-            Text("\(statusText)…")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Theme.textSecondary)
-        }
-        .padding(.vertical, 3)
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 320_000_000)
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    phase = (phase + 1) % 3
-                }
-            }
-        }
-    }
-}
-
-struct StreamingCursor: View {
-    @State private var visible = true
-
-    var body: some View {
-        Capsule()
-            .fill(Theme.accent)
-            .frame(width: 8, height: 14)
-            .opacity(visible ? 1 : 0.15)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
-                    visible = false
-                }
-            }
-            .accessibilityHidden(true)
-    }
-}
-
-struct CompactionProgressCard: View {
+struct CompactionProgressRow: View {
     let status: String
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(Theme.accent.opacity(0.12))
-                ProgressView()
-                    .scaleEffect(0.7)
-                    .tint(Theme.accent)
-            }
-            .frame(width: 36, height: 36)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Compacting conversation")
-                    .font(.system(size: 14.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Theme.textPrimary)
-                Text("\(status) The full transcript stays visible above; the model receives a compact memory note.")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(Theme.secondaryLabel)
+            Text(status)
+                .font(.footnote)
+                .foregroundStyle(Theme.secondaryLabel)
             Spacer(minLength: 0)
         }
-        .padding(13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cardStyle(cornerRadius: 16)
+        .padding(.vertical, 2)
     }
 }

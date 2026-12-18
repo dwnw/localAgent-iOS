@@ -529,8 +529,6 @@ final class AppModel {
             return
         }
 
-        var textChunksSinceScroll = 0
-        var thinkingChunksSinceScroll = 0
         var finishedNormally = false
 
         do {
@@ -555,21 +553,13 @@ final class AppModel {
                     chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
                         message.thinking += delta
                     }
-                    thinkingChunksSinceScroll += 1
-                    if thinkingChunksSinceScroll >= 12 {
-                        thinkingChunksSinceScroll = 0
-                        scrollTick &+= 1
-                    }
+                    scrollTick &+= 1
 
                 case .text(let delta):
                     chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
                         message.text += delta
                     }
-                    textChunksSinceScroll += 1
-                    if textChunksSinceScroll >= 10 {
-                        textChunksSinceScroll = 0
-                        scrollTick &+= 1
-                    }
+                    scrollTick &+= 1
 
                 case .finished(let info):
                     finishedNormally = true

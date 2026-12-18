@@ -14,8 +14,8 @@ No account, no API proxy, no cloud inference. Only search queries and page reque
 - **Readable page fetch** — downloads public pages, strips scripts/styles/navigation, extracts the main article text, and blocks localhost/private-network URLs.
 - **Long context** — context window picker up to the bundle maximum. Standard Gemma 4 and Qwen3 mobile bundles support 32K tokens; the dedicated **Gemma 4 128K GPU editions** advertise up to 128K tokens and unlock 64K/128K choices when the runtime reports that limit. Start modest and raise it as needed. A live token meter shows how much of the KV cache is used.
 - **Context compaction** — when a chat starts filling the window, LocalAgent can condense earlier turns into a structured memory note (chunked, with map-reduce merging) and continue in the same chat. The full transcript stays visible; the native context is rebuilt from the memory note.
-- **Thinking mode** — exposes Gemma 4 / Qwen3 reasoning separately from the final answer in a collapsible card, with a configurable thinking budget.
-- **Streaming UI** — markdown rendering, tool activity cards with expandable previews, tappable source cards, generated-reasoning disclosure, copy, token/s and time-to-first-token stats, stop button.
+- **Thinking mode** — exposes Gemma 4 / Qwen3 reasoning as a quiet, collapsible "Thought process" row above the answer, with a configurable thinking budget.
+- **Minimal, native chat UI** — a clean ChatGPT/Gemini-style layout: centered model switcher in the top bar, flat message stream with Markdown, subtle indigo user bubbles, collapsible tool steps and sources, follow-tail scrolling with a jump-to-latest button, and a compact composer. Token streams are coalesced to ~20 UI updates per second so long answers stay smooth. Model downloads and settings use native iOS list and form styles.
 - **Chat history** — multiple persisted chats, auto-titles, token usage, memory state, delete/clear.
 - **Hardware-aware** — chooses GPU (Metal) with automatic CPU fallback, optionally enables MTP speculative decoding when the bundle supports it, gates models by physical RAM, refuses GPU-only 128K editions on the CPU-only Simulator with a clear message, and unloads on memory pressure when idle.
 
@@ -119,8 +119,8 @@ LocalAgent/
   Utilities/
     HTMLText.swift           Entity decoding, tag stripping, readability, truncation
     MarkdownParser.swift     Markdown block parser for model output
-  Views/                     Chat, Models, Settings, shared components
-  Theme/Theme.swift          Adaptive colors, layout, buttons, chips
+  Views/                     Chat (minimal message stream, model picker, chats sheet), Models, Settings
+  Theme/Theme.swift          System semantic colors, brand mark, model icons
 LocalAgentTests/             Parser, tool schema, persistence, prompt and replay tests
 ```
 

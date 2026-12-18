@@ -1,53 +1,7 @@
 import Foundation
 import SwiftUI
 
-// MARK: - Model glyph
-
-struct ModelGlyph: View {
-    let family: ModelFamily
-    var size: CGFloat = 46
-
-    private var gradient: LinearGradient {
-        switch family {
-        case .gemma:
-            return LinearGradient(
-                colors: [Color(hex: 0x3F6CF5), Color(hex: 0x20B6CE)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        case .qwen:
-            return LinearGradient(
-                colors: [Color(hex: 0x7C4DEE), Color(hex: 0xD75BC2)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        case .custom:
-            return LinearGradient(
-                colors: [Color(hex: 0x55637E), Color(hex: 0x2E3A52)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
-    }
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                .fill(gradient)
-            Image(systemName: family.iconName)
-                .font(.system(size: size * 0.4, weight: .semibold))
-                .foregroundStyle(.white)
-        }
-        .frame(width: size, height: size)
-        .overlay(
-            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                .stroke(Color.white.opacity(0.22), lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 3)
-    }
-}
-
-// MARK: - Active model banner
+// MARK: - Active model
 
 enum ActiveModelMode: Equatable {
     case loading
@@ -55,133 +9,92 @@ enum ActiveModelMode: Equatable {
     case failed
 }
 
-struct ActiveModelBanner: View {
+/// A single quiet status row at the top of the Models list.
+struct ActiveModelRow: View {
     @Environment(AppModel.self) private var app
     let mode: ActiveModelMode
     let model: LocalModel
-    let backend: String
     let message: String?
     let fallbackNote: String?
 
-    private var accentColor: Color {
-        switch mode {
-        case .loading: return Theme.warning
-        case .ready: return Theme.success
-        case .failed: return Theme.danger
-        }
-    }
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Group {
+                if mode == .loading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(Theme.secondaryLabel)
+                } else {
+                    Image(systemName: mode == .ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(mode == .ready ? Theme.green : Theme.orange)
+                }
+            }
+            .frame(width: 24, height: 24)
 
-    private var iconName: String {
-        switch mode {
-        case .loading: return "hourglass"
-        case .ready: return "checkmark.seal.fill"
-        case .failed: return "exclamationmark.triangle.fill"
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(Theme.label)
+                Text(subtitle)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let fallbackNote, !fallbackNote.isEmpty {
+                    Text(fallbackNote)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.tertiaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            if mode == .ready {
+                Button("Unload") {
+                    Task { @MainActor in await app.unloadActiveModel() }
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.secondaryLabel)
+                .buttonStyle(.plain)
+                .disabled(app.isBusy)
+            } else if mode == .failed {
+                Button("Retry") {
+                    Task { @MainActor in await app.loadSelectedModel() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(Theme.accent)
+                .disabled(app.isBusy)
+            }
         }
+        .padding(.vertical, 4)
     }
 
     private var title: String {
         switch mode {
-        case .loading: return "Warming up \(model.name)…"
-        case .ready: return "\(model.name) is running"
-        case .failed: return "\(model.name) couldn't load"
+        case .loading: return "Loading \(model.shortName)…"
+        case .ready: return "\(model.shortName) is active"
+        case .failed: return "\(model.shortName) couldn't load"
         }
     }
 
-    private var badgeText: String {
+    private var subtitle: String {
         switch mode {
-        case .loading: return "Loading"
-        case .ready: return "Active"
-        case .failed: return "Error"
+        case .loading:
+            return "Loading weights on \(app.selectedBackendLabel)."
+        case .ready:
+            return "\(app.selectedBackendLabel) · \(ModelFormat.context(app.engine.contextLimit)) context · \(ModelFormat.tokens(app.currentContextTokens)) tokens used"
+        case .failed:
+            return message ?? "The model could not be loaded."
         }
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(accentColor.opacity(0.13))
-                if mode == .loading {
-                    ProgressView()
-                        .scaleEffect(0.75)
-                        .tint(accentColor)
-                } else {
-                    Image(systemName: iconName)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(accentColor)
-                }
-            }
-            .frame(width: 44, height: 44)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 7) {
-                    Text(title)
-                        .font(.system(size: 15.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(2)
-                    InfoChip(icon: nil, text: badgeText, tint: accentColor, filled: false)
-                }
-
-                Text(mode == .loading ? "Loading weights into memory on \(backend)." : "On-device · \(backend)")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Theme.textSecondary)
-
-                if let message, !message.isEmpty {
-                    Text(message)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(mode == .failed ? Theme.warning : Theme.textSecondary)
-                        .lineSpacing(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if let fallbackNote, !fallbackNote.isEmpty {
-                    Text(fallbackNote)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if mode != .loading {
-                    HStack(spacing: 8) {
-                        if mode == .ready {
-                            Button("Open chat") {
-                                app.selectedTab = .chat
-                            }
-                            .buttonStyle(SoftButtonStyle(tint: Theme.accent))
-                            .frame(width: 104)
-
-                            Button("Unload") {
-                                Task { @MainActor in await app.unloadActiveModel() }
-                            }
-                            .buttonStyle(SoftButtonStyle(tint: Theme.textSecondary))
-                            .frame(width: 88)
-                        } else {
-                            Button("Try again") {
-                                Task { @MainActor in await app.loadSelectedModel() }
-                            }
-                            .buttonStyle(SoftButtonStyle(tint: Theme.accent))
-                            .frame(width: 104)
-
-                            Button("Settings") {
-                                app.selectedTab = .settings
-                            }
-                            .buttonStyle(SoftButtonStyle(tint: Theme.textSecondary))
-                            .frame(width: 88)
-                        }
-                    }
-                    .padding(.top, 4)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cardStyle(cornerRadius: 20, highlighted: mode == .ready)
     }
 }
 
-// MARK: - Model card
+// MARK: - Model row
 
-struct ModelCardView: View {
+struct ModelRowView: View {
     @Environment(AppModel.self) private var app
     let model: LocalModel
 
@@ -199,66 +112,100 @@ struct ModelCardView: View {
         app.settings.selectedModelID == model.id
     }
 
+    private var isActive: Bool {
+        app.engine.readyModelID == model.id
+    }
+
+    private var isLoading: Bool {
+        app.engine.loadState == .loading(model.id)
+    }
+
     private var compatibility: ModelCompatibility {
         DeviceCapabilities.compatibility(for: model)
     }
 
-    private var isActiveThisModel: Bool {
-        app.engine.readyModelID == model.id
-    }
-
-    private var isLoadingThisModel: Bool {
-        app.engine.loadState == .loading(model.id)
-    }
-
-    private var chips: [(icon: String?, text: String, tint: Color)] {
-        var result: [(icon: String?, text: String, tint: Color)] = [
-            (icon: "internaldrive", text: model.sizeLabel, tint: Theme.textSecondary),
-            (icon: "square.stack.3d.up.fill", text: "\(model.contextLabel) context", tint: Theme.accent)
-        ]
-        if model.supportsTools {
-            result.append((icon: "wrench.and.screwdriver.fill", text: "Web tools", tint: Theme.accentSecondary))
-        }
-        if model.supportsThinking {
-            result.append((icon: "brain.head.profile", text: "Thinking", tint: Theme.accentTertiary))
-        }
-        result.append((icon: "memorychip", text: model.ramLabel, tint: Theme.textSecondary))
-        if model.isGPUOnly {
-            result.append((icon: "bolt.fill", text: "Metal GPU only", tint: Theme.warning))
-        }
-        if model.isImported {
-            result.append((icon: "shippingbox.fill", text: "Imported", tint: Theme.textSecondary))
-        }
-        return result
+    private var metaLine: String {
+        var parts = [model.sizeLabel, "\(model.contextLabel) context"]
+        if model.isGPUOnly { parts.append("GPU only") }
+        if model.isImported { parts.append("Imported") }
+        return parts.joined(separator: " · ")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            header
-            Text(model.details)
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.textSecondary)
-                .lineSpacing(2.5)
-                .fixedSize(horizontal: false, vertical: true)
-            chipsView
-            compatibilityRow
-            actionArea
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                ModelIcon(family: model.family, size: 38)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(model.name)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Theme.label)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        if model.isRecommended {
+                            Text("Recommended")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Theme.accent)
+                        }
+                    }
+                    Text(metaLine)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.secondaryLabel)
+                        .lineLimit(1)
+
+                    if !isDownloaded, !compatibility.isSupported {
+                        Text(compatibility.message)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.orange)
+                            .lineSpacing(1.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if !isDownloaded, !compatibility.isIdeal {
+                        Text(compatibility.message)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.secondaryLabel)
+                            .lineSpacing(1.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                trailingControl
+            }
+
+            if let progress {
+                progressSection(progress)
+            }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .cardStyle(cornerRadius: 22, highlighted: isSelected)
-        .confirmationDialog(
-            "Delete \(model.name)?",
-            isPresented: $confirmDelete,
-            titleVisibility: .visible
-        ) {
+        .padding(.vertical, 5)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if isDownloaded && !app.isBusy {
+                Button(role: .destructive) {
+                    confirmDelete = true
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+        }
+        .contextMenu {
+            if isDownloaded {
+                Button(role: .destructive) {
+                    confirmDelete = true
+                } label: {
+                    Label("Delete model", systemImage: "trash")
+                }
+                .disabled(app.isBusy)
+            }
+        }
+        .confirmationDialog("Delete \(model.name)?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete model", role: .destructive) {
                 Task { @MainActor in await app.deleteModel(model) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(isSelected
-                 ? "This unloads the active model and removes its \(model.sizeLabel) download from this device. You can download it again later."
+            Text(isSelected || isActive
+                 ? "This unloads the model and removes its \(model.sizeLabel) download from this device."
                  : "This removes the \(model.sizeLabel) download from this device.")
         }
         .onChange(of: isDownloaded) { _, downloaded in
@@ -268,270 +215,140 @@ struct ModelCardView: View {
         }
     }
 
-    // MARK: Header
-
-    private var header: some View {
-        HStack(alignment: .top, spacing: 12) {
-            ModelGlyph(family: model.family, size: 46)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(model.name)
-                        .font(.system(size: 17, weight: .bold, design: .rounded))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                    if model.isRecommended {
-                        InfoChip(icon: "star.fill", text: "Recommended", tint: Theme.accent)
-                    }
-                }
-                Text(model.tagline)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Theme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 4)
-
-            if isSelected {
-                ZStack {
-                    Circle().fill(Theme.accentGradient)
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-                .frame(width: 24, height: 24)
-                .accessibilityLabel("Selected model")
-            }
-        }
-    }
-
-    private var chipsView: some View {
-        FlowLayout(spacing: 6) {
-            ForEach(chips.indices, id: \.self) { index in
-                let chip = chips[index]
-                InfoChip(icon: chip.icon, text: chip.text, tint: chip.tint)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var compatibilityRow: some View {
-        HStack(alignment: .top, spacing: 6) {
-            Image(systemName: compatibility.isSupported
-                  ? (compatibility.isIdeal ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                  : "xmark.octagon.fill")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(compatibility.isSupported
-                                 ? (compatibility.isIdeal ? Theme.success : Theme.warning)
-                                 : Theme.danger)
-                .padding(.top, 1)
-            Text(compatibility.message)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(compatibility.isSupported
-                                 ? (compatibility.isIdeal ? Theme.textTertiary : Theme.warning)
-                                 : Theme.danger)
-                .lineSpacing(1.5)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    // MARK: Actions
-
-    @ViewBuilder private var actionArea: some View {
+    @ViewBuilder private var trailingControl: some View {
         if isDownloaded {
-            downloadedActions
+            if isActive {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("Active")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(Theme.green)
+            } else if isSelected && isLoading {
+                ProgressView()
+                    .controlSize(.small)
+            } else if isSelected {
+                Button(app.engine.errorMessage == nil ? "Load" : "Retry") {
+                    Task { @MainActor in await app.loadSelectedModel() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(Theme.accent)
+                .disabled(app.isBusy)
+            } else {
+                Button("Use") {
+                    app.selectModel(model)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(Theme.accent)
+                .disabled(app.isBusy)
+            }
         } else if let progress {
-            progressActions(progress)
-        } else {
-            downloadButton
-        }
-    }
-
-    private var downloadButton: some View {
-        Button {
-            app.modelManager.startDownload(model)
-        } label: {
-            Label(
-                compatibility.isSupported ? "Download · \(model.sizeLabel)" : "Needs \(model.minRAMGB) GB RAM",
-                systemImage: compatibility.isSupported ? "arrow.down.circle.fill" : "xmark.octagon.fill"
-            )
-        }
-        .buttonStyle(PrimaryButtonStyle(color: compatibility.isSupported ? nil : Theme.textTertiary))
-        .disabled(!compatibility.isSupported)
-    }
-
-    @ViewBuilder private func progressActions(_ progress: DownloadProgress) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
             switch progress.phase {
             case .downloading:
+                Text("\(Int(progress.fraction * 100))%")
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Theme.secondaryLabel)
+            case .paused, .failed:
+                EmptyView()
+            }
+        } else if compatibility.isSupported {
+            Button("Get") {
+                app.modelManager.startDownload(model)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(Theme.accent)
+        } else {
+            Text("Unavailable")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.tertiaryLabel)
+        }
+    }
+
+    @ViewBuilder private func progressSection(_ progress: DownloadProgress) -> some View {
+        switch progress.phase {
+        case .downloading:
+            VStack(alignment: .leading, spacing: 6) {
                 ProgressView(value: progress.fraction)
                     .tint(Theme.accent)
-                HStack(spacing: 5) {
-                    Text("\(Int(progress.fraction * 100))%")
-                        .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(Theme.accent)
+                HStack(spacing: 10) {
                     Text("\(ModelFormat.bytes(progress.bytesDownloaded)) of \(ModelFormat.bytes(progress.totalBytes))")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Theme.textSecondary)
-                    Spacer(minLength: 2)
-                    if progress.bytesPerSecond > 1 {
-                        Text(ModelFormat.speed(progress.bytesPerSecond))
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                    if let eta = progress.etaSeconds {
-                        Text("· \(ModelFormat.duration(eta)) left")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Theme.textTertiary)
-                    }
-                }
-                HStack(spacing: 8) {
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.secondaryLabel)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
                     Button("Pause") {
                         app.modelManager.pauseDownload(model)
                     }
-                    .buttonStyle(SoftButtonStyle(tint: Theme.accent))
-
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.accent)
+                    .buttonStyle(.plain)
                     Button("Cancel") {
                         app.modelManager.cancelDownload(model)
                     }
-                    .buttonStyle(SoftButtonStyle(tint: Theme.textSecondary))
-                    .frame(width: 92)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .buttonStyle(.plain)
                 }
+            }
+            .padding(.top, 2)
 
-            case .paused(let reason):
+        case .paused(let reason):
+            VStack(alignment: .leading, spacing: 6) {
                 if progress.fraction > 0 {
                     ProgressView(value: progress.fraction)
-                        .tint(Theme.warning)
+                        .tint(Theme.orange)
                 }
-                Text(reason ?? (progress.bytesDownloaded > 0
-                                ? "Paused at \(Int(progress.fraction * 100))% · \(ModelFormat.bytes(progress.bytesDownloaded)) of \(ModelFormat.bytes(progress.totalBytes))."
-                                : "Download paused."))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(reason == nil ? Theme.textSecondary : Theme.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
-                    Button {
+                HStack(spacing: 10) {
+                    Text(reason ?? "Paused at \(Int(progress.fraction * 100))%.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(reason == nil ? Theme.secondaryLabel : Theme.orange)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("Resume") {
                         app.modelManager.resumeDownload(model)
-                    } label: {
-                        Label("Resume download", systemImage: "play.fill")
                     }
-                    .buttonStyle(PrimaryButtonStyle())
-
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .buttonStyle(.plain)
                     Button("Cancel") {
                         app.modelManager.cancelDownload(model)
                     }
-                    .buttonStyle(SoftButtonStyle(tint: Theme.textSecondary))
-                    .frame(width: 92)
-                }
-
-            case .failed(let message):
-                Text(message)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Theme.warning)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
-                    Button {
-                        app.modelManager.startDownload(model)
-                    } label: {
-                        Label("Retry download", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(PrimaryButtonStyle())
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.top, 2)
 
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 6) {
+                Text(message)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.orange)
+                    .lineSpacing(1.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    Spacer(minLength: 0)
+                    Button("Retry") {
+                        app.modelManager.startDownload(model)
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .buttonStyle(.plain)
                     Button("Cancel") {
                         app.modelManager.cancelDownload(model)
                     }
-                    .buttonStyle(SoftButtonStyle(tint: Theme.textSecondary))
-                    .frame(width: 92)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .buttonStyle(.plain)
                 }
             }
+            .padding(.top, 2)
         }
-    }
-
-    @ViewBuilder private var downloadedActions: some View {
-        if !isSelected {
-            HStack(spacing: 8) {
-                Button {
-                    app.selectModel(model)
-                } label: {
-                    Label("Use model", systemImage: "arrow.right.circle.fill")
-                }
-                .buttonStyle(PrimaryButtonStyle())
-                deleteButton
-            }
-        } else if isActiveThisModel {
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("Active · \(app.engine.backendIsGPU ? "Metal GPU" : "CPU")")
-                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(Theme.success)
-                .padding(.horizontal, 12)
-                .frame(maxWidth: .infinity)
-                .frame(height: 42)
-                .background(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .fill(Theme.success.opacity(0.12))
-                )
-
-                Button("Unload") {
-                    Task { @MainActor in await app.unloadActiveModel() }
-                }
-                .buttonStyle(SoftButtonStyle(tint: Theme.textSecondary))
-                .frame(width: 86)
-
-                deleteButton
-            }
-        } else if isLoadingThisModel {
-            HStack(spacing: 8) {
-                HStack(spacing: 7) {
-                    ProgressView()
-                        .scaleEffect(0.65)
-                        .tint(Theme.accent)
-                    Text("Loading on-device…")
-                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Theme.accent)
-                }
-                .padding(.horizontal, 12)
-                .frame(maxWidth: .infinity)
-                .frame(height: 42)
-                .background(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .fill(Theme.accent.opacity(0.1))
-                )
-                deleteButton
-            }
-        } else {
-            HStack(spacing: 8) {
-                Button {
-                    Task { @MainActor in await app.loadSelectedModel() }
-                } label: {
-                    Label(app.engine.errorMessage == nil ? "Load model" : "Try loading again", systemImage: "play.circle.fill")
-                }
-                .buttonStyle(PrimaryButtonStyle())
-                deleteButton
-            }
-        }
-    }
-
-    private var deleteButton: some View {
-        Button {
-            confirmDelete = true
-        } label: {
-            Image(systemName: "trash")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.danger)
-                .frame(width: 42, height: 42)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Theme.danger.opacity(0.1))
-                )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Delete \(model.name)")
     }
 }
