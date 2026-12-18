@@ -209,7 +209,7 @@ enum HuggingFaceLink {
         } else {
             selected = files
                 .filter { $0.path.lowercased().hasSuffix(".litertlm") }
-                .sorted { $0.path.localizedCaseInsensitiveCompare($1.path) == .orderedAscending }
+                .sorted { $0.path.lowercased() < $1.path.lowercased() }
             guard !selected.isEmpty else {
                 throw HuggingFaceImportError.noModelFile(reference.repoID)
             }
