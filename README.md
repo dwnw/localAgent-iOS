@@ -38,6 +38,8 @@ The standard Gemma 4 and Qwen3 **mobile** bundles are limited to 32K tokens by t
 - skips CPU fallback when loading them on a device,
 - still defaults them to a modest context (8K–16K) so first load is safe; raise the context window in Settings when you need more.
 
+The 128K GPU artisan editions are newer than the standard bundles and depend on the device's Metal runtime. If one fails to initialize on a particular device or iOS beta, use the standard 32K edition.
+
 Even at 32K, a conversation can outlive the window after several web-research turns. LocalAgent's compaction lets chats continue indefinitely by condensing older turns into memory.
 
 ## Building
@@ -72,6 +74,8 @@ xcodebuild -project LocalAgent.xcodeproj -scheme LocalAgent \
 4. Runs the unit tests on the newest available iPhone Simulator.
 5. Archives an unsigned device build and packages an unsigned IPA.
 6. Uploads `LocalAgent-unsigned.ipa` and `LocalAgent-simulator.zip` as artifacts.
+
+The latest unsigned IPA and Simulator app are also attached to the repository's [Releases](https://github.com/dwnw/localAgent-iOS/releases) page.
 
 The IPA is unsigned, so install it with a sideloading tool such as AltStore, SideStore or TrollStore (or sign it with your own certificate). No restricted entitlements are used, so standard sideloading works. Large models (2.5–3.5 GB) are memory-mapped by LiteRT-LM; on 6 GB devices prefer Gemma 4 E2B or Qwen and close other apps.
 
