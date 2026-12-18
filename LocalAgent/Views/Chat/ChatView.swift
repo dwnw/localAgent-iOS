@@ -430,7 +430,16 @@ struct ChatView: View {
 
     private var statusLine: some View {
         HStack(spacing: 8) {
-            if app.isCompacting {
+            if app.isResearching {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Theme.secondaryLabel)
+                Text(app.researchStatus ?? "Researching web sources…")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            } else if app.isCompacting {
                 ProgressView()
                     .controlSize(.small)
                     .tint(Theme.secondaryLabel)

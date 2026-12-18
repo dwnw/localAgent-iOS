@@ -88,6 +88,8 @@ final class AppModel {
     var compactionStatus: String?
     var isTestingSearch: Bool = false
     var isTestingResearch: Bool = false
+    var isResearching: Bool = false
+    var researchStatus: String?
     var scrollTick: Int = 0
 
     // MARK: Services
@@ -97,6 +99,7 @@ final class AppModel {
     let chatStore = ChatStore()
 
     @ObservationIgnored private var generationTask: Task<Void, Never>?
+    @ObservationIgnored private var activeResearchTask: Task<PreResearchOutcome, Never>?
     @ObservationIgnored private var compactionTask: Task<Void, Never>?
     @ObservationIgnored private var hasBootstrapped = false
     @ObservationIgnored private var pendingEngineReset: Task<Void, Never>?
@@ -510,8 +513,31 @@ final class AppModel {
         return true
     }
 
+    private struct PreResearchOutcome: Sendable {
+        let result: ResearchResult?
+        let error: String?
+    }
+
     private func runTurn(engineChat: ChatSession, prompt: String, assistantID: UUID, chatID: UUID) async {
+        let researchActivityID = UUID()
+        let researchStartedAt = Date()
+        var researchTask: Task<PreResearchOutcome, Never>?
+        if settings.agentModeEnabled && AgentHarness.shouldResearch(prompt) {
+            researchTask = startPreResearch(
+                prompt: prompt,
+                chatID: chatID,
+                messageID: assistantID,
+                activityID: researchActivityID,
+                startedAt: researchStartedAt
+            )
+            activeResearchTask = researchTask
+        }
+
         defer {
+            activeResearchTask?.cancel()
+            activeResearchTask = nil
+            isResearching = false
+            researchStatus = nil
             isGenerating = false
             isStopping = false
             generationTask = nil
@@ -527,6 +553,24 @@ final class AppModel {
         if engine.readyModelID != expectedModelID || !engine.isReady {
             await loadSelectedModel(allowWhileBusy: true)
         }
+
+        var research: ResearchResult?
+        if let researchTask {
+            let outcome = await researchTask.value
+            activeResearchTask = nil
+            let stopped = isStopping || Task.isCancelled
+            completePreResearch(
+                outcome: outcome,
+                prompt: prompt,
+                chatID: chatID,
+                messageID: assistantID,
+                activityID: researchActivityID,
+                startedAt: researchStartedAt,
+                stopped: stopped
+            )
+            research = stopped ? nil : outcome.result
+        }
+
         guard engine.isReady, engine.readyModelID == expectedModelID else {
             if isStopping || Task.isCancelled {
                 finishTurnStopped(chatID: chatID, messageID: assistantID)
@@ -544,7 +588,12 @@ final class AppModel {
         var finishedNormally = false
 
         do {
-            let stream = engine.streamTurn(chat: engineChat, prompt: prompt, settings: settings)
+            let stream = engine.streamTurn(
+                chat: engineChat,
+                prompt: prompt,
+                settings: settings,
+                research: research
+            )
             for try await event in stream {
                 switch event {
                 case .tool(let activity):
@@ -602,6 +651,151 @@ final class AppModel {
 
         if settings.hapticsEnabled {
             Haptics.notify(isStopping ? .warning : .success)
+        }
+    }
+
+    private func startPreResearch(
+        prompt: String,
+        chatID: UUID,
+        messageID: UUID,
+        activityID: UUID,
+        startedAt: Date
+    ) -> Task<PreResearchOutcome, Never> {
+        let compact = selectedModel.id == "gemma-4-e2b"
+        isResearching = true
+        researchStatus = "Planning research…"
+        upsertResearchActivity(
+            chatID: chatID,
+            messageID: messageID,
+            activityID: activityID,
+            status: .running,
+            query: prompt,
+            summary: "Planning research…",
+            preview: nil,
+            sources: [],
+            startedAt: startedAt,
+            finishedAt: nil
+        )
+        let config = ToolRuntimeConfig(
+            provider: settings.searchProvider,
+            braveAPIKey: settings.braveAPIKey,
+            tavilyAPIKey: settings.tavilyAPIKey,
+            compactModel: compact
+        )
+        let service = ResearchService(config: config)
+        return Task {
+            do {
+                let result = try await service.run(
+                    query: prompt,
+                    maxSources: compact ? 3 : 4,
+                    compact: compact,
+                    onProgress: { [weak self] status in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isResearching else { return }
+                            self.researchStatus = status
+                            self.upsertResearchActivity(
+                                chatID: chatID,
+                                messageID: messageID,
+                                activityID: activityID,
+                                status: .running,
+                                query: prompt,
+                                summary: status,
+                                preview: nil,
+                                sources: [],
+                                startedAt: startedAt,
+                                finishedAt: nil
+                            )
+                        }
+                    }
+                )
+                return PreResearchOutcome(result: result, error: nil)
+            } catch {
+                return PreResearchOutcome(result: nil, error: error.localizedDescription)
+            }
+        }
+    }
+
+    private func completePreResearch(
+        outcome: PreResearchOutcome,
+        prompt: String,
+        chatID: UUID,
+        messageID: UUID,
+        activityID: UUID,
+        startedAt: Date,
+        stopped: Bool
+    ) {
+        isResearching = false
+        researchStatus = nil
+        let finishedAt = Date()
+        if let result = outcome.result, !stopped {
+            let payload = AgentHarness.researchPayload(for: result)
+            let sourceWord = result.sources.count == 1 ? "source" : "sources"
+            let queryWord = result.searches.count == 1 ? "query" : "queries"
+            let summary = "\(result.sources.count) \(sourceWord) · \(result.searches.count) \(queryWord) · \(result.evidenceCharacters) chars"
+            upsertResearchActivity(
+                chatID: chatID,
+                messageID: messageID,
+                activityID: activityID,
+                status: .succeeded,
+                query: prompt,
+                summary: summary,
+                preview: payload.previewText.truncated(to: 1800),
+                sources: AgentHarness.sourceReferences(for: result),
+                startedAt: startedAt,
+                finishedAt: finishedAt
+            )
+            if settings.hapticsEnabled { Haptics.impact(.light) }
+        } else {
+            let message = stopped ? "Stopped." : (outcome.error ?? "Research failed.")
+            upsertResearchActivity(
+                chatID: chatID,
+                messageID: messageID,
+                activityID: activityID,
+                status: .failed,
+                query: prompt,
+                summary: message.truncated(to: 180),
+                preview: message,
+                sources: [],
+                startedAt: startedAt,
+                finishedAt: finishedAt
+            )
+        }
+        scrollTick &+= 1
+    }
+
+    private func upsertResearchActivity(
+        chatID: UUID,
+        messageID: UUID,
+        activityID: UUID,
+        status: ToolActivityStatus,
+        query: String,
+        summary: String?,
+        preview: String?,
+        sources: [SourceReference],
+        startedAt: Date,
+        finishedAt: Date?
+    ) {
+        let activity = ToolActivity(
+            id: activityID,
+            toolName: "deep_research",
+            displayName: "Deep research",
+            iconName: "globe.americas.fill",
+            detail: "“\(query.truncated(to: 120))”",
+            status: status,
+            resultSummary: summary,
+            resultPreview: preview,
+            sources: sources,
+            startedAt: startedAt,
+            finishedAt: finishedAt,
+            duration: finishedAt.map { $0.timeIntervalSince(startedAt) }
+        )
+        chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
+            if let index = message.toolActivities.firstIndex(where: { $0.id == activityID }) {
+                message.toolActivities[index] = activity
+            } else {
+                message.toolActivities.append(activity)
+            }
+            message.mergeSources(sources)
         }
     }
 
@@ -705,6 +899,7 @@ final class AppModel {
     func stopCurrentWork() {
         guard isGenerating || isCompacting, !isStopping else { return }
         isStopping = true
+        activeResearchTask?.cancel()
         if settings.hapticsEnabled { Haptics.impact(.medium) }
         Task { @MainActor [weak self] in
             await self?.engine.cancelCurrent()

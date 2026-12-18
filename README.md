@@ -109,8 +109,9 @@ LocalAgent/
     AppModel.swift           Chat orchestration, compaction, model selection, alerts
     RootView.swift           Tab shell
   Agent/
+    AgentHarness.swift       App-level research router, evidence packet prompt builder, payload/source helpers
     WebTools.swift           Search providers, DuckDuckGo parsers, page fetcher, redirect safety, URL safety
-    ResearchService.swift    Query planning, parallel search/fetch, ranking, recency/dedupe, evidence selection, cache
+    ResearchService.swift    Query planning, parallel search/fetch, ranking, recency/dedupe, evidence selection, highlights, cache
     AgentTools.swift         Tool schemas, ToolProtocol bridge, structured payloads, event bus, activity reporting
   Services/
     LLMEngine.swift          LiteRT-LM Engine/Conversation lifecycle, streaming, fallback, replay

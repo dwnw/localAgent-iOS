@@ -523,7 +523,12 @@ final class LLMEngine {
     /// Streams a complete agent turn for `prompt`. Native automatic tool calling
     /// executes our web tools and reports them as `.tool` events; the model then
     /// continues until it produces its final answer.
-    func streamTurn(chat: ChatSession, prompt: String, settings: SettingsStore) -> AsyncThrowingStream<LLMStreamEvent, Error> {
+    func streamTurn(
+        chat: ChatSession,
+        prompt: String,
+        settings: SettingsStore,
+        research: ResearchResult? = nil
+    ) -> AsyncThrowingStream<LLMStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task { @MainActor [weak self] in
                 guard let self else {
@@ -542,8 +547,9 @@ final class LLMEngine {
                     var firstTokenAt: Date?
                     var finishReason: String?
 
+                    let modelPrompt = AgentHarness.modelPrompt(prompt: prompt, research: research)
                     let stream = activeConversation.sendMessageStream(
-                        Message(prompt),
+                        Message(modelPrompt),
                         maxOutputTokens: self.effectiveMaxOutputTokens(settings: settings),
                         thinkingConfig: self.messageThinkingConfig(settings: settings)
                     )

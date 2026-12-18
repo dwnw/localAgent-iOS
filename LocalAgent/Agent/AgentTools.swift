@@ -411,41 +411,8 @@ enum AgentToolbox {
                         compact: config.compactModel,
                         onProgress: progress
                     )
-                    let rows: [[String: String]] = result.sources.map { source in
-                        var row = [
-                            "number": "\(source.number)",
-                            "title": source.title,
-                            "url": source.url,
-                            "domain": source.domain,
-                            "evidence": source.passages.joined(separator: "\n\n")
-                        ]
-                        if let published = source.published, !published.isEmpty {
-                            row["published"] = published
-                        }
-                        return row
-                    }
-                    let highlights: [[String: String]] = result.highlights.map { highlight in
-                        [
-                            "aspect": highlight.aspect,
-                            "source": "\(highlight.sourceNumber)",
-                            "text": highlight.text
-                        ]
-                    }
-                    let sourceReferences: [SourceReference] = result.sources.compactMap { source in
-                        guard let url = URL(string: source.url) else { return nil }
-                        return SourceReference(
-                            title: source.title,
-                            url: url,
-                            snippet: source.passages.first.map { $0.truncated(to: 180) }
-                        )
-                    }
-                    let payload = AgentToolPayload.research(
-                        query: result.query,
-                        searches: result.searches,
-                        aspects: result.aspects,
-                        highlights: highlights,
-                        sources: rows
-                    )
+                    let payload = AgentHarness.researchPayload(for: result)
+                    let sourceReferences = AgentHarness.sourceReferences(for: result)
                     let sourceWord = result.sources.count == 1 ? "source" : "sources"
                     let queryWord = result.searches.count == 1 ? "query" : "queries"
                     return AgentToolResult(
