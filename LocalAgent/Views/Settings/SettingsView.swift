@@ -299,7 +299,7 @@ struct AboutSettingsSection: View {
                     Text("LocalAgent")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Theme.label)
-                    Text("Version 1.1.0")
+                    Text("Version 1.2.0")
                         .font(.footnote)
                         .foregroundStyle(Theme.secondaryLabel)
                 }

@@ -406,9 +406,8 @@ final class AppModel {
             alert = AppAlert(title: "Busy right now", message: "Stop the current response before deleting a chat.")
             return
         }
-        let wasCurrent = chatStore.currentChatID == id
-        chatStore.deleteChat(id)
-        if wasCurrent {
+        let currentChanged = chatStore.deleteChat(id)
+        if currentChanged {
             scheduleEngineReset()
         }
     }
@@ -484,7 +483,8 @@ final class AppModel {
         }
         let assistantID = UUID()
         chatStore.appendMessages([.user(text), .assistantPlaceholder(id: assistantID)], to: chatID)
-        chatStore.scheduleSave()
+        // Persist the new turn immediately so a crash mid-reply never loses the prompt.
+        chatStore.saveNow()
 
         isGenerating = true
         isStopping = false
@@ -697,6 +697,43 @@ final class AppModel {
         Task { @MainActor [weak self] in
             await self?.engine.cancelCurrent()
         }
+    }
+
+    /// Retries a failed or interrupted turn: removes the error placeholder and
+    /// its prompt, resets the native conversation, and sends the prompt again.
+    func retryTurn(messageID: UUID) {
+        guard !isBusy, let chatID = chatStore.currentChatID, let chat = chatStore.currentChat else { return }
+        guard let messageIndex = chat.messages.firstIndex(where: { $0.id == messageID }), messageIndex > 0 else { return }
+
+        let failed = chat.messages[messageIndex]
+        guard failed.role == .assistant,
+              failed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let kind = failed.noticeKind,
+              kind == .error || kind == .warning else { return }
+
+        let previous = chat.messages[messageIndex - 1]
+        guard previous.role == .user else { return }
+        let prompt = previous.text
+        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+        let model = selectedModel
+        guard modelManager.isDownloaded(model) else {
+            alert = AppAlert(
+                title: "No model installed",
+                message: "Download \(model.name) in the Models tab to try again.",
+                showsModelsButton: true
+            )
+            return
+        }
+        let compatibility = DeviceCapabilities.compatibility(for: model)
+        guard compatibility.isSupported else {
+            alert = AppAlert(title: "Can't run this model", message: compatibility.message, showsModelsButton: true)
+            return
+        }
+
+        chatStore.removeMessages(chatID: chatID, ids: [previous.id, failed.id])
+        scheduleEngineReset()
+        _ = sendMessage(prompt)
     }
 
     // MARK: Context compaction

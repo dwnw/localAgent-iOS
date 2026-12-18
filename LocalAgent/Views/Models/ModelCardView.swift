@@ -85,7 +85,9 @@ struct ActiveModelRow: View {
         case .loading:
             return "Loading weights on \(app.selectedBackendLabel)."
         case .ready:
-            return "\(app.selectedBackendLabel) · \(ModelFormat.context(app.engine.contextLimit)) context · \(ModelFormat.tokens(app.currentContextTokens)) tokens used"
+            let base = "\(app.selectedBackendLabel) · \(ModelFormat.context(app.engine.contextLimit)) context"
+            let tokens = app.currentContextTokens
+            return tokens > 0 ? "\(base) · \(ModelFormat.tokens(tokens)) tokens used" : base
         case .failed:
             return message ?? "The model could not be loaded."
         }

@@ -69,7 +69,17 @@ struct AssistantMessageRow: View {
         message.isStreaming && message.text.isEmpty && !isThinking && !hasRunningTool
     }
 
+    private var isModelLoading: Bool {
+        if case .loading(let id) = app.engine.loadState {
+            return id == app.selectedModel.id
+        }
+        return false
+    }
+
     private var waitingText: String {
+        if isModelLoading && message.toolActivities.isEmpty && message.thinking.isEmpty {
+            return "Loading model…"
+        }
         if message.toolActivities.isEmpty {
             return app.settings.thinkingEnabled ? "Thinking…" : "Working…"
         }
@@ -400,6 +410,17 @@ struct NoticeRow: View {
                     .controlSize(.small)
                     .tint(Theme.secondaryLabel)
                 }
+                .padding(.leading, 21)
+            } else if message.role == .assistant,
+                      message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      (kind == .error || kind == .warning),
+                      !app.isBusy {
+                Button("Try again") {
+                    app.retryTurn(messageID: message.id)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(Theme.accent)
                 .padding(.leading, 21)
             }
         }

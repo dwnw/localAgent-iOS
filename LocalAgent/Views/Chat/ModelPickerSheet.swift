@@ -77,12 +77,12 @@ struct ModelPickerSheet: View {
                         dismiss()
                         app.selectedTab = .models
                     } label: {
-                        Label("Manage models", systemImage: "square.stack.3d.up")
+                        Label(installedModels.isEmpty ? "Browse models" : "Manage models", systemImage: "square.stack.3d.up")
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Model")
+            .navigationTitle("Choose model")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -106,6 +106,8 @@ struct ModelPickerSheet: View {
         if model.isGPUOnly { parts.append("GPU only") }
         if app.engine.readyModelID == model.id {
             parts.append("Active")
+        } else if app.engine.loadState == .loading(model.id) {
+            parts.append("Loading…")
         }
         return parts.joined(separator: " · ")
     }

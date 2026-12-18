@@ -7,52 +7,75 @@ struct ChatsSheet: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                ForEach(app.chatsSorted) { chat in
-                    Button {
-                        app.selectChat(chat.id)
-                        dismiss()
-                    } label: {
-                        HStack(alignment: .top, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(chat.displayTitle)
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(Theme.label)
-                                    .lineLimit(1)
-                                Text(chat.previewText)
-                                    .font(.subheadline)
-                                    .foregroundStyle(Theme.secondaryLabel)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-                            }
-                            Spacer(minLength: 8)
-                            VStack(alignment: .trailing, spacing: 5) {
-                                Text(relativeDate(chat.updatedAt))
-                                    .font(.caption)
-                                    .foregroundStyle(Theme.tertiaryLabel)
-                                if chat.id == app.chatStore.currentChatID {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(Theme.accent)
+            ZStack {
+                Theme.groupedBackground.ignoresSafeArea()
+                Group {
+                    if app.chatsSorted.isEmpty {
+                        ContentUnavailableView(
+                            "No previous chats",
+                            systemImage: "bubble.left.and.bubble.right",
+                            description: Text("Conversations you start will appear here.")
+                        )
+                    } else {
+                        List {
+                            ForEach(app.chatsSorted) { chat in
+                                Button {
+                                    app.selectChat(chat.id)
+                                    dismiss()
+                                } label: {
+                                    HStack(alignment: .top, spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(chat.displayTitle)
+                                                .font(.system(size: 16, weight: .medium))
+                                                .foregroundStyle(Theme.label)
+                                                .lineLimit(1)
+                                            Text(chat.previewText)
+                                                .font(.subheadline)
+                                                .foregroundStyle(Theme.secondaryLabel)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                        }
+                                        Spacer(minLength: 8)
+                                        VStack(alignment: .trailing, spacing: 5) {
+                                            Text(relativeDate(chat.updatedAt))
+                                                .font(.caption)
+                                                .foregroundStyle(Theme.tertiaryLabel)
+                                            if chat.id == app.chatStore.currentChatID {
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .foregroundStyle(Theme.accent)
+                                            }
+                                        }
+                                    }
+                                    .padding(.vertical, 3)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(app.isBusy)
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    Button(role: .destructive) {
+                                        app.deleteChat(chat.id)
+                                    } label: {
+                                        Label("Delete", systemImage: "trash")
+                                    }
+                                    .disabled(app.isBusy)
                                 }
                             }
                         }
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
+                        .listStyle(.insetGrouped)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(app.isBusy)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button(role: .destructive) {
-                            app.deleteChat(chat.id)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                        .disabled(app.isBusy)
+                }
+                .safeAreaInset(edge: .bottom) {
+                    if app.isBusy {
+                        Text("Stop the current response to switch chats.")
+                            .font(.caption)
+                            .foregroundStyle(Theme.secondaryLabel)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity)
+                            .background(Theme.secondaryBackground)
                     }
                 }
             }
-            .listStyle(.insetGrouped)
             .navigationTitle("Chats")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -61,22 +84,13 @@ struct ChatsSheet: View {
                         app.newChat()
                         dismiss()
                     } label: {
-                        Label("New chat", systemImage: "square.and.pencil")
+                        Image(systemName: "plus")
                     }
+                    .accessibilityLabel("New chat")
                     .disabled(app.isBusy)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                if app.isBusy {
-                    Text("Stop the current response to switch chats.")
-                        .font(.caption)
-                        .foregroundStyle(Theme.secondaryLabel)
-                        .padding(.vertical, 8)
-                        .frame(maxWidth: .infinity)
-                        .background(Theme.secondaryBackground)
                 }
             }
         }

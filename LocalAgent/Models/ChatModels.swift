@@ -269,17 +269,18 @@ final class ChatStore {
     init(fileURL: URL? = nil) {
         self.fileURL = fileURL ?? ModelStorage.chatStoreURL
         load()
-        if chats.isEmpty {
-            let chat = ChatSession()
-            chats = [chat]
-            currentChatID = chat.id
-        } else if currentChatID == nil || !chats.contains(where: { $0.id == currentChatID }) {
-            currentChatID = sortedChats.first?.id
-        }
+        // Always launch into a fresh conversation, like ChatGPT or Gemini.
+        // Saved conversations remain available from Chat history.
+        chats.removeAll { $0.messages.isEmpty }
+        let draft = ChatSession()
+        chats.insert(draft, at: 0)
+        currentChatID = draft.id
     }
 
+    /// Saved conversations with at least one message, newest first. The empty
+    /// draft chat is never listed in history.
     var sortedChats: [ChatSession] {
-        chats.sorted { $0.updatedAt > $1.updatedAt }
+        chats.filter { !$0.messages.isEmpty }.sorted { $0.updatedAt > $1.updatedAt }
     }
 
     var currentChat: ChatSession? {
@@ -303,15 +304,21 @@ final class ChatStore {
         chats = decoded.map { chat in
             var normalized = chat
             for index in normalized.messages.indices {
+                let wasStreaming = normalized.messages[index].isStreaming
                 normalized.messages[index].isStreaming = false
                 let message = normalized.messages[index]
-                if message.role == .assistant,
-                   message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   message.thinking.isEmpty,
-                   message.toolActivities.isEmpty,
-                   message.notice == nil {
-                    normalized.messages[index].isError = true
-                    normalized.messages[index].notice = "This response was interrupted. Tap Retry below or send your message again."
+                let hasNoText = message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let isEmptyAssistant = message.role == .assistant
+                    && hasNoText
+                    && message.thinking.isEmpty
+                    && message.toolActivities.isEmpty
+                if message.role == .assistant, message.notice == nil, (wasStreaming || isEmptyAssistant) {
+                    normalized.messages[index].isError = hasNoText
+                    if hasNoText {
+                        normalized.messages[index].notice = "This response was interrupted."
+                    } else {
+                        normalized.messages[index].notice = "This response was interrupted before it finished."
+                    }
                     normalized.messages[index].noticeKind = .warning
                 }
                 for toolIndex in normalized.messages[index].toolActivities.indices
@@ -326,8 +333,8 @@ final class ChatStore {
             }
             if normalized.updatedAt > now { normalized.updatedAt = now }
             return normalized
-        }
-        currentChatID = sortedChats.first?.id
+        }.filter { !$0.messages.isEmpty }
+        currentChatID = nil
     }
 
     func scheduleSave() {
@@ -345,7 +352,9 @@ final class ChatStore {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.withoutEscapingSlashes]
-        guard let data = try? encoder.encode(chats) else { return }
+        // Empty draft chats are transient and are not written to disk.
+        let persistable = chats.filter { !$0.messages.isEmpty }
+        guard let data = try? encoder.encode(persistable) else { return }
         try? FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -360,6 +369,8 @@ final class ChatStore {
         if let current = currentChat, current.messages.isEmpty {
             return current
         }
+        // Drop any unused draft before creating a fresh one.
+        chats.removeAll { $0.messages.isEmpty }
         let chat = ChatSession()
         chats.insert(chat, at: 0)
         currentChatID = chat.id
@@ -398,27 +409,30 @@ final class ChatStore {
         body(&chats[index])
     }
 
-    func removeMessage(chatID: UUID, messageID: UUID) {
+    func removeMessages(chatID: UUID, ids: Set<UUID>) {
         guard let chatIndex = chats.firstIndex(where: { $0.id == chatID }) else { return }
-        chats[chatIndex].messages.removeAll { $0.id == messageID }
+        chats[chatIndex].messages.removeAll { ids.contains($0.id) }
         chats[chatIndex].updatedAt = Date()
         scheduleSave()
     }
 
-    /// Deletes a chat. Returns true when the current chat was removed.
+    /// Deletes a chat. Returns true when the active conversation changed (so the
+    /// native engine conversation should be reset).
     @discardableResult
     func deleteChat(_ id: UUID) -> Bool {
+        guard let index = chats.firstIndex(where: { $0.id == id }) else { return false }
         let wasCurrent = currentChatID == id
-        chats.removeAll { $0.id == id }
-        if chats.isEmpty {
-            let chat = ChatSession()
-            chats = [chat]
-            currentChatID = chat.id
-        } else if wasCurrent {
-            currentChatID = sortedChats.first?.id
+        chats.remove(at: index)
+        var needsFreshDraft = wasCurrent
+        if currentChat == nil { needsFreshDraft = true }
+        if needsFreshDraft {
+            chats.removeAll { $0.messages.isEmpty }
+            let draft = ChatSession()
+            chats.insert(draft, at: 0)
+            currentChatID = draft.id
         }
         saveNow()
-        return wasCurrent
+        return needsFreshDraft
     }
 
     @discardableResult

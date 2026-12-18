@@ -17,6 +17,7 @@ struct ChatView: View {
     @State private var isNearBottom = true
     @State private var forceScroll = false
     @State private var userDragged = false
+    @State private var scrollNudge = 0
     @FocusState private var composerFocused: Bool
 
     private let bottomID = "chat-bottom-anchor"
@@ -47,6 +48,24 @@ struct ChatView: View {
             isNearBottom = true
             forceScroll = true
             userDragged = false
+            composerText = ""
+            composerFocused = false
+        }
+        .onChange(of: app.isGenerating) { _, generating in
+            if generating {
+                forceScroll = true
+                isNearBottom = true
+                userDragged = false
+                scrollNudge &+= 1
+            }
+        }
+        .onChange(of: app.isCompacting) { _, compacting in
+            if compacting {
+                forceScroll = true
+                isNearBottom = true
+                userDragged = false
+                scrollNudge &+= 1
+            }
         }
     }
 
@@ -60,31 +79,24 @@ struct ChatView: View {
         app.engine.loadState == .loading(app.selectedModel.id)
     }
 
-    private var statusColor: Color {
-        switch app.engine.loadState {
-        case .ready(let id) where id == app.selectedModel.id:
-            return Theme.green
-        case .failed:
-            return Theme.red
-        default:
-            return selectedIsDownloaded ? Theme.accent : Theme.tertiaryLabel
-        }
-    }
-
     private var modelTitle: String {
         selectedIsDownloaded ? app.selectedModel.shortName : "Select model"
     }
 
     private var topBar: some View {
         HStack(spacing: 4) {
-            TopBarIconButton(systemName: "line.3.horizontal", accessibilityLabel: "Chat history") {
+            TopBarIconButton(systemName: "clock.arrow.circlepath", accessibilityLabel: "Chat history") {
                 showChats = true
             }
 
             Spacer(minLength: 4)
 
             Button {
-                showModelPicker = true
+                if app.modelManager.downloadedModels.isEmpty {
+                    app.selectedTab = .models
+                } else {
+                    showModelPicker = true
+                }
             } label: {
                 HStack(spacing: 6) {
                     if isSelectedLoading {
@@ -92,10 +104,6 @@ struct ChatView: View {
                             .controlSize(.small)
                             .tint(Theme.secondaryLabel)
                             .frame(width: 10, height: 10)
-                    } else {
-                        Circle()
-                            .fill(statusColor)
-                            .frame(width: 6, height: 6)
                     }
                     Text(modelTitle)
                         .font(.system(size: 16, weight: .semibold))
@@ -196,6 +204,9 @@ struct ChatView: View {
                     }
                 }
                 .onChange(of: app.scrollTick) { _, _ in
+                    scrollToBottom(proxy)
+                }
+                .onChange(of: scrollNudge) { _, _ in
                     scrollToBottom(proxy)
                 }
                 .overlay(alignment: .bottomTrailing) {
@@ -352,7 +363,7 @@ struct ChatView: View {
                 Spacer(minLength: 4)
 
                 if app.currentContextTokens > 0 {
-                    Text("Context \(ModelFormat.tokens(app.currentContextTokens))/\(ModelFormat.context(app.contextLimit))")
+                    Text("Context \(ModelFormat.tokens(app.currentContextTokens)) / \(ModelFormat.context(app.contextLimit))")
                         .font(.system(size: 11.5).monospacedDigit())
                         .foregroundStyle(app.contextFraction >= 0.85 ? Theme.orange : Theme.tertiaryLabel)
                         .lineLimit(1)
@@ -383,9 +394,7 @@ struct ChatView: View {
 
     private func sendFromComposer() {
         guard canSend, !app.isBusy else { return }
-        if submit(composerText, clearComposer: true) {
-            composerFocused = false
-        }
+        _ = submit(composerText, clearComposer: true)
     }
 
     @discardableResult

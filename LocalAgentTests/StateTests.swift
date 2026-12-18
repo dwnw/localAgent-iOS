@@ -26,12 +26,18 @@ final class StateTests: XCTestCase {
         store.saveNow()
 
         let reloaded = ChatStore(fileURL: fileURL)
-        XCTAssertEqual(reloaded.currentChat?.title, "Kyoto planning")
-        XCTAssertEqual(reloaded.currentChat?.messages.count, 2)
-        XCTAssertEqual(reloaded.currentChat?.messages.last?.text, "Day 1: Fushimi Inari.")
-        XCTAssertEqual(reloaded.currentChat?.messages.last?.isStreaming, false)
-        XCTAssertEqual(reloaded.currentChat?.messages.last?.toolActivities.first?.status, .succeeded)
-        XCTAssertEqual(reloaded.currentChat?.messages.last?.sources.first?.domain, "example.com")
+        // Launching the app starts a fresh draft, never the previous conversation.
+        XCTAssertEqual(reloaded.currentChat?.messages.count, 0)
+        XCTAssertNotEqual(reloaded.currentChat?.id, chatID)
+        XCTAssertEqual(reloaded.sortedChats.count, 1)
+
+        let saved = reloaded.chats.first(where: { $0.id == chatID })
+        XCTAssertEqual(saved?.title, "Kyoto planning")
+        XCTAssertEqual(saved?.messages.count, 2)
+        XCTAssertEqual(saved?.messages.last?.text, "Day 1: Fushimi Inari.")
+        XCTAssertEqual(saved?.messages.last?.isStreaming, false)
+        XCTAssertEqual(saved?.messages.last?.toolActivities.first?.status, .succeeded)
+        XCTAssertEqual(saved?.messages.last?.sources.first?.domain, "example.com")
     }
 
     @MainActor
@@ -47,10 +53,95 @@ final class StateTests: XCTestCase {
         store.saveNow()
 
         let reloaded = ChatStore(fileURL: fileURL)
-        let last = reloaded.currentChat?.messages.last
+        let last = reloaded.chats.first(where: { $0.id == chatID })?.messages.last
         XCTAssertEqual(last?.isStreaming, false)
         XCTAssertEqual(last?.isError, true)
-        XCTAssertNotNil(last?.notice)
+        XCTAssertEqual(last?.notice, "This response was interrupted.")
+        XCTAssertEqual(last?.noticeKind, .warning)
+        XCTAssertEqual(reloaded.currentChat?.messages.count, 0)
+    }
+
+    @MainActor
+    func testLaunchAlwaysStartsFreshDraftAndHidesItFromHistory() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalAgentTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("chats.json")
+
+        let store = ChatStore(fileURL: fileURL)
+        let firstID = store.currentChat!.id
+        store.setTitle("First chat", for: firstID)
+        store.appendMessages([.user("Hello"), .assistantPlaceholder()], to: firstID)
+        store.saveNow()
+
+        let draft = store.createNewChat()
+        XCTAssertNotEqual(draft.id, firstID)
+        XCTAssertTrue(draft.messages.isEmpty)
+        XCTAssertEqual(store.currentChat?.id, draft.id)
+        XCTAssertEqual(store.sortedChats.map { $0.id }, [firstID])
+
+        // An untouched draft is not persisted.
+        let reloaded = ChatStore(fileURL: fileURL)
+        XCTAssertEqual(reloaded.currentChat?.messages.count, 0)
+        XCTAssertNotEqual(reloaded.currentChat?.id, firstID)
+        XCTAssertNotEqual(reloaded.currentChat?.id, draft.id)
+        XCTAssertEqual(reloaded.sortedChats.map { $0.id }, [firstID])
+        XCTAssertEqual(reloaded.chats.filter { $0.messages.isEmpty }.count, 1)
+    }
+
+    @MainActor
+    func testDeletingCurrentChatStartsFreshDraftAndKeepsOtherHistory() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalAgentTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("chats.json")
+
+        let store = ChatStore(fileURL: fileURL)
+        let firstID = store.currentChat!.id
+        store.setTitle("First", for: firstID)
+        store.appendMessages([.user("Question one")], to: firstID)
+        store.saveNow()
+
+        let second = store.createNewChat()
+        store.setTitle("Second", for: second.id)
+        store.appendMessages([.user("Question two")], to: second.id)
+        store.saveNow()
+        XCTAssertEqual(store.currentChat?.id, second.id)
+        XCTAssertEqual(store.sortedChats.map { $0.id }, [second.id, firstID])
+
+        let changed = store.deleteChat(second.id)
+        XCTAssertTrue(changed)
+        XCTAssertEqual(store.sortedChats.map { $0.id }, [firstID])
+        XCTAssertEqual(store.currentChat?.messages.count, 0)
+        XCTAssertNotEqual(store.currentChat?.id, firstID)
+        XCTAssertNotEqual(store.currentChat?.id, second.id)
+
+        let draftID = store.currentChat!.id
+        let changedAgain = store.deleteChat(firstID)
+        XCTAssertFalse(changedAgain)
+        XCTAssertEqual(store.currentChat?.id, draftID)
+        XCTAssertTrue(store.sortedChats.isEmpty)
+
+        let reloaded = ChatStore(fileURL: fileURL)
+        XCTAssertTrue(reloaded.sortedChats.isEmpty)
+        XCTAssertEqual(reloaded.currentChat?.messages.count, 0)
+    }
+
+    @MainActor
+    func testRemoveMessagesForRetry() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalAgentTests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ChatStore(fileURL: directory.appendingPathComponent("chats.json"))
+        let chatID = store.currentChat!.id
+        let firstUser = ChatMessage.user("First")
+        let firstAnswer = ChatMessage(role: .assistant, text: "Answer")
+        let failedPrompt = ChatMessage.user("Retry me")
+        let failedPlaceholder = ChatMessage.assistantPlaceholder()
+        store.appendMessages([firstUser, firstAnswer, failedPrompt, failedPlaceholder], to: chatID)
+        store.removeMessages(chatID: chatID, ids: [failedPrompt.id, failedPlaceholder.id])
+        XCTAssertEqual(store.currentChat?.messages.count, 2)
+        XCTAssertEqual(store.currentChat?.messages.map { $0.id }, [firstUser.id, firstAnswer.id])
     }
 
     @MainActor
