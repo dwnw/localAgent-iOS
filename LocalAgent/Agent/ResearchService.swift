@@ -184,11 +184,12 @@ enum ResearchPlanner {
     /// Distinctive words of an entity, excluding generic question/aspect words
     /// like "review" or "latest" that should not make two products look alike.
     static func entityTokens(_ entity: String) -> Set<String> {
-        let generic: Set<String> = [
+        let genericWords: Set<String> = [
             "latest", "flagship", "new", "current", "best", "phone", "smartphone",
             "device", "model", "models", "compare", "comparison", "difference",
             "differences", "versus", "specs", "specifications"
-        ].union(comparisonAspects)
+        ]
+        let generic = genericWords.union(comparisonAspects)
         let tokens = tokenize(entity)
         let filtered = tokens.subtracting(generic)
         return filtered.isEmpty ? tokens : filtered
