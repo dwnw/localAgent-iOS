@@ -103,6 +103,46 @@ final class AgentHarnessTests: XCTestCase {
         ))
     }
 
+    func testCitationVerificationReportsValidInvalidAndMissingCitations() {
+        let research = ResearchResult(
+            query: "test",
+            entities: [],
+            searches: [],
+            aspects: [],
+            highlights: [],
+            sources: [
+                ResearchSource(number: 1, title: "A", url: "https://a.example.com", domain: "a.example.com", published: nil, passages: ["Alpha"]),
+                ResearchSource(number: 2, title: "B", url: "https://b.example.com", domain: "b.example.com", published: nil, passages: ["Beta"])
+            ],
+            evidenceCharacters: 10
+        )
+        let valid = AgentHarness.verifyCitations(in: "Camera is great [1][2].", research: research)
+        XCTAssertTrue(valid.isValid)
+        XCTAssertEqual(valid.citedNumbers, [1, 2])
+        XCTAssertNil(valid.warningMessage)
+
+        let invalid = AgentHarness.verifyCitations(in: "Camera is great [3].", research: research)
+        XCTAssertFalse(invalid.isValid)
+        XCTAssertEqual(invalid.invalidNumbers, [3])
+        XCTAssertTrue(invalid.warningMessage?.contains("[3]") ?? false)
+
+        let missing = AgentHarness.verifyCitations(in: "Camera is great.", research: research)
+        XCTAssertFalse(missing.isValid)
+        XCTAssertTrue(missing.hasCitations == false)
+        XCTAssertNotNil(missing.warningMessage)
+
+        let noResearch = AgentHarness.verifyCitations(in: "Hello", research: nil)
+        XCTAssertTrue(noResearch.isValid)
+    }
+
+    func testCleanedRewrittenQueryStripsFormatting() {
+        XCTAssertEqual(
+            LLMEngine.cleanedRewrittenQuery("Query: **iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications**\nExplanation here"),
+            "iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications"
+        )
+        XCTAssertNil(LLMEngine.cleanedRewrittenQuery("\n   \n"))
+    }
+
     func testCleanEntityDropsInstructionsAndTrailingAspects() {
         let plan = ResearchPlanner.plan(
             query: "Compare the latest iPhone Pro and Galaxy Ultra cameras using recent reviews. Give me a short verdict with sources.",

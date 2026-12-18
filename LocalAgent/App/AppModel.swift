@@ -104,7 +104,6 @@ final class AppModel {
     @ObservationIgnored private var hasBootstrapped = false
     @ObservationIgnored private var pendingEngineReset: Task<Void, Never>?
     @ObservationIgnored private var needsReloadAfterBusy = false
-    @ObservationIgnored private var lastResearchEntitiesByChat: [UUID: [String]] = [:]
 
     init() {
         normalizeModelSelection()
@@ -522,15 +521,27 @@ final class AppModel {
     private func runTurn(engineChat: ChatSession, prompt: String, assistantID: UUID, chatID: UUID) async {
         let researchActivityID = UUID()
         let researchStartedAt = Date()
-        var researchTask: Task<PreResearchOutcome, Never>?
-        if settings.agentModeEnabled && AgentHarness.shouldResearch(
+        let history = engineChat.messages
+        let chatResearchState = chatStore.chats.first(where: { $0.id == chatID })?.researchState
+        let previousEntities = chatResearchState?.entities
+        let deterministicQuery = AgentHarness.contextualizedQuery(
+            prompt: prompt,
+            history: history,
+            lastEntities: previousEntities
+        )
+        let shouldResearchNow = settings.agentModeEnabled && AgentHarness.shouldResearch(
             prompt,
-            history: engineChat.messages,
-            lastEntities: lastResearchEntitiesByChat[chatID]
-        ) {
+            history: history,
+            lastEntities: previousEntities
+        )
+        let useModelRewrite = shouldResearchNow && AgentHarness.isFollowUp(prompt)
+        var modelRewrittenQuery: String?
+        var researchTask: Task<PreResearchOutcome, Never>?
+
+        if shouldResearchNow && !useModelRewrite {
             researchTask = startPreResearch(
                 prompt: prompt,
-                history: engineChat.messages,
+                researchQuery: deterministicQuery,
                 chatID: chatID,
                 messageID: assistantID,
                 activityID: researchActivityID,
@@ -560,13 +571,51 @@ final class AppModel {
             await loadSelectedModel(allowWhileBusy: true)
         }
 
+        if shouldResearchNow && useModelRewrite && engine.isReady, !(isStopping || Task.isCancelled) {
+            isResearching = true
+            researchStatus = "Planning follow-up research…"
+            let rewritten = await engine.rewriteResearchQuery(
+                prompt: prompt,
+                history: history,
+                state: chatResearchState
+            )
+            if isStopping || Task.isCancelled {
+                isResearching = false
+                researchStatus = nil
+            } else {
+                let chosenQuery = rewritten ?? deterministicQuery
+                if let rewritten, rewritten != deterministicQuery {
+                    modelRewrittenQuery = rewritten
+                }
+                researchTask = startPreResearch(
+                    prompt: prompt,
+                    researchQuery: chosenQuery,
+                    chatID: chatID,
+                    messageID: assistantID,
+                    activityID: researchActivityID,
+                    startedAt: researchStartedAt
+                )
+                activeResearchTask = researchTask
+            }
+        }
+
         var research: ResearchResult?
         if let researchTask {
             let outcome = await researchTask.value
             activeResearchTask = nil
             let stopped = isStopping || Task.isCancelled
+            var finalResearch = stopped ? nil : outcome.result
+            if var result = finalResearch, let modelRewrittenQuery {
+                result.trace.append(ResearchTraceEvent(
+                    timestamp: Date(),
+                    phase: "rewrite",
+                    detail: "Model-assisted query: \(modelRewrittenQuery)"
+                ))
+                finalResearch = result
+            }
+            let finalOutcome = PreResearchOutcome(result: finalResearch, error: outcome.error)
             completePreResearch(
-                outcome: outcome,
+                outcome: finalOutcome,
                 prompt: prompt,
                 chatID: chatID,
                 messageID: assistantID,
@@ -574,9 +623,12 @@ final class AppModel {
                 startedAt: researchStartedAt,
                 stopped: stopped
             )
-            research = stopped ? nil : outcome.result
-            if let research, !research.entities.isEmpty {
-                lastResearchEntitiesByChat[chatID] = research.entities
+            research = finalResearch
+            if let finalResearch {
+                chatStore.mutateChat(chatID) { chat in
+                    chat.researchState = finalResearch
+                }
+                chatStore.scheduleSave()
             }
         }
 
@@ -633,7 +685,13 @@ final class AppModel {
 
                 case .finished(let info):
                     finishedNormally = true
-                    finishTurnSuccess(chatID: chatID, messageID: assistantID, modelID: expectedModelID, info: info)
+                    finishTurnSuccess(
+                        chatID: chatID,
+                        messageID: assistantID,
+                        modelID: expectedModelID,
+                        info: info,
+                        research: research
+                    )
                 }
             }
 
@@ -665,18 +723,13 @@ final class AppModel {
 
     private func startPreResearch(
         prompt: String,
-        history: [ChatMessage],
+        researchQuery: String,
         chatID: UUID,
         messageID: UUID,
         activityID: UUID,
         startedAt: Date
     ) -> Task<PreResearchOutcome, Never> {
         let compact = selectedModel.id == "gemma-4-e2b"
-        let researchQuery = AgentHarness.contextualizedQuery(
-            prompt: prompt,
-            history: history,
-            lastEntities: lastResearchEntitiesByChat[chatID]
-        )
         isResearching = true
         researchStatus = "Planning research…"
         upsertResearchActivity(
@@ -743,7 +796,6 @@ final class AppModel {
         researchStatus = nil
         let finishedAt = Date()
         if let result = outcome.result, !stopped {
-            let payload = AgentHarness.researchPayload(for: result)
             let sourceWord = result.sources.count == 1 ? "source" : "sources"
             let queryWord = result.searches.count == 1 ? "query" : "queries"
             let summary = "\(result.sources.count) \(sourceWord) · \(result.searches.count) \(queryWord) · \(result.evidenceCharacters) chars"
@@ -754,7 +806,7 @@ final class AppModel {
                 status: .succeeded,
                 query: prompt,
                 summary: summary,
-                preview: payload.previewText.truncated(to: 1800),
+                preview: AgentHarness.researchPreview(for: result).truncated(to: 2400),
                 sources: AgentHarness.sourceReferences(for: result),
                 startedAt: startedAt,
                 finishedAt: finishedAt
@@ -814,7 +866,14 @@ final class AppModel {
         }
     }
 
-    private func finishTurnSuccess(chatID: UUID, messageID: UUID, modelID: String, info: LLMFinishInfo) {
+    private func finishTurnSuccess(
+        chatID: UUID,
+        messageID: UUID,
+        modelID: String,
+        info: LLMFinishInfo,
+        research: ResearchResult?
+    ) {
+        var finalText = ""
         chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
             message.isStreaming = false
             message.finishReason = info.finishReason
@@ -839,11 +898,43 @@ final class AppModel {
                     message.notice = "The model used tools but finished without writing an answer. Try asking it to summarize what it found."
                 }
             }
+            finalText = message.text
         }
+
+        var citationReport: AgentHarness.CitationReport?
+        if let research {
+            let trimmed = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let report = AgentHarness.verifyCitations(in: trimmed, research: research)
+                citationReport = report
+                if let warning = report.warningMessage {
+                    chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
+                        if message.noticeKind == nil || message.noticeKind == .info {
+                            message.notice = warning
+                            message.noticeKind = .warning
+                        } else if message.noticeKind == .warning, let existing = message.notice, !existing.isEmpty {
+                            message.notice = existing + "\n\n" + warning
+                        }
+                    }
+                }
+            }
+        }
+
         chatStore.mutateChat(chatID) { chat in
             chat.contextTokens = info.contextTokens
             chat.lastModelID = modelID
             chat.updatedAt = Date()
+            if let research {
+                var updated = research
+                if let citationReport {
+                    updated.trace.append(ResearchTraceEvent(
+                        timestamp: Date(),
+                        phase: "citations",
+                        detail: citationReport.summary
+                    ))
+                }
+                chat.researchState = updated
+            }
         }
         scrollTick &+= 1
     }
@@ -1224,9 +1315,10 @@ final class AppModel {
             let highlight = result.highlights.first.map { highlight in
                 "[\(highlight.aspect)] \(highlight.text.truncated(to: 220))"
             } ?? "No aspect highlights extracted."
+            let trace = result.trace.map { "[\($0.phase)] \($0.detail)" }.joined(separator: "\n").truncated(to: 700)
             alert = AppAlert(
                 title: "Deep research is working",
-                message: "Ran \(result.searches.count) searches, read \(result.sources.count) sources and extracted \(result.evidenceCharacters) characters of evidence with \(result.highlights.count) aspect highlights.\n\nSearches:\n\(queries)\n\nSources:\n\(sources)\n\nExample highlight:\n\(highlight)"
+                message: "Ran \(result.searches.count) searches, read \(result.sources.count) sources and extracted \(result.evidenceCharacters) characters of evidence with \(result.highlights.count) aspect highlights.\n\nSearches:\n\(queries)\n\nSources:\n\(sources)\n\nTrace:\n\(trace)\n\nExample highlight:\n\(highlight)"
             )
         } catch {
             alert = AppAlert(

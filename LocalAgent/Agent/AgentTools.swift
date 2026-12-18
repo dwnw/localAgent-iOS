@@ -418,7 +418,7 @@ enum AgentToolbox {
                     return AgentToolResult(
                         payload: payload,
                         resultSummary: "\(result.sources.count) \(sourceWord) · \(result.searches.count) \(queryWord) · \(result.evidenceCharacters) chars",
-                        resultPreview: payload.previewText,
+                        resultPreview: AgentHarness.researchPreview(for: result),
                         sources: sourceReferences,
                         isError: false
                     )

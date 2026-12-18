@@ -192,6 +192,10 @@ struct ChatSession: Codable, Identifiable, Hashable, Sendable {
     var memorySummary: String?
     var compactedThroughCount: Int
     var memoryUpdatedAt: Date?
+    /// Latest completed research state for this chat. Persisted with the chat so
+    /// follow-ups can resolve pronouns/entities and reuse the citation map even
+    /// after relaunching the app.
+    var researchState: ResearchResult?
 
     init(
         id: UUID = UUID(),
@@ -203,7 +207,8 @@ struct ChatSession: Codable, Identifiable, Hashable, Sendable {
         lastModelID: String? = nil,
         memorySummary: String? = nil,
         compactedThroughCount: Int = 0,
-        memoryUpdatedAt: Date? = nil
+        memoryUpdatedAt: Date? = nil,
+        researchState: ResearchResult? = nil
     ) {
         self.id = id
         self.title = title
@@ -215,6 +220,7 @@ struct ChatSession: Codable, Identifiable, Hashable, Sendable {
         self.memorySummary = memorySummary
         self.compactedThroughCount = compactedThroughCount
         self.memoryUpdatedAt = memoryUpdatedAt
+        self.researchState = researchState
     }
 
     var displayTitle: String {

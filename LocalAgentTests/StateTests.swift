@@ -41,6 +41,36 @@ final class StateTests: XCTestCase {
     }
 
     @MainActor
+    func testChatPersistsResearchState() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalAgentTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("chats.json")
+
+        let store = ChatStore(fileURL: fileURL)
+        let chatID = store.currentChat!.id
+        store.appendMessages([.user("Compare phones"), .assistantPlaceholder()], to: chatID)
+        let research = ResearchResult(
+            query: "iPhone 18 Pro vs Galaxy S26 Ultra",
+            entities: ["iPhone 18 Pro", "Galaxy S26 Ultra"],
+            searches: ["iPhone 18 Pro specs"],
+            aspects: ["specs"],
+            highlights: [ResearchHighlight(aspect: "specs", sourceNumber: 1, text: "A19 Pro chip")],
+            sources: [ResearchSource(number: 1, title: "Specs", url: "https://example.com/specs", domain: "example.com", published: "2026-01-01", passages: ["A19 Pro chip"])],
+            evidenceCharacters: 10,
+            trace: [ResearchTraceEvent(timestamp: Date(), phase: "plan", detail: "Planned 1 query")]
+        )
+        store.mutateChat(chatID) { $0.researchState = research }
+        store.saveNow()
+
+        let reloaded = ChatStore(fileURL: fileURL)
+        let saved = reloaded.sortedChats.first { $0.id == chatID }
+        XCTAssertEqual(saved?.researchState?.entities, ["iPhone 18 Pro", "Galaxy S26 Ultra"])
+        XCTAssertEqual(saved?.researchState?.sources.first?.number, 1)
+        XCTAssertEqual(saved?.researchState?.trace.first?.phase, "plan")
+    }
+
+    @MainActor
     func testInterruptedPlaceholderIsMarkedOnLoad() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalAgentTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

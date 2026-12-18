@@ -70,6 +70,15 @@ enum AgentHarness {
         )
     }
 
+    static func researchPreview(for result: ResearchResult) -> String {
+        let payloadPreview = researchPayload(for: result).previewText
+        guard !result.trace.isEmpty else { return payloadPreview }
+        let traceLines = result.trace.map { event in
+            "[\(event.phase)] \(event.detail)"
+        }.joined(separator: "\n")
+        return "Research trace:\n\(traceLines)\n\n\(payloadPreview)"
+    }
+
     static func sourceReferences(for result: ResearchResult) -> [SourceReference] {
         result.sources.compactMap { source in
             guard let url = URL(string: source.url) else { return nil }
@@ -191,6 +200,60 @@ enum AgentHarness {
             }
         }
         return []
+    }
+
+    struct CitationReport: Equatable, Sendable {
+        let citedNumbers: [Int]
+        let invalidNumbers: [Int]
+        let sourceCount: Int
+
+        var hasCitations: Bool { !citedNumbers.isEmpty }
+        var isValid: Bool { invalidNumbers.isEmpty && (hasCitations || sourceCount == 0) }
+
+        var summary: String {
+            if sourceCount == 0 { return "No sources available for citation check." }
+            if invalidNumbers.isEmpty && hasCitations {
+                return "Citations valid: \(citedNumbers.map(String.init).joined(separator: ", ")) of \(sourceCount) sources."
+            }
+            if !invalidNumbers.isEmpty {
+                return "Invalid citations: \(invalidNumbers.map(String.init).joined(separator: ", ")); valid sources are 1–\(sourceCount)."
+            }
+            return "Answer contained no inline source citations despite \(sourceCount) retrieved sources."
+        }
+
+        var warningMessage: String? {
+            if !invalidNumbers.isEmpty {
+                let numbers = invalidNumbers.map { "[\($0)]" }.joined(separator: ", ")
+                return "Citation check: \(numbers) does not match any retrieved source. Only sources 1–\(sourceCount) are available."
+            }
+            if !hasCitations && sourceCount > 0 {
+                return "Citation check: this answer did not cite any of the \(sourceCount) retrieved sources."
+            }
+            return nil
+        }
+    }
+
+    /// Post-generation validation that inline citations point at real retrieved
+    /// sources and that a researched factual answer actually cites something.
+    static func verifyCitations(in answer: String, research: ResearchResult?) -> CitationReport {
+        let sourceCount = research?.sources.count ?? 0
+        guard sourceCount > 0 else {
+            return CitationReport(citedNumbers: [], invalidNumbers: [], sourceCount: 0)
+        }
+        let ns = answer as NSString
+        let matches = answer.regexMatches("\\[(\\d+(?:\\s*,\\s*\\d+)*)\\]")
+        var cited = Set<Int>()
+        for match in matches where match.numberOfRanges >= 2 {
+            let group = ns.substring(with: match.range(at: 1))
+            for part in group.split(separator: ",") {
+                if let number = Int(part.trimmingCharacters(in: .whitespaces)) {
+                    cited.insert(number)
+                }
+            }
+        }
+        let sorted = cited.sorted()
+        let invalid = sorted.filter { $0 < 1 || $0 > sourceCount }
+        return CitationReport(citedNumbers: sorted, invalidNumbers: invalid, sourceCount: sourceCount)
     }
 
     /// Wraps the user's question with a compact, source-numbered evidence packet

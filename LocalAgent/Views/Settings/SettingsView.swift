@@ -79,6 +79,18 @@ struct AgentSettingsSection: View {
             .disabled(app.isTestingSearch || app.isTestingResearch)
 
             NavigationLink {
+                ResearchTraceView()
+            } label: {
+                HStack {
+                    Text("Research trace")
+                    Spacer()
+                    Text(app.currentChat?.researchState == nil ? "None yet" : "Inspect")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.secondaryLabel)
+                }
+            }
+
+            NavigationLink {
                 SystemPromptView()
             } label: {
                 HStack {
@@ -210,6 +222,111 @@ struct AboutSettingsSection: View {
         } footer: {
             Text("LocalAgent never sends chats or prompts to a server. Search queries go to your selected provider and page requests go directly to those websites. Gemma 4 and Qwen3 are Apache-2.0 licensed; LiteRT-LM is Apache-2.0 licensed.")
         }
+    }
+}
+
+// MARK: - Research trace
+
+struct ResearchTraceView: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        Group {
+            if let state = app.currentChat?.researchState {
+                List {
+                    Section("Research state") {
+                        LabeledContent("Query", value: state.query)
+                        LabeledContent("Entities", value: state.entities.isEmpty ? "None" : state.entities.joined(separator: ", "))
+                        LabeledContent("Aspects", value: state.aspects.isEmpty ? "None" : state.aspects.joined(separator: ", "))
+                        LabeledContent("Evidence", value: "\(state.evidenceCharacters) chars")
+                    }
+
+                    if !state.trace.isEmpty {
+                        Section("Trace") {
+                            ForEach(Array(state.trace.enumerated()), id: \.offset) { _, event in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(event.phase.uppercased())
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Theme.accent)
+                                    Text(event.detail)
+                                        .font(.footnote)
+                                        .foregroundStyle(Theme.label)
+                                        .lineSpacing(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+
+                    Section("Searches") {
+                        ForEach(Array(state.searches.enumerated()), id: \.offset) { index, query in
+                            Text("\(index + 1). \(query)")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.label)
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    Section("Aspect highlights") {
+                        if state.highlights.isEmpty {
+                            Text("No aspect highlights extracted.")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.secondaryLabel)
+                        } else {
+                            ForEach(state.highlights, id: \.self) { highlight in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("[\(highlight.sourceNumber)] \(highlight.aspect)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Theme.accent)
+                                    Text(highlight.text)
+                                        .font(.footnote)
+                                        .foregroundStyle(Theme.label)
+                                        .lineSpacing(2)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+
+                    Section("Sources") {
+                        ForEach(state.sources, id: \.self) { source in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("[\(source.number)] \(source.title)")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Theme.label)
+                                Text(source.url)
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.secondaryLabel)
+                                    .textSelection(.enabled)
+                                if let published = source.published, !published.isEmpty {
+                                    Text("Published \(published)")
+                                        .font(.caption2)
+                                        .foregroundStyle(Theme.tertiaryLabel)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 28))
+                        .foregroundStyle(Theme.tertiaryLabel)
+                    Text("No research yet")
+                        .font(.headline)
+                        .foregroundStyle(Theme.label)
+                    Text("Ask a factual or comparison question to generate a persisted research trace.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.secondaryLabel)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(24)
+            }
+        }
+        .navigationTitle("Research trace")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

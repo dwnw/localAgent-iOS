@@ -272,6 +272,68 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertTrue(urls.contains("https://gamma.example.net/phone"))
     }
 
+    func testGapRoundSearchesForMissingSpecifications() async throws {
+        let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
+        let search: ResearchService.SearchOperation = { query, _ in
+            let lower = query.lowercased()
+            if lower.contains("specs review specs") {
+                return [
+                    SearchResult(
+                        title: "iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications",
+                        url: "https://specs.example.com/compare",
+                        snippet: "Full specifications comparison including display, chip, RAM and storage."
+                    )
+                ]
+            }
+            return [
+                SearchResult(
+                    title: "iPhone 18 Pro review",
+                    url: "https://a.example.com/iphone",
+                    snippet: "iPhone 18 Pro camera and battery review."
+                ),
+                SearchResult(
+                    title: "Samsung Galaxy S26 Ultra review",
+                    url: "https://b.example.org/samsung",
+                    snippet: "Samsung Galaxy S26 Ultra camera and battery review."
+                )
+            ]
+        }
+        let fetch: ResearchService.FetchOperation = { url, _ in
+            guard let parsed = URL(string: url) else { throw PageFetchError.invalidURL }
+            if url.contains("specs.example.com") {
+                return FetchedPage(
+                    title: "Specifications comparison",
+                    url: parsed,
+                    text: "iPhone 18 Pro specifications include a 6.3-inch display and A19 Pro chip with 8GB RAM. Samsung Galaxy S26 Ultra specifications include a 6.9-inch display, 12GB RAM and 5000mAh battery.",
+                    contentType: "text/html",
+                    truncated: false
+                )
+            }
+            let text = url.contains("iphone")
+                ? "The iPhone 18 Pro has an excellent camera and good battery life in our review."
+                : "The Samsung Galaxy S26 Ultra has a strong zoom camera and bright display in our review."
+            return FetchedPage(
+                title: parsed.host ?? "Review",
+                url: parsed,
+                text: text,
+                contentType: "text/html",
+                truncated: false
+            )
+        }
+        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
+        let result = try await service.run(
+            query: "iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications specs review",
+            maxSources: 3,
+            now: fixedNow
+        )
+        XCTAssertGreaterThan(result.searches.count, 4)
+        XCTAssertTrue(result.searches.contains { $0.contains("specs review specs") })
+        XCTAssertTrue(result.sources.contains { $0.url == "https://specs.example.com/compare" })
+        XCTAssertTrue(result.highlights.contains { $0.aspect == "specs" })
+        XCTAssertTrue(result.trace.contains { $0.phase == "gap-search" })
+        XCTAssertTrue(result.trace.contains { $0.phase == "coverage" && $0.detail.contains("specs") })
+    }
+
     func testResearchCacheRespectsTTL() async {
         let cache = ResearchCache()
         let start = Date(timeIntervalSince1970: 1_000)

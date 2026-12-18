@@ -11,6 +11,7 @@ enum ResearchPlanner {
         let searches: [String]
         let entities: [String]
         let aspects: [String]
+        let requestedAspects: [String]
         let isComparison: Bool
         let directURL: String?
     }
@@ -30,7 +31,8 @@ enum ResearchPlanner {
         ("software", ["software", "ios", "android", "updates", "support", "features"]),
         ("design", ["design", "build", "durability", "weight", "size", "materials", "colors", "colour"]),
         ("audio", ["audio", "speaker", "sound", "microphone"]),
-        ("review", ["review", "reviews", "rating", "pros", "cons", "opinion", "opinions"])
+        ("review", ["review", "reviews", "rating", "pros", "cons", "opinion", "opinions"]),
+        ("specs", ["spec", "specs", "specification", "specifications", "spec sheet", "dimensions", "weight", "chipset", "ram", "storage"])
     ]
 
     static let defaultComparisonAspects = ["camera", "battery", "performance", "display", "price", "review"]
@@ -46,6 +48,7 @@ enum ResearchPlanner {
                 searches: [],
                 entities: [],
                 aspects: [],
+                requestedAspects: [],
                 isComparison: false,
                 directURL: normalized.absoluteString
             )
@@ -58,7 +61,8 @@ enum ResearchPlanner {
                 return searchPlan(query: trimmed, year: year)
             }
             let entities = [left, right]
-            var aspects = extractAspects(from: trimmed)
+            let requestedAspects = extractAspects(from: trimmed)
+            var aspects = requestedAspects
             if aspects.isEmpty { aspects = defaultComparisonAspects }
             let aspectWords = aspects.filter { $0 != "review" }.prefix(2).joined(separator: " ")
             let aspectSuffix = aspectWords.isEmpty ? "" : " \(aspectWords)"
@@ -74,6 +78,7 @@ enum ResearchPlanner {
                 searches: searches,
                 entities: entities,
                 aspects: aspects,
+                requestedAspects: requestedAspects,
                 isComparison: true,
                 directURL: nil
             )
@@ -99,6 +104,7 @@ enum ResearchPlanner {
             searches: deduplicateSearches(searches),
             entities: [],
             aspects: aspects,
+            requestedAspects: aspects,
             isComparison: false,
             directURL: nil
         )
@@ -342,6 +348,58 @@ enum ResearchPlanner {
         return Array(queries.prefix(3))
     }
 
+    static func missingRequestedAspects(
+        plan: Plan,
+        highlights: [ResearchHighlight]
+    ) -> [String] {
+        guard !plan.requestedAspects.isEmpty else { return [] }
+        let covered = Set(highlights.map(\.aspect))
+        return plan.requestedAspects.filter { !covered.contains($0) }
+    }
+
+    static func missingEntities(plan: Plan, sources: [ResearchSource]) -> [String] {
+        guard plan.isComparison else { return [] }
+        let text = sources.flatMap { [$0.title, $0.url] + $0.passages }.joined(separator: " ")
+        let tokens = tokenize(text)
+        return plan.entities.filter { entity in
+            let distinctive = entityTokens(entity)
+            return !distinctive.isEmpty && distinctive.intersection(tokens).isEmpty
+        }
+    }
+
+    static func gapQueries(
+        plan: Plan,
+        entities: [String],
+        missingAspects: [String],
+        missingEntities: [String],
+        year: String,
+        existingSearches: [String]
+    ) -> [String] {
+        var queries: [String] = []
+        let pair: String? = plan.isComparison && entities.count >= 2
+            ? "\(entities[0]) vs \(entities[1])"
+            : entities.first
+        for aspect in missingAspects.prefix(2) {
+            if let pair {
+                queries.append("\(pair) \(aspect) review specs \(year)")
+            } else {
+                queries.append("\(plan.originalQuery) \(aspect) \(year)")
+            }
+        }
+        for entity in missingEntities.prefix(2) {
+            queries.append("\(entity) specs review \(year)")
+        }
+        var seen = Set(existingSearches.map { $0.lowercased() })
+        var result: [String] = []
+        for query in queries {
+            let key = query.lowercased()
+            if seen.insert(key).inserted {
+                result.append(query)
+            }
+        }
+        return Array(result.prefix(3))
+    }
+
     private static func refinedEntity(from results: [SearchResult], entity: String) -> String? {
         let distinctive = entityTokens(entity)
         let tokens = distinctive.isEmpty ? tokenize(entity) : distinctive
@@ -569,7 +627,7 @@ enum ResearchError: LocalizedError {
     }
 }
 
-struct ResearchSource: Equatable, Sendable {
+struct ResearchSource: Codable, Hashable, Sendable {
     let number: Int
     let title: String
     let url: String
@@ -578,13 +636,19 @@ struct ResearchSource: Equatable, Sendable {
     let passages: [String]
 }
 
-struct ResearchHighlight: Equatable, Sendable {
+struct ResearchHighlight: Codable, Hashable, Sendable {
     let aspect: String
     let sourceNumber: Int
     let text: String
 }
 
-struct ResearchResult: Equatable, Sendable {
+struct ResearchTraceEvent: Codable, Hashable, Sendable {
+    let timestamp: Date
+    let phase: String
+    let detail: String
+}
+
+struct ResearchResult: Codable, Hashable, Sendable {
     let query: String
     let entities: [String]
     let searches: [String]
@@ -592,6 +656,27 @@ struct ResearchResult: Equatable, Sendable {
     let highlights: [ResearchHighlight]
     let sources: [ResearchSource]
     let evidenceCharacters: Int
+    var trace: [ResearchTraceEvent]
+
+    init(
+        query: String,
+        entities: [String],
+        searches: [String],
+        aspects: [String],
+        highlights: [ResearchHighlight],
+        sources: [ResearchSource],
+        evidenceCharacters: Int,
+        trace: [ResearchTraceEvent] = []
+    ) {
+        self.query = query
+        self.entities = entities
+        self.searches = searches
+        self.aspects = aspects
+        self.highlights = highlights
+        self.sources = sources
+        self.evidenceCharacters = evidenceCharacters
+        self.trace = trace
+    }
 }
 
 struct ResearchService: Sendable {
@@ -638,15 +723,24 @@ struct ResearchService: Sendable {
         let plan = ResearchPlanner.plan(query: query, now: now)
         let currentYear = Calendar(identifier: .gregorian).component(.year, from: now)
         let yearString = String(currentYear)
-        let sourceLimit = min(max(maxSources, 2), compact ? 3 : 6)
-        let selected: [RankedResult]
+        let maxTotalSources = min(max(maxSources, 2), compact ? 3 : 6)
         var allSearches = plan.searches
         var resolvedEntities = plan.entities
+        var trace: [ResearchTraceEvent] = []
 
+        func record(_ phase: String, _ detail: String) {
+            trace.append(ResearchTraceEvent(timestamp: Date(), phase: phase, detail: detail))
+        }
+
+        record("plan", plan.directURL != nil
+            ? "Direct URL fetch: \(plan.directURL ?? "")"
+            : "Planned \(plan.searches.count) queries: \(plan.searches.joined(separator: " | "))")
+
+        var roundSelected: [RankedResult]
         if let directURL = plan.directURL {
             onProgress("Reading page…")
             let host = URL(string: directURL)?.host ?? directURL
-            selected = [
+            roundSelected = [
                 RankedResult(
                     result: SearchResult(title: host, url: directURL, snippet: ""),
                     queryIndex: 0,
@@ -657,6 +751,7 @@ struct ResearchService: Sendable {
             onProgress("Searching \(plan.searches.count) queries…")
             let initialTagged = await searchAll(queries: plan.searches)
             guard !initialTagged.isEmpty else { throw ResearchError.noResults }
+            record("search", "\(initialTagged.count) results for \(plan.searches.count) queries")
             resolvedEntities = ResearchPlanner.refinedEntities(plan: plan, tagged: initialTagged)
             let extraQueries = ResearchPlanner.refinementQueries(
                 plan: plan,
@@ -672,78 +767,145 @@ struct ResearchService: Sendable {
                     tagged.append((queryIndex: offset + item.queryIndex, result: item.result))
                 }
                 allSearches.append(contentsOf: extraQueries)
+                record("refine", "Resolved \(resolvedEntities.joined(separator: " / ")) with \(extraQueries.count) follow-up queries")
             }
-            selected = selectSources(
+            roundSelected = selectSources(
                 from: tagged,
                 plan: plan,
-                limit: sourceLimit,
+                limit: maxTotalSources,
                 currentYear: currentYear
             )
-            guard !selected.isEmpty else { throw ResearchError.noResults }
+            guard !roundSelected.isEmpty else { throw ResearchError.noResults }
         }
 
-        onProgress("Reading \(selected.count) pages…")
-        let fetched = await fetchAll(selected)
-        onProgress("Selecting evidence…")
+        let maxPassages = compact ? 2 : 3
         var sources: [ResearchSource] = []
         var contentSignatures: [Set<String>] = []
-        let maxPassages = compact ? 2 : 3
-        for (index, item) in selected.enumerated() {
-            let page = fetched[index]
-            let title: String
-            let urlString: String
-            let domain: String
-            let published: String?
-            var passages: [String] = []
+        var highlights: [ResearchHighlight] = []
+        var round = 0
 
-            if let page {
-                let signature = ResearchEvidence.contentSignature(from: page.text)
-                if index > 0, !signature.isEmpty,
-                   contentSignatures.contains(where: { ResearchPlanner.jaccard($0, signature) > 0.68 }) {
+        while true {
+            onProgress("Reading \(roundSelected.count) pages…")
+            let fetched = await fetchAll(roundSelected)
+            onProgress("Selecting evidence…")
+            let existingURLs = Set(sources.map { $0.url.lowercased() })
+
+            for (index, item) in roundSelected.enumerated() {
+                let page = fetched[index]
+                let title: String
+                let urlString: String
+                let domain: String
+                let published: String?
+                var passages: [String] = []
+
+                if let page {
+                    let urlKey = page.url.absoluteString.lowercased()
+                    if existingURLs.contains(urlKey) || sources.contains(where: { $0.url.lowercased() == urlKey }) {
+                        continue
+                    }
+                    let signature = ResearchEvidence.contentSignature(from: page.text)
+                    if !contentSignatures.isEmpty, !signature.isEmpty,
+                       contentSignatures.contains(where: { ResearchPlanner.jaccard($0, signature) > 0.68 }) {
+                        continue
+                    }
+                    if !signature.isEmpty { contentSignatures.append(signature) }
+                    title = page.title
+                    urlString = page.url.absoluteString
+                    let host = page.url.host ?? ""
+                    domain = host.replacingOccurrences(of: "www.", with: "")
+                    published = page.publishedDate
+                    passages = ResearchEvidence.selectPassages(
+                        from: page.text,
+                        plan: plan,
+                        maxPassages: maxPassages
+                    )
+                } else {
+                    title = item.result.title
+                    urlString = item.result.url
+                    if existingURLs.contains(urlString.lowercased()) || sources.contains(where: { $0.url.lowercased() == urlString.lowercased() }) {
+                        continue
+                    }
+                    domain = URL(string: item.result.url)?.host?.replacingOccurrences(of: "www.", with: "") ?? ""
+                    published = nil
+                    if !item.result.snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        passages = [item.result.snippet.truncated(to: 500)]
+                    }
+                }
+
+                if passages.isEmpty {
+                    if plan.directURL != nil { throw ResearchError.noReadableSources }
                     continue
                 }
-                if !signature.isEmpty { contentSignatures.append(signature) }
-                title = page.title
-                urlString = page.url.absoluteString
-                let host = page.url.host ?? ""
-                domain = host.replacingOccurrences(of: "www.", with: "")
-                published = page.publishedDate
-                passages = ResearchEvidence.selectPassages(
-                    from: page.text,
-                    plan: plan,
-                    maxPassages: maxPassages
-                )
-            } else {
-                title = item.result.title
-                urlString = item.result.url
-                domain = URL(string: item.result.url)?.host?.replacingOccurrences(of: "www.", with: "") ?? ""
-                published = nil
-                if !item.result.snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    passages = [item.result.snippet.truncated(to: 500)]
-                }
+                guard URL(string: urlString) != nil else { continue }
+                let resolvedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? domain : title
+                sources.append(ResearchSource(
+                    number: sources.count + 1,
+                    title: resolvedTitle,
+                    url: urlString,
+                    domain: domain,
+                    published: published,
+                    passages: passages
+                ))
             }
 
-            if passages.isEmpty {
-                if plan.directURL != nil { throw ResearchError.noReadableSources }
-                continue
+            if sources.isEmpty {
+                throw ResearchError.noReadableSources
             }
-            guard URL(string: urlString) != nil else { continue }
-            let resolvedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? domain : title
-            sources.append(ResearchSource(
-                number: sources.count + 1,
-                title: resolvedTitle,
-                url: urlString,
-                domain: domain,
-                published: published,
-                passages: passages
-            ))
+            highlights = buildHighlights(sources: sources, plan: plan, compact: compact)
+            record("round", "Round \(round + 1): \(sources.count) sources, \(highlights.count) highlights")
+
+            if round >= 1 || plan.directURL != nil {
+                break
+            }
+
+            let missingAspects = ResearchPlanner.missingRequestedAspects(plan: plan, highlights: highlights)
+            let missingEntities = ResearchPlanner.missingEntities(plan: plan, sources: sources)
+            if missingAspects.isEmpty && missingEntities.isEmpty {
+                if !plan.requestedAspects.isEmpty {
+                    onProgress("Coverage check passed")
+                    record("coverage", "All requested aspects covered: \(plan.requestedAspects.joined(separator: ", "))")
+                } else {
+                    record("coverage", "No explicit aspect gaps detected")
+                }
+                break
+            }
+
+            record(
+                "coverage",
+                "Missing aspects: \(missingAspects.isEmpty ? "none" : missingAspects.joined(separator: ", ")); missing entities: \(missingEntities.isEmpty ? "none" : missingEntities.joined(separator: ", "))"
+            )
+            let gapQueries = ResearchPlanner.gapQueries(
+                plan: plan,
+                entities: resolvedEntities,
+                missingAspects: missingAspects,
+                missingEntities: missingEntities,
+                year: yearString,
+                existingSearches: allSearches
+            )
+            guard !gapQueries.isEmpty else { break }
+            onProgress("Filling evidence gaps…")
+            let gapTagged = await searchAll(queries: gapQueries)
+            allSearches.append(contentsOf: gapQueries)
+            let remainingBudget = max(0, maxTotalSources + 2 - sources.count)
+            let gapLimit = min(2, remainingBudget)
+            guard gapLimit > 0 else { break }
+            let knownURLs = Set(sources.map { $0.url.lowercased() })
+            let extraSelected = selectSources(
+                from: gapTagged,
+                plan: plan,
+                limit: gapLimit,
+                currentYear: currentYear
+            ).filter { !knownURLs.contains($0.result.url.lowercased()) }
+            record("gap-search", "\(gapQueries.count) gap queries produced \(extraSelected.count) new sources")
+            guard !extraSelected.isEmpty else { break }
+            roundSelected = extraSelected
+            round += 1
         }
 
-        guard !sources.isEmpty else { throw ResearchError.noReadableSources }
-        let highlights = buildHighlights(sources: sources, plan: plan, compact: compact)
         let evidenceCharacters = sources.reduce(0) { total, source in
             total + source.passages.reduce(0) { $0 + $1.count }
         }
+        record("evidence", "Selected \(sources.count) sources, \(highlights.count) highlights, \(evidenceCharacters) chars")
         return ResearchResult(
             query: plan.originalQuery,
             entities: resolvedEntities,
@@ -751,7 +913,8 @@ struct ResearchService: Sendable {
             aspects: plan.aspects,
             highlights: highlights,
             sources: sources,
-            evidenceCharacters: evidenceCharacters
+            evidenceCharacters: evidenceCharacters,
+            trace: trace
         )
     }
 
@@ -760,7 +923,9 @@ struct ResearchService: Sendable {
         plan: ResearchPlanner.Plan,
         compact: Bool
     ) -> [ResearchHighlight] {
-        let aspects = Array(plan.aspects.prefix(compact ? 3 : 4))
+        let requested = plan.requestedAspects
+        let ordered = requested + plan.aspects.filter { !requested.contains($0) }
+        let aspects = Array(ordered.prefix(compact ? 3 : 5))
         guard !aspects.isEmpty else { return [] }
         let entityTerms = plan.entities.reduce(into: Set<String>()) {
             $0.formUnion(ResearchPlanner.entityTokens($1))

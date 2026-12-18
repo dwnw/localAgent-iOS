@@ -641,6 +641,109 @@ final class LLMEngine {
         }
     }
 
+    // MARK: Query rewriting for research follow-ups
+
+    /// Uses the loaded model to rewrite a follow-up into a standalone search
+    /// query using conversation history and the persisted research state.
+    /// Returns `nil` on any failure so callers can fall back deterministically.
+    func rewriteResearchQuery(
+        prompt: String,
+        history: [ChatMessage],
+        state: ResearchResult?
+    ) async -> String? {
+        guard let engine, isReady else { return nil }
+        let recent = history.suffix(6).compactMap { message -> String? in
+            guard message.role == .user || message.role == .assistant else { return nil }
+            let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let label = message.role == .user ? "User" : "Assistant"
+            return "\(label): \(text.truncated(to: 420))"
+        }.joined(separator: "\n")
+
+        var stateLines: [String] = []
+        if let state {
+            stateLines.append("Previous research query: \(state.query)")
+            if !state.entities.isEmpty {
+                stateLines.append("Resolved entities: \(state.entities.joined(separator: ", "))")
+            }
+            if !state.aspects.isEmpty {
+                stateLines.append("Aspects already requested: \(state.aspects.joined(separator: ", "))")
+            }
+            if !state.sources.isEmpty {
+                let sourceTitles = state.sources.prefix(3).map { $0.title }.joined(separator: "; ")
+                stateLines.append("Previous sources: \(sourceTitles)")
+            }
+        }
+        let stateText = stateLines.isEmpty ? "(none)" : stateLines.joined(separator: "\n")
+        let system = """
+        You rewrite the user's latest message into one standalone web search query. Resolve references like "both devices", "it", "them", and "the specs" using the conversation history and previous research state. Keep product names, model numbers, and requested aspects. Output only the search query, with no explanation, quotes, or markdown.
+        """
+        let userPrompt = """
+        Conversation history:
+        \(recent.isEmpty ? "(none)" : recent)
+
+        Previous research state:
+        \(stateText)
+
+        Latest user message: \(prompt)
+
+        Standalone search query:
+        """
+        do {
+            let sampler = try SamplerConfig(topK: 20, topP: 0.9, temperature: 0.1)
+            let noThinking = ThinkingConfig(enableThinking: false, thinkingTokenBudget: 0)
+            let config = ConversationConfig(
+                systemMessage: Message(system, role: .system),
+                initialMessages: [],
+                tools: [],
+                samplerConfig: sampler,
+                enableToolCallStreaming: false,
+                thinkingConfig: noThinking,
+                automaticToolCalling: false,
+                enableResponseFormat: false
+            )
+            let temporary = try await engine.createConversation(with: config)
+            let responseText: String
+            do {
+                let response = try await temporary.sendMessage(
+                    Message(userPrompt),
+                    maxOutputTokens: 64,
+                    thinkingConfig: noThinking
+                )
+                responseText = response.toString
+            } catch {
+                await Task.detached(priority: .userInitiated) {
+                    temporary.close()
+                }.value
+                return nil
+            }
+            await Task.detached(priority: .userInitiated) {
+                temporary.close()
+            }.value
+            return Self.cleanedRewrittenQuery(responseText)
+        } catch {
+            return nil
+        }
+    }
+
+    static func cleanedRewrittenQuery(_ raw: String) -> String? {
+        let lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard var line = lines.first else { return nil }
+        let prefixes = ["standalone search query:", "search query:", "query:"]
+        for prefix in prefixes where line.lowercased().hasPrefix(prefix) {
+            line = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        line = line.replacingOccurrences(of: "**", with: "")
+        line = line.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard line.count >= 3 else { return nil }
+        return String(line.prefix(220))
+    }
+
     // MARK: Ephemeral completion (context compaction)
 
     /// Runs a single non-streaming, tool-free completion on a temporary
