@@ -104,6 +104,7 @@ final class AppModel {
     @ObservationIgnored private var hasBootstrapped = false
     @ObservationIgnored private var pendingEngineReset: Task<Void, Never>?
     @ObservationIgnored private var needsReloadAfterBusy = false
+    @ObservationIgnored private var lastResearchEntitiesByChat: [UUID: [String]] = [:]
 
     init() {
         normalizeModelSelection()
@@ -522,9 +523,14 @@ final class AppModel {
         let researchActivityID = UUID()
         let researchStartedAt = Date()
         var researchTask: Task<PreResearchOutcome, Never>?
-        if settings.agentModeEnabled && AgentHarness.shouldResearch(prompt) {
+        if settings.agentModeEnabled && AgentHarness.shouldResearch(
+            prompt,
+            history: engineChat.messages,
+            lastEntities: lastResearchEntitiesByChat[chatID]
+        ) {
             researchTask = startPreResearch(
                 prompt: prompt,
+                history: engineChat.messages,
                 chatID: chatID,
                 messageID: assistantID,
                 activityID: researchActivityID,
@@ -569,6 +575,9 @@ final class AppModel {
                 stopped: stopped
             )
             research = stopped ? nil : outcome.result
+            if let research, !research.entities.isEmpty {
+                lastResearchEntitiesByChat[chatID] = research.entities
+            }
         }
 
         guard engine.isReady, engine.readyModelID == expectedModelID else {
@@ -656,12 +665,18 @@ final class AppModel {
 
     private func startPreResearch(
         prompt: String,
+        history: [ChatMessage],
         chatID: UUID,
         messageID: UUID,
         activityID: UUID,
         startedAt: Date
     ) -> Task<PreResearchOutcome, Never> {
         let compact = selectedModel.id == "gemma-4-e2b"
+        let researchQuery = AgentHarness.contextualizedQuery(
+            prompt: prompt,
+            history: history,
+            lastEntities: lastResearchEntitiesByChat[chatID]
+        )
         isResearching = true
         researchStatus = "Planning research…"
         upsertResearchActivity(
@@ -686,7 +701,7 @@ final class AppModel {
         return Task {
             do {
                 let result = try await service.run(
-                    query: prompt,
+                    query: researchQuery,
                     maxSources: compact ? 3 : 4,
                     compact: compact,
                     onProgress: { [weak self] status in

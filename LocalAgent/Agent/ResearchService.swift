@@ -156,14 +156,30 @@ enum ResearchPlanner {
     }
 
     private static func cleanEntity(_ raw: String) -> String {
+        // Drop trailing sentences/clauses so instructions like "Give me a
+        // verdict" or "- based on reviews" don't become part of an entity.
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "?.!,;:\"'"))
+        if let cut = value.rangeOfCharacter(from: CharacterSet(charactersIn: ".!?\n")) {
+            value = String(value[..<cut.lowerBound])
+        }
+        let clauseMarkers = [" using ", " based on ", " according to ", " with reviews ", " to give ", " and give "]
+        for marker in clauseMarkers {
+            if let range = value.range(of: marker, options: [.caseInsensitive]) {
+                value = String(value[..<range.lowerBound])
+            }
+        }
+        value = value.trimmingCharacters(in: CharacterSet(charactersIn: " ?!,;:\"'"))
         while value.lowercased().hasPrefix("the ") {
             value.removeFirst(4)
             value = value.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         var words = value.split(separator: " ").map(String.init)
-        let trailingNoise: Set<String> = ["review", "reviews", "comparison", "compare", "specs", "specifications"]
+        let trailingNoise: Set<String> = [
+            "review", "reviews", "comparison", "compare", "specs",
+            "specifications", "camera", "cameras", "battery", "performance",
+            "display", "screen", "price", "pros", "cons", "verdict",
+            "sources", "short", "recent", "using"
+        ]
         while words.count > 1, let last = words.last, trailingNoise.contains(last.lowercased()) {
             words.removeLast()
         }
@@ -278,21 +294,34 @@ enum ResearchPlanner {
     /// Looks at initial search titles to turn vague references like "Samsung's
     /// latest flagship" into concrete model names (for example "Galaxy S26 Ultra")
     /// and produces a small follow-up search set.
+    static func refinedEntities(
+        plan: Plan,
+        tagged: [(queryIndex: Int, result: SearchResult)]
+    ) -> [String] {
+        guard plan.isComparison else { return plan.entities }
+        let allResults = tagged.map(\.result)
+        var resolved: [String] = []
+        for (index, entity) in plan.entities.enumerated() {
+            let pool = tagged.filter { $0.queryIndex == index }.map(\.result)
+            let candidates = pool.isEmpty ? allResults : pool
+            if let candidate = refinedEntity(from: candidates, entity: entity) {
+                resolved.append(candidate)
+            } else {
+                resolved.append(entity)
+            }
+        }
+        return resolved
+    }
+
     static func refinementQueries(
         plan: Plan,
         tagged: [(queryIndex: Int, result: SearchResult)],
         year: String
     ) -> [String] {
         guard plan.isComparison else { return [] }
-        let allResults = tagged.map(\.result)
-        var refined: [String] = []
-        for (index, entity) in plan.entities.enumerated() {
-            let pool = tagged.filter { $0.queryIndex == index }.map(\.result)
-            let candidates = pool.isEmpty ? allResults : pool
-            guard let candidate = refinedEntity(from: candidates, entity: entity) else { continue }
-            if candidate.lowercased() != entity.lowercased() {
-                refined.append(candidate)
-            }
+        let resolved = refinedEntities(plan: plan, tagged: tagged)
+        let refined = zip(plan.entities, resolved).compactMap { original, name -> String? in
+            name.lowercased() != original.lowercased() ? name : nil
         }
         var queries: [String] = []
         var seen = Set(plan.searches.map { $0.lowercased() })
@@ -302,10 +331,10 @@ enum ResearchPlanner {
                 queries.append(query)
             }
         }
-        if refined.count == 2 {
+        if resolved.count == 2, !refined.isEmpty {
             let aspectWords = plan.aspects.filter { $0 != "review" }.prefix(2).joined(separator: " ")
             let aspectSuffix = aspectWords.isEmpty ? "" : " \(aspectWords)"
-            let query = "\(refined[0]) vs \(refined[1]) comparison review\(aspectSuffix) \(year)"
+            let query = "\(resolved[0]) vs \(resolved[1]) comparison review\(aspectSuffix) \(year)"
             if seen.insert(query.lowercased()).inserted {
                 queries.append(query)
             }
@@ -346,8 +375,14 @@ enum ResearchPlanner {
             let candidate = words.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !candidate.isEmpty else { continue }
             if candidate.lowercased() == entity.lowercased() { return nil }
-            let candidateTokens = tokenize(candidate)
-            if candidateTokens.isSubset(of: tokens) { return nil }
+            // Only accept a refinement that adds specificity (for example a
+            // model number or an extra product word), not just a shorter brand.
+            let entityLower = entity.lowercased()
+            let candidateWords = candidate.lowercased().split(separator: " ").map(String.init)
+            let addsSpecificity = candidateWords.contains { word in
+                !entityLower.contains(word)
+            }
+            guard addsSpecificity else { return nil }
             return candidate
         }
         return nil
@@ -551,6 +586,7 @@ struct ResearchHighlight: Equatable, Sendable {
 
 struct ResearchResult: Equatable, Sendable {
     let query: String
+    let entities: [String]
     let searches: [String]
     let aspects: [String]
     let highlights: [ResearchHighlight]
@@ -605,6 +641,7 @@ struct ResearchService: Sendable {
         let sourceLimit = min(max(maxSources, 2), compact ? 3 : 6)
         let selected: [RankedResult]
         var allSearches = plan.searches
+        var resolvedEntities = plan.entities
 
         if let directURL = plan.directURL {
             onProgress("Reading page…")
@@ -620,6 +657,7 @@ struct ResearchService: Sendable {
             onProgress("Searching \(plan.searches.count) queries…")
             let initialTagged = await searchAll(queries: plan.searches)
             guard !initialTagged.isEmpty else { throw ResearchError.noResults }
+            resolvedEntities = ResearchPlanner.refinedEntities(plan: plan, tagged: initialTagged)
             let extraQueries = ResearchPlanner.refinementQueries(
                 plan: plan,
                 tagged: initialTagged,
@@ -708,6 +746,7 @@ struct ResearchService: Sendable {
         }
         return ResearchResult(
             query: plan.originalQuery,
+            entities: resolvedEntities,
             searches: allSearches,
             aspects: plan.aspects,
             highlights: highlights,

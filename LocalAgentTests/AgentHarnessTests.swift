@@ -23,6 +23,7 @@ final class AgentHarnessTests: XCTestCase {
     func testModelPromptIncludesEvidenceAndCitations() {
         let result = ResearchResult(
             query: "iPhone vs Samsung camera review",
+            entities: ["iPhone", "Samsung"],
             searches: ["iPhone specs review 2026", "Samsung specs review 2026"],
             aspects: ["camera", "battery"],
             highlights: [
@@ -52,5 +53,62 @@ final class AgentHarnessTests: XCTestCase {
 
     func testModelPromptWithoutResearchIsUnchanged() {
         XCTAssertEqual(AgentHarness.modelPrompt(prompt: "Hello", research: nil), "Hello")
+    }
+
+    func testContextualizesFollowUpWithPreviousEntities() {
+        let history = [
+            ChatMessage(role: .user, text: "Compare the latest iPhone Pro and Galaxy Ultra cameras using recent reviews.")
+        ]
+        let query = AgentHarness.contextualizedQuery(
+            prompt: "Compare both devices specifications",
+            history: history,
+            lastEntities: ["iPhone 18 Pro", "Samsung Galaxy S26 Ultra"]
+        )
+        XCTAssertEqual(query, "iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications specs review")
+    }
+
+    func testContextualizesFollowUpFromHistoryEntities() {
+        let history = [
+            ChatMessage(role: .user, text: "Compare the latest iPhone Pro and Galaxy Ultra cameras."),
+            ChatMessage(role: .assistant, text: "The iPhone 18 Pro and Galaxy S26 Ultra differ in zoom.")
+        ]
+        let query = AgentHarness.contextualizedQuery(
+            prompt: "What about battery?",
+            history: history,
+            lastEntities: nil
+        )
+        XCTAssertTrue(query.contains("iPhone"))
+        XCTAssertTrue(query.contains("Galaxy"))
+        XCTAssertTrue(query.contains("battery"))
+    }
+
+    func testFollowUpRouterUsesConversationContext() {
+        let history = [
+            ChatMessage(role: .user, text: "Compare iPhone and Samsung cameras")
+        ]
+        XCTAssertTrue(AgentHarness.shouldResearch(
+            "Is it better?",
+            history: history,
+            lastEntities: ["iPhone 18 Pro", "Galaxy S26 Ultra"]
+        ))
+        XCTAssertTrue(AgentHarness.shouldResearch(
+            "What about the battery?",
+            history: history,
+            lastEntities: ["iPhone 18 Pro", "Galaxy S26 Ultra"]
+        ))
+        XCTAssertFalse(AgentHarness.shouldResearch(
+            "Tell me a joke",
+            history: history,
+            lastEntities: ["iPhone 18 Pro", "Galaxy S26 Ultra"]
+        ))
+    }
+
+    func testCleanEntityDropsInstructionsAndTrailingAspects() {
+        let plan = ResearchPlanner.plan(
+            query: "Compare the latest iPhone Pro and Galaxy Ultra cameras using recent reviews. Give me a short verdict with sources.",
+            now: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        XCTAssertTrue(plan.isComparison)
+        XCTAssertEqual(plan.entities, ["latest iPhone Pro", "Galaxy Ultra"])
     }
 }
