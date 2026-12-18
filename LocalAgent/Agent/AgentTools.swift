@@ -89,18 +89,21 @@ enum AgentToolPayload: Sendable {
     var previewText: String {
         switch self {
         case .text(let text):
-            return text
+            return Self.sanitize(text)
         case .object(let object):
-            if let error = object["error"] { return error }
-            if let content = object["content"] { return content }
+            if let error = object["error"] { return Self.sanitize(error) }
+            if let content = object["content"] { return Self.sanitize(content) }
             return object
                 .sorted { $0.key < $1.key }
-                .map { "\($0.key): \($0.value)" }
+                .map { "\($0.key): \(Self.sanitize($0.value))" }
                 .joined(separator: "\n")
         case .results(let rows):
             return rows.enumerated().map { index, row in
                 let number = row["number"] ?? "\(index + 1)"
-                return "\(number). \(row["title"] ?? "")\n\(row["url"] ?? "")\n\(row["snippet"] ?? "")"
+                let title = Self.sanitize(row["title"] ?? "")
+                let url = Self.sanitize(row["url"] ?? "")
+                let snippet = Self.sanitize(row["snippet"] ?? "")
+                return "\(number). \(title)\n\(url)\n\(snippet)"
             }.joined(separator: "\n\n")
         }
     }
