@@ -1,0 +1,128 @@
+name: iOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, test & package
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          xcrun simctl list runtimes
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Resolve Swift packages
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project LocalAgent.xcodeproj \
+            -scheme LocalAgent \
+            -derivedDataPath build/DerivedData \
+            -quiet
+
+      - name: Build for simulator
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing \
+            -project LocalAgent.xcodeproj \
+            -scheme LocalAgent \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+
+      - name: Run unit tests
+        run: |
+          set -o pipefail
+          DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c '
+import json, sys
+data = json.load(sys.stdin)["devices"]
+best = None
+for runtime, devices in data.items():
+    if "iOS" not in runtime:
+        continue
+    for d in devices:
+        if not d.get("isAvailable") or not d["name"].startswith("iPhone"):
+            continue
+        score = (runtime, d["name"])
+        if best is None or score > best[0]:
+            best = (score, d["udid"], d["name"])
+if not best:
+    sys.exit("No available iPhone simulator found")
+print(best[1])
+')
+          echo "Testing on simulator $DEVICE_ID"
+          xcodebuild test-without-building \
+            -project LocalAgent.xcodeproj \
+            -scheme LocalAgent \
+            -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+
+      - name: Archive unsigned device build
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project LocalAgent.xcodeproj \
+            -scheme LocalAgent \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/LocalAgent.xcarchive \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            -quiet
+
+      - name: Package artifacts
+        run: |
+          set -euo pipefail
+          APP_PATH="build/LocalAgent.xcarchive/Products/Applications/LocalAgent.app"
+          test -d "$APP_PATH"
+          mkdir -p build/ipa/Payload dist
+          cp -R "$APP_PATH" build/ipa/Payload/LocalAgent.app
+          (cd build/ipa && zip -qry ../../dist/LocalAgent-unsigned.ipa Payload)
+          (cd build/DerivedData/Build/Products/Debug-iphonesimulator && zip -qry "$GITHUB_WORKSPACE/dist/LocalAgent-simulator.zip" LocalAgent.app)
+          ls -lh dist
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalAgent-unsigned-ipa
+          path: dist/LocalAgent-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload simulator app
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalAgent-simulator-app
+          path: dist/LocalAgent-simulator.zip
+          if-no-files-found: error
+          retention-days: 14
