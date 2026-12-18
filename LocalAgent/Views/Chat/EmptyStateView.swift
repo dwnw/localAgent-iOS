@@ -44,7 +44,7 @@ struct EmptyStateView: View {
     private var isDownloaded: Bool { app.modelManager.isDownloaded(model) }
     private var installedModels: [LocalModel] { app.allModels.filter { app.modelManager.isDownloaded($0) } }
     private var compatibility: ModelCompatibility { DeviceCapabilities.compatibility(for: model) }
-    private var canChat: Bool { isDownloaded && compatibility.isSupported }
+    private var canChat: Bool { isDownloaded }
 
     private var failureMessage: String? {
         if case .failed(let message) = app.engine.loadState { return message }
@@ -146,8 +146,8 @@ struct EmptyStateView: View {
             }
 
             Button {
-                if installedModels.isEmpty || !compatibility.isSupported {
-                    app.selectedTab = .models
+                if installedModels.isEmpty {
+                    app.openModels()
                 } else {
                     onOpenModelPicker()
                 }
@@ -170,27 +170,19 @@ struct EmptyStateView: View {
     }
 
     private var setupTitle: String {
-        if isDownloaded && !compatibility.isSupported {
-            return "\(model.name) can't run on this device"
-        }
-        return "Set up a local model"
+        "Set up a local model"
     }
 
     private var setupMessage: String {
-        if isDownloaded && !compatibility.isSupported {
-            return compatibility.message
+        let base = "Download a model once and it runs entirely on this device. You can switch models any time in the Models tab."
+        if let warning = compatibility.warning {
+            return base + "\n\n" + warning
         }
-        if !isDownloaded && !compatibility.isSupported {
-            return compatibility.message
-        }
-        return "Download a model once and it runs entirely on this device. You can switch models any time in the Models tab."
+        return base
     }
 
     private var setupButtonTitle: String {
-        if !compatibility.isSupported || installedModels.isEmpty {
-            return "Choose a model"
-        }
-        return "Select installed model"
+        installedModels.isEmpty ? "Choose a model" : "Select installed model"
     }
 
     private func errorCard(_ message: String) -> some View {

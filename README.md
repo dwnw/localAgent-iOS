@@ -15,9 +15,11 @@ No account, no API proxy, no cloud inference. Only search queries and page reque
 - **Long context** — context window picker up to the bundle maximum. Standard Gemma 4 and Qwen3 mobile bundles support 32K tokens; the dedicated **Gemma 4 128K GPU editions** advertise up to 128K tokens and unlock 64K/128K choices when the runtime reports that limit. Start modest and raise it as needed. A live token meter shows how much of the KV cache is used.
 - **Context compaction** — when a chat starts filling the window, LocalAgent can condense earlier turns into a structured memory note (chunked, with map-reduce merging) and continue in the same chat. The full transcript stays visible; the native context is rebuilt from the memory note.
 - **Thinking mode** — exposes Gemma 4 / Qwen3 reasoning as a quiet, collapsible "Thought process" row above the answer, with a configurable thinking budget.
-- **Minimal, native chat UI** — a clean ChatGPT/Gemini-style layout: centered model switcher in the top bar, flat message stream with Markdown, subtle indigo user bubbles, collapsible tool steps and sources, follow-tail scrolling with a jump-to-latest button, and a compact composer. Failed or interrupted responses get a **Try again** button, and the waiting indicator says **Loading model…** while weights are warming up. Token streams are coalesced to ~20 UI updates per second so long answers stay smooth. Model downloads and settings use native iOS list and form styles.
-- **Chat history** — every cold launch opens a fresh chat, and the untouched draft is never saved into history. Previous conversations live behind the history button, with auto-titles, swipe-to-delete, a native empty state, and safeguards while a response is running.
-- **Hardware-aware** — chooses GPU (Metal) with automatic CPU fallback, optionally enables MTP speculative decoding when the bundle supports it, gates models by physical RAM, refuses GPU-only 128K editions on the CPU-only Simulator with a clear message, and unloads on memory pressure when idle.
+- **Chat-first, no bottom tab bar** — the chat is the root screen. A menu button in the top bar opens a **full-screen Chats page** with New chat, Models, Settings and your conversation history (never a small popup). Models and Settings are pushed on the navigation stack with a normal back button.
+- **Minimal, native chat UI** — centered model switcher in the top bar, flat message stream with Markdown, subtle indigo user bubbles, collapsible tool steps and sources, follow-tail scrolling with a jump-to-latest button, and a compact composer. Sending dismisses the keyboard. Failed or interrupted responses get a **Try again** button, and the waiting indicator says **Loading model…** while weights are warming up. Token streams are coalesced to ~20 UI updates per second so long answers stay smooth.
+- **Chat history** — every cold launch opens a fresh chat, and the untouched draft is never saved into history. Previous conversations live in the full-screen Chats page, with auto-titles, swipe-to-delete, a checkmark on the open chat, and safeguards while a response is running.
+- **Per-model settings** — every model has its own context window, compute backend, MTP toggle, thinking mode, thinking budget, max response length, temperature, top P and top K. Tap a model row or its gear in Models to edit that model only; resetting or deleting one model never touches another. Global Settings only holds Agent (web search / system prompt), General (auto-load, theme, haptics), Data and About.
+- **Your device, your call** — LocalAgent never blocks a model because of RAM heuristics. Low-memory or GPU-only bundles show a clear advisory, but you can still download and try any model. Each model links to its Hugging Face page, and any `.litertlm` file downloaded from Hugging Face can be imported from Files. The runtime picks GPU (Metal) with automatic CPU fallback, optionally uses MTP when supported, and unloads on memory pressure when idle.
 
 ## Models
 
@@ -33,10 +35,10 @@ No account, no API proxy, no cloud inference. Only search queries and page reque
 All six are Apache-2.0 licensed and public. They expose tool calling, thinking and tool schemas in their LiteRT-LM exports. The actual maximum context is read from the bundle metadata at load time (`ModelInfo.maxContextTokens()`), and LocalAgent's picker is built from that value, so imported or future bundles with different limits are handled automatically.
 
 The standard Gemma 4 and Qwen3 **mobile** bundles are limited to 32K tokens by the published LiteRT-LM exports even though the base Gemma 4 architecture supports 128K. The **128K GPU editions** are the `*-gpu.litertlm` exports from the same `litert-community` repositories: they run on LiteRT-LM's GPU engine (the official prebuilt `CLiteRTLM.xcframework` includes that executor) and advertise up to 128K tokens. They have no CPU fallback, so LocalAgent:
-- shows them as "Metal GPU only" and disables them on the CPU-only Simulator,
-- gives a clear error if Compute backend is manually set to CPU,
+- labels them "GPU only" and shows an advisory on the CPU-only Simulator — downloads are never blocked,
+- gives a clear error if Compute backend is set to CPU,
 - skips CPU fallback when loading them on a device,
-- still defaults them to a modest context (8K–16K) so first load is safe; raise the context window in Settings when you need more.
+- still defaults them to a modest context (8K–16K) so first load is safe; raise that model's context window in its own settings when you need more.
 
 The 128K GPU artisan editions are newer than the standard bundles and depend on the device's Metal runtime. If one fails to initialize on a particular device or iOS beta, use the standard 32K edition.
 
@@ -77,15 +79,16 @@ xcodebuild -project LocalAgent.xcodeproj -scheme LocalAgent \
 
 The latest unsigned IPA and Simulator app are also attached to the repository's [Releases](https://github.com/dwnw/localAgent-iOS/releases) page.
 
-The IPA is unsigned, so install it with a sideloading tool such as AltStore, SideStore or TrollStore (or sign it with your own certificate). No restricted entitlements are used, so standard sideloading works. Large models (2.5–3.5 GB) are memory-mapped by LiteRT-LM; on 6 GB devices prefer Gemma 4 E2B or Qwen and close other apps.
+The IPA is unsigned, so install it with a sideloading tool such as AltStore, SideStore or TrollStore (or sign it with your own certificate). No restricted entitlements are used, so standard sideloading works. Large models (2.5–3.5 GB) are memory-mapped by LiteRT-LM; LocalAgent shows RAM advisories but lets you try any model — a lower-RAM phone should start with Qwen or a modest context window.
 
 ## Using LocalAgent
 
-1. Open the **Models** tab and download a model. Gemma 4 E2B is the default recommendation. Pick a **128K** GPU edition on a physical device if you need the largest window. You can also import a `.litertlm` file from Files.
-2. Return to **Chat**. The selected model loads automatically the first time you send a message (or tap **Load**).
-3. Ask something that needs live information. The model calls `web_search`, optionally `fetch_url`, and then streams a cited answer. Expand **Agent activity** to see exactly what it searched and read.
-4. Watch the **Context** meter above the composer. At ~45% a **Compact** button appears; you can also compact from a context-full notice. Compaction summarizes older turns into memory, keeps the transcript visible, and lets the chat continue.
-5. Tune **Settings → Agent** to switch search provider, enter an API key, test the provider, or customize the system prompt.
+1. Open the **menu** (top-left) → **Models** and download a model. Gemma 4 E2B is the default recommendation. Pick a **128K** GPU edition on a physical device if you want the largest window. You can also import any `.litertlm` file downloaded from Hugging Face via **Import from Files**. Each model row links to its model settings and Hugging Face page.
+2. Tap a model row or its **gear** to change settings for that model only: context window, backend, MTP, thinking, response length and sampling. Changes apply on its next turn or reload it if it is active.
+3. Return to **Chat** (back button). The selected model loads automatically on the first message (or tap **Load**).
+4. Ask something that needs live information. The model calls `web_search`, optionally `fetch_url`, and then streams a cited answer. Tap any compact tool step to see exactly what it searched and read.
+5. Watch the context indicator above the composer. At 50% a **Compact** button appears; you can also compact from a context-full notice. Compaction summarizes older turns into memory, keeps the transcript visible, and lets the chat continue.
+6. Use **menu → Settings → Agent** to switch search provider, enter an API key, test the provider, or customize the system prompt. **General** holds auto-load, theme and haptics.
 
 ### Web search providers
 
@@ -119,7 +122,7 @@ LocalAgent/
   Utilities/
     HTMLText.swift           Entity decoding, tag stripping, readability, truncation
     MarkdownParser.swift     Markdown block parser for model output
-  Views/                     Chat (minimal message stream, model picker, chats sheet), Models, Settings
+  Views/                     Chat (message stream, model picker, full-screen history/menu), Models (+ per-model settings), Settings
   Theme/Theme.swift          System semantic colors, brand mark, model icons
 LocalAgentTests/             Parser, tool schema, persistence, prompt and replay tests
 ```

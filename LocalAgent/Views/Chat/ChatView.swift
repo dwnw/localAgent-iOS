@@ -12,7 +12,7 @@ struct ChatView: View {
     @Environment(AppModel.self) private var app
 
     @State private var composerText = ""
-    @State private var showChats = false
+    @State private var showHistory = false
     @State private var showModelPicker = false
     @State private var isNearBottom = true
     @State private var forceScroll = false
@@ -36,10 +36,11 @@ struct ChatView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer
         }
-        .sheet(isPresented: $showChats) {
-            ChatsSheet()
+        .fullScreenCover(isPresented: $showHistory) {
+            HistoryView()
                 .environment(app)
         }
+        .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showModelPicker) {
             ModelPickerSheet()
                 .environment(app)
@@ -85,15 +86,15 @@ struct ChatView: View {
 
     private var topBar: some View {
         HStack(spacing: 4) {
-            TopBarIconButton(systemName: "clock.arrow.circlepath", accessibilityLabel: "Chat history") {
-                showChats = true
+            TopBarIconButton(systemName: "line.3.horizontal", accessibilityLabel: "Menu and chat history") {
+                showHistory = true
             }
 
             Spacer(minLength: 4)
 
             Button {
                 if app.modelManager.downloadedModels.isEmpty {
-                    app.selectedTab = .models
+                    app.openModels()
                 } else {
                     showModelPicker = true
                 }
@@ -394,7 +395,10 @@ struct ChatView: View {
 
     private func sendFromComposer() {
         guard canSend, !app.isBusy else { return }
-        _ = submit(composerText, clearComposer: true)
+        if submit(composerText, clearComposer: true) {
+            // Sending ends the current keyboard session, like a normal AI chat app.
+            composerFocused = false
+        }
     }
 
     @discardableResult

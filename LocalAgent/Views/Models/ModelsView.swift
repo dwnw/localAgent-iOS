@@ -11,66 +11,70 @@ struct ModelsView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                activeSection
+        List {
+            activeSection
 
-                Section {
-                    ForEach(app.allModels) { model in
-                        ModelRowView(model: model)
-                    }
-                } header: {
-                    Text("Models")
-                } footer: {
-                    Text("Download once, then run offline. Gemma 4 and Qwen3 are Apache-2.0 licensed. Runtime: LiteRT-LM 0.21.0.")
+            Section {
+                ForEach(app.allModels) { model in
+                    ModelRowView(model: model)
                 }
-
-                Section {
-                    Button {
-                        showImporter = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "square.and.arrow.down")
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(Theme.accent)
-                                .frame(width: 26)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(app.modelManager.isImporting ? "Importing…" : "Import from Files")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(Theme.label)
-                                Text("Add a .litertlm model")
-                                    .font(.caption)
-                                    .foregroundStyle(Theme.secondaryLabel)
-                            }
-                            Spacer(minLength: 4)
-                            if app.modelManager.isImporting {
-                                ProgressView().controlSize(.small)
-                            }
-                        }
-                        .padding(.vertical, 2)
+            } header: {
+                Text("Models")
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Download once, then run offline. Tap a model or its gear to change settings for that model only.")
+                    if let url = URL(string: "https://huggingface.co/litert-community") {
+                        Link("Browse more models on Hugging Face", destination: url)
                     }
-                    .disabled(app.modelManager.isImporting || app.isBusy)
-                } header: {
-                    Text("Import")
-                } footer: {
-                    Text("Imported bundles are checked automatically for context length, tool calling and thinking support.")
+                    Text("Gemma 4 and Qwen3 are Apache-2.0 licensed. Runtime: LiteRT-LM 0.21.0.")
                 }
             }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Models")
-            .fileImporter(
-                isPresented: $showImporter,
-                allowedContentTypes: [litertlmType],
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    if let url = urls.first {
-                        Task { @MainActor in await app.importModel(from: url) }
+
+            Section {
+                Button {
+                    showImporter = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.modelManager.isImporting ? "Importing…" : "Import from Files")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(Theme.label)
+                            Text("Add a .litertlm model")
+                                .font(.caption)
+                                .foregroundStyle(Theme.secondaryLabel)
+                        }
+                        Spacer(minLength: 4)
+                        if app.modelManager.isImporting {
+                            ProgressView().controlSize(.small)
+                        }
                     }
-                case .failure(let error):
-                    app.alert = AppAlert(title: "Import failed", message: error.localizedDescription)
+                    .padding(.vertical, 2)
                 }
+                .disabled(app.modelManager.isImporting || app.isBusy)
+            } header: {
+                Text("Import")
+            } footer: {
+                Text("Download any .litertlm file from Hugging Face to Files, then import it here. LocalAgent reads its context length, memory needs, tool support and thinking support automatically.")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Models")
+        .fileImporter(
+            isPresented: $showImporter,
+            allowedContentTypes: [litertlmType],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                if let url = urls.first {
+                    Task { @MainActor in await app.importModel(from: url) }
+                }
+            case .failure(let error):
+                app.alert = AppAlert(title: "Import failed", message: error.localizedDescription)
             }
         }
     }

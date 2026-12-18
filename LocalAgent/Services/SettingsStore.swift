@@ -114,26 +114,67 @@ struct OutputBudgetOption: Identifiable, Hashable {
     ]
 }
 
+// MARK: - Per-model settings
+
+/// Everything that affects how a particular model runs and generates. Each model
+/// keeps its own copy, so a 128K GPU model and a tiny CPU model never fight over
+/// context size, backend, thinking mode or sampling settings.
+struct PerModelSettings: Codable, Equatable, Hashable {
+    var backendPreference: BackendPreference
+    var contextTokens: Int
+    var speculativeDecodingEnabled: Bool
+    var thinkingEnabled: Bool
+    var thinkingBudget: Int
+    var maxOutputTokens: Int
+    var temperature: Double
+    var topP: Double
+    var topK: Int
+
+    static func defaults(for model: LocalModel) -> PerModelSettings {
+        let maxContext = max(1024, model.maxContextTokens)
+        let defaultContext = min(max(model.defaultContextTokens, 1024), maxContext)
+        return PerModelSettings(
+            backendPreference: .auto,
+            contextTokens: defaultContext,
+            speculativeDecodingEnabled: true,
+            thinkingEnabled: model.supportsThinking,
+            thinkingBudget: 1024,
+            maxOutputTokens: 2048,
+            temperature: 0.7,
+            topP: 0.95,
+            topK: 40
+        )
+    }
+
+    static func clamped(_ value: PerModelSettings, for model: LocalModel) -> PerModelSettings {
+        var result = value
+        let maxContext = max(1024, model.maxContextTokens)
+        result.contextTokens = min(max(result.contextTokens, 1024), maxContext)
+        if result.thinkingBudget != -1 {
+            result.thinkingBudget = min(max(result.thinkingBudget, 128), 16_384)
+        }
+        result.maxOutputTokens = min(max(result.maxOutputTokens, 128), 16_384)
+        result.temperature = min(max(result.temperature, 0), 2)
+        result.topP = min(max(result.topP, 0.05), 1)
+        result.topK = min(max(result.topK, 1), 100)
+        return result
+    }
+}
+
+// MARK: - Settings store
+
 @MainActor
 @Observable
 final class SettingsStore {
-    // MARK: Model & runtime
+    // MARK: Model selection & startup
     var selectedModelID: String = "gemma-4-e2b" { didSet { save() } }
     var autoLoadModel: Bool = true { didSet { save() } }
-    var backendPreference: BackendPreference = .auto { didSet { save() } }
-    var contextTokens: Int = 16_384 { didSet { save() } }
-    var speculativeDecodingEnabled: Bool = true { didSet { save() } }
-
-    // MARK: Generation
-    var agentModeEnabled: Bool = true { didSet { save() } }
-    var thinkingEnabled: Bool = true { didSet { save() } }
-    var thinkingBudget: Int = 1024 { didSet { save() } }
-    var maxOutputTokens: Int = 2048 { didSet { save() } }
-    var temperature: Double = 0.7 { didSet { save() } }
-    var topP: Double = 0.95 { didSet { save() } }
-    var topK: Int = 40 { didSet { save() } }
+    /// Per-model runtime and generation settings, keyed by model ID. Models
+    /// without an entry use `PerModelSettings.defaults(for:)`.
+    var modelSettings: [String: PerModelSettings] = [:] { didSet { save() } }
 
     // MARK: Agent tools
+    var agentModeEnabled: Bool = true { didSet { save() } }
     var searchProvider: SearchProvider = .duckDuckGo { didSet { save() } }
     var braveAPIKey: String = "" { didSet { save() } }
     var tavilyAPIKey: String = "" { didSet { save() } }
@@ -156,68 +197,115 @@ final class SettingsStore {
         }
     }
 
+    // MARK: Per-model access
+
+    func settings(for model: LocalModel) -> PerModelSettings {
+        let base = modelSettings[model.id] ?? PerModelSettings.defaults(for: model)
+        return PerModelSettings.clamped(base, for: model)
+    }
+
+    func updateSettings(for model: LocalModel, _ body: (inout PerModelSettings) -> Void) {
+        var value = settings(for: model)
+        body(&value)
+        modelSettings[model.id] = PerModelSettings.clamped(value, for: model)
+    }
+
+    func resetSettings(for model: LocalModel) {
+        modelSettings.removeValue(forKey: model.id)
+    }
+
+    // MARK: Legacy-compatible persistence
+
     private struct StoredSettings: Codable {
         var selectedModelID: String
         var autoLoadModel: Bool
-        var backendPreference: BackendPreference
-        var contextTokens: Int
-        var speculativeDecodingEnabled: Bool
         var agentModeEnabled: Bool
-        var thinkingEnabled: Bool
-        var thinkingBudget: Int
-        var maxOutputTokens: Int
-        var temperature: Double
-        var topP: Double
-        var topK: Int
         var searchProvider: SearchProvider
         var braveAPIKey: String
         var tavilyAPIKey: String
         var customSystemPrompt: String
         var appearance: AppearanceSetting
         var hapticsEnabled: Bool
+        var modelSettings: [String: PerModelSettings]?
+
+        // v1.0–1.2 stored runtime/generation settings globally. They are read
+        // once to seed the previously selected model, then never written again.
+        var legacyBackendPreference: BackendPreference?
+        var legacyContextTokens: Int?
+        var legacySpeculativeDecodingEnabled: Bool?
+        var legacyThinkingEnabled: Bool?
+        var legacyThinkingBudget: Int?
+        var legacyMaxOutputTokens: Int?
+        var legacyTemperature: Double?
+        var legacyTopP: Double?
+        var legacyTopK: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case selectedModelID, autoLoadModel, agentModeEnabled, searchProvider
+            case braveAPIKey, tavilyAPIKey, customSystemPrompt, appearance, hapticsEnabled
+            case modelSettings
+            case legacyBackendPreference = "backendPreference"
+            case legacyContextTokens = "contextTokens"
+            case legacySpeculativeDecodingEnabled = "speculativeDecodingEnabled"
+            case legacyThinkingEnabled = "thinkingEnabled"
+            case legacyThinkingBudget = "thinkingBudget"
+            case legacyMaxOutputTokens = "maxOutputTokens"
+            case legacyTemperature = "temperature"
+            case legacyTopP = "topP"
+            case legacyTopK = "topK"
+        }
     }
 
     private func apply(_ stored: StoredSettings) {
         selectedModelID = stored.selectedModelID
         autoLoadModel = stored.autoLoadModel
-        backendPreference = stored.backendPreference
-        contextTokens = stored.contextTokens
-        speculativeDecodingEnabled = stored.speculativeDecodingEnabled
         agentModeEnabled = stored.agentModeEnabled
-        thinkingEnabled = stored.thinkingEnabled
-        thinkingBudget = stored.thinkingBudget
-        maxOutputTokens = stored.maxOutputTokens
-        temperature = stored.temperature
-        topP = stored.topP
-        topK = stored.topK
         searchProvider = stored.searchProvider
         braveAPIKey = stored.braveAPIKey
         tavilyAPIKey = stored.tavilyAPIKey
         customSystemPrompt = stored.customSystemPrompt
         appearance = stored.appearance
         hapticsEnabled = stored.hapticsEnabled
+
+        if let savedModels = stored.modelSettings {
+            modelSettings = savedModels
+        } else {
+            let migrated = PerModelSettings(
+                backendPreference: stored.legacyBackendPreference ?? .auto,
+                contextTokens: stored.legacyContextTokens ?? 16_384,
+                speculativeDecodingEnabled: stored.legacySpeculativeDecodingEnabled ?? true,
+                thinkingEnabled: stored.legacyThinkingEnabled ?? true,
+                thinkingBudget: stored.legacyThinkingBudget ?? 1024,
+                maxOutputTokens: stored.legacyMaxOutputTokens ?? 2048,
+                temperature: stored.legacyTemperature ?? 0.7,
+                topP: stored.legacyTopP ?? 0.95,
+                topK: stored.legacyTopK ?? 40
+            )
+            modelSettings = [stored.selectedModelID: migrated]
+        }
     }
 
     private func snapshot() -> StoredSettings {
         StoredSettings(
             selectedModelID: selectedModelID,
             autoLoadModel: autoLoadModel,
-            backendPreference: backendPreference,
-            contextTokens: contextTokens,
-            speculativeDecodingEnabled: speculativeDecodingEnabled,
             agentModeEnabled: agentModeEnabled,
-            thinkingEnabled: thinkingEnabled,
-            thinkingBudget: thinkingBudget,
-            maxOutputTokens: maxOutputTokens,
-            temperature: temperature,
-            topP: topP,
-            topK: topK,
             searchProvider: searchProvider,
             braveAPIKey: braveAPIKey,
             tavilyAPIKey: tavilyAPIKey,
             customSystemPrompt: customSystemPrompt,
             appearance: appearance,
-            hapticsEnabled: hapticsEnabled
+            hapticsEnabled: hapticsEnabled,
+            modelSettings: modelSettings,
+            legacyBackendPreference: nil,
+            legacyContextTokens: nil,
+            legacySpeculativeDecodingEnabled: nil,
+            legacyThinkingEnabled: nil,
+            legacyThinkingBudget: nil,
+            legacyMaxOutputTokens: nil,
+            legacyTemperature: nil,
+            legacyTopP: nil,
+            legacyTopK: nil
         )
     }
 
@@ -229,16 +317,8 @@ final class SettingsStore {
     func resetToDefaults() {
         selectedModelID = "gemma-4-e2b"
         autoLoadModel = true
-        backendPreference = .auto
-        contextTokens = 16_384
-        speculativeDecodingEnabled = true
+        modelSettings = [:]
         agentModeEnabled = true
-        thinkingEnabled = true
-        thinkingBudget = 1024
-        maxOutputTokens = 2048
-        temperature = 0.7
-        topP = 0.95
-        topK = 40
         searchProvider = .duckDuckGo
         braveAPIKey = ""
         tavilyAPIKey = ""

@@ -3,17 +3,14 @@ import SwiftUI
 
 struct SettingsView: View {
     var body: some View {
-        NavigationStack {
-            Form {
-                AgentSettingsSection()
-                ModelSettingsSection()
-                PerformanceSettingsSection()
-                AppearanceSettingsSection()
-                DataSettingsSection()
-                AboutSettingsSection()
-            }
-            .navigationTitle("Settings")
+        Form {
+            AgentSettingsSection()
+            GeneralSettingsSection()
+            DataSettingsSection()
+            AboutSettingsSection()
         }
+        .navigationTitle("Settings")
+        .navigationBarTitleDisplayMode(.large)
     }
 }
 
@@ -95,153 +92,27 @@ struct AgentSettingsSection: View {
     }
 }
 
-// MARK: - Model behavior
+// MARK: - General
 
-struct ModelSettingsSection: View {
-    @Environment(AppModel.self) private var app
-    @State private var showAdvanced = false
-
-    private var supportsThinking: Bool {
-        if app.isSelectedModelReady, let caps = app.engine.capabilities {
-            return caps.supportsThinking
-        }
-        return app.selectedModel.supportsThinking
-    }
-
-    private var topKBinding: Binding<Double> {
-        Binding(
-            get: { Double(app.settings.topK) },
-            set: { app.settings.topK = min(100, max(1, Int($0.rounded()))) }
-        )
-    }
-
-    var body: some View {
-        @Bindable var settings = app.settings
-        Section {
-            Toggle("Thinking", isOn: $settings.thinkingEnabled)
-                .disabled(!supportsThinking)
-
-            if settings.thinkingEnabled && supportsThinking {
-                Picker("Thinking budget", selection: $settings.thinkingBudget) {
-                    ForEach(ThinkingBudgetOption.all) { option in
-                        Text(option.title).tag(option.value)
-                    }
-                }
-            }
-
-            Picker("Max response", selection: $settings.maxOutputTokens) {
-                ForEach(OutputBudgetOption.all) { option in
-                    Text(option.title).tag(option.value)
-                }
-            }
-
-            DisclosureGroup("Advanced sampling", isExpanded: $showAdvanced) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Temperature")
-                        Spacer()
-                        Text(String(format: "%.2f", settings.temperature))
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(Theme.secondaryLabel)
-                    }
-                    Slider(value: $settings.temperature, in: 0...1.5, step: 0.05)
-                        .tint(Theme.accent)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Top P")
-                        Spacer()
-                        Text(String(format: "%.2f", settings.topP))
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(Theme.secondaryLabel)
-                    }
-                    Slider(value: $settings.topP, in: 0.5...1.0, step: 0.05)
-                        .tint(Theme.accent)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Top K")
-                        Spacer()
-                        Text("\(settings.topK)")
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(Theme.secondaryLabel)
-                    }
-                    Slider(value: topKBinding, in: 1...100, step: 1)
-                        .tint(Theme.accent)
-                }
-            }
-        } header: {
-            Text("Model behavior")
-        } footer: {
-            Text(supportsThinking
-                 ? "Thinking lets \(app.selectedModel.name) reason before answering and call tools more reliably. It uses more time and context."
-                 : "\(app.selectedModel.name) does not support thinking mode.")
-        }
-    }
-}
-
-// MARK: - Performance
-
-struct PerformanceSettingsSection: View {
-    @Environment(AppModel.self) private var app
-
-    private var contextBinding: Binding<Int> {
-        Binding(
-            get: { app.effectiveContextSelection },
-            set: { newValue in app.setContextTokens(newValue) }
-        )
-    }
-
-    var body: some View {
-        @Bindable var settings = app.settings
-        Section {
-            Picker("Compute backend", selection: $settings.backendPreference) {
-                ForEach(BackendPreference.allCases) { preference in
-                    Text(preference.title).tag(preference)
-                }
-            }
-            .onChange(of: settings.backendPreference) { _, _ in
-                app.reloadActiveModelIfNeeded()
-            }
-
-            Picker("Context window", selection: contextBinding) {
-                ForEach(app.contextOptions, id: \.self) { tokens in
-                    Text("\(ModelFormat.context(tokens)) tokens\(tokens == app.selectedModel.maxContextTokens ? " (max)" : "")").tag(tokens)
-                }
-            }
-
-            Toggle("MTP speed boost", isOn: $settings.speculativeDecodingEnabled)
-                .onChange(of: settings.speculativeDecodingEnabled) { _, _ in
-                    app.reloadActiveModelIfNeeded()
-                }
-
-            Toggle("Auto-load last model", isOn: $settings.autoLoadModel)
-        } header: {
-            Text("Performance")
-        } footer: {
-            Text("Context is shared by prompts, history, tool results and replies. Changing the backend, context window or MTP setting reloads the active model. MTP is skipped automatically when a bundle does not support it.\(DeviceCapabilities.isSimulator ? " The Simulator always runs on CPU." : "")")
-        }
-    }
-}
-
-// MARK: - Appearance
-
-struct AppearanceSettingsSection: View {
+struct GeneralSettingsSection: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
         @Bindable var settings = app.settings
         Section {
+            Toggle("Auto-load selected model on launch", isOn: $settings.autoLoadModel)
+
             Picker("Theme", selection: $settings.appearance) {
                 ForEach(AppearanceSetting.allCases) { option in
                     Text(option.title).tag(option)
                 }
             }
+
             Toggle("Haptics", isOn: $settings.hapticsEnabled)
         } header: {
-            Text("Appearance")
+            Text("General")
+        } footer: {
+            Text("Context window, compute backend, MTP, thinking, sampling and response length are configured per model. Open Models and tap a model or its gear to change them.")
         }
     }
 }
@@ -283,7 +154,7 @@ struct DataSettingsSection: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Agent, model behavior, performance and appearance options return to their defaults. Chats and downloaded models are kept.")
+            Text("Agent, general and per-model settings return to their defaults. Chats and downloaded models are kept.")
         }
     }
 }
@@ -299,7 +170,7 @@ struct AboutSettingsSection: View {
                     Text("LocalAgent")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Theme.label)
-                    Text("Version 1.2.0")
+                    Text("Version 1.3.0")
                         .font(.footnote)
                         .foregroundStyle(Theme.secondaryLabel)
                 }

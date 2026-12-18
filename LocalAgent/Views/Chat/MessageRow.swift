@@ -81,7 +81,7 @@ struct AssistantMessageRow: View {
             return "Loading model…"
         }
         if message.toolActivities.isEmpty {
-            return app.settings.thinkingEnabled ? "Thinking…" : "Working…"
+            return app.selectedModelThinkingEnabled ? "Thinking…" : "Working…"
         }
         return "Working…"
     }

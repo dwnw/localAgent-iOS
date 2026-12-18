@@ -70,9 +70,10 @@ final class LLMEngine {
     var fallbackNote: String?
 
     @ObservationIgnored private var engine: Engine?
+    @ObservationIgnored private var loadedModel: LocalModel?
     @ObservationIgnored private var conversation: Conversation?
     @ObservationIgnored private var conversationChatID: UUID?
-    @ObservationIgnored private var conversationAgentMode: Bool?
+    @ObservationIgnored private var conversationSignature: String?
     @ObservationIgnored private var appliedConfigurationKey: String?
     @ObservationIgnored private var loadingKey: String?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
@@ -103,6 +104,7 @@ final class LLMEngine {
     // MARK: Loading
 
     private struct LoadOptions: Sendable {
+        let model: LocalModel
         let modelID: String
         let modelName: String
         let filePath: String
@@ -128,7 +130,8 @@ final class LLMEngine {
     /// Loads a model into memory. Repeated calls with the same configuration are
     /// coalesced, and a newer call supersedes an older in-flight load.
     func load(model: LocalModel, fileURL: URL, settings: SettingsStore) async {
-        let key = Self.configurationKey(model: model, fileURL: fileURL, settings: settings)
+        let modelSettings = settings.settings(for: model)
+        let key = Self.configurationKey(model: model, fileURL: fileURL, modelSettings: modelSettings)
         if case .ready(let id) = loadState, id == model.id, appliedConfigurationKey == key {
             return
         }
@@ -143,13 +146,14 @@ final class LLMEngine {
         loadingKey = key
 
         let options = LoadOptions(
+            model: model,
             modelID: model.id,
             modelName: model.name,
             filePath: fileURL.path,
-            requestedContextTokens: settings.contextTokens,
+            requestedContextTokens: modelSettings.contextTokens,
             fallbackMaxContext: model.maxContextTokens,
-            backendPreference: settings.backendPreference,
-            speculativeEnabled: settings.speculativeDecodingEnabled,
+            backendPreference: modelSettings.backendPreference,
+            speculativeEnabled: modelSettings.speculativeDecodingEnabled,
             isSimulator: DeviceCapabilities.isSimulator,
             engineCachePath: ModelStorage.engineCacheDirectory.path
         )
@@ -163,14 +167,15 @@ final class LLMEngine {
         await task.value
     }
 
-    private static func configurationKey(model: LocalModel, fileURL: URL, settings: SettingsStore) -> String {
-        let backend = DeviceCapabilities.isSimulator ? "sim-cpu" : settings.backendPreference.rawValue
-        return "\(model.id)|\(fileURL.path)|\(settings.contextTokens)|\(backend)|\(settings.speculativeDecodingEnabled)"
+    private static func configurationKey(model: LocalModel, fileURL: URL, modelSettings: PerModelSettings) -> String {
+        let backend = DeviceCapabilities.isSimulator ? "sim-cpu" : modelSettings.backendPreference.rawValue
+        return "\(model.id)|\(fileURL.path)|\(modelSettings.contextTokens)|\(backend)|\(modelSettings.speculativeDecodingEnabled)"
     }
 
     private func performLoad(options: LoadOptions, key: String, token: Int) async {
         await resetConversation()
         engine = nil
+        loadedModel = nil
         contextLimit = 0
         capabilities = nil
         backendIsGPU = false
@@ -257,6 +262,7 @@ final class LLMEngine {
 
                 guard token == loadToken else { return }
                 engine = candidate
+                loadedModel = options.model
                 contextLimit = appliedContext
                 capabilities = LLMRuntimeCapabilities(
                     maxContextTokens: inspected.maxContextTokens,
@@ -305,6 +311,7 @@ final class LLMEngine {
         appliedConfigurationKey = nil
         await resetConversation()
         engine = nil
+        loadedModel = nil
         contextLimit = 0
         capabilities = nil
         backendIsGPU = false
@@ -336,7 +343,7 @@ final class LLMEngine {
         let raw = error?.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Unknown error"
         let lower = raw.lowercased()
         if lower.contains("memory") || lower.contains("alloc") || lower.contains("resource") {
-            return "\(modelName) ran out of memory while loading. Close other apps, choose a smaller model, or lower the context window in Settings."
+            return "\(modelName) ran out of memory while loading. Close other apps, choose a smaller model, or lower the context window in that model’s settings."
         }
         if lower.contains("no such file") || lower.contains("not found") || lower.contains("does not exist") {
             return "\(modelName)'s model file is missing. Download it again from the Models tab."
@@ -353,7 +360,7 @@ final class LLMEngine {
         let existing = conversation
         conversation = nil
         conversationChatID = nil
-        conversationAgentMode = nil
+        conversationSignature = nil
         let previous = conversationCloseTask
         guard existing != nil || previous != nil else { return }
         // Chain closes so a new conversation is never created while the
@@ -390,31 +397,37 @@ final class LLMEngine {
             tavilyAPIKey: settings.tavilyAPIKey
         ))
         let agentMode = settings.agentModeEnabled
+        let runtime = runtimeSettings(settings)
+        let signature = "\(agentMode)|\(runtime.topK)|\(runtime.topP)|\(runtime.temperature)|\(runtime.thinkingEnabled)|\(runtime.thinkingBudget)|\(settings.customSystemPrompt.hashValue)"
         if let existing = conversation,
            conversationChatID == chat.id,
            existing.isAlive,
-           conversationAgentMode == agentMode {
+           conversationSignature == signature {
             return existing
         }
         await resetConversation()
         guard let engine else { throw LLMEngineError.notReady }
-        let config = try buildConversationConfig(chat: chat, settings: settings)
+        let config = try buildConversationConfig(chat: chat, settings: settings, runtime: runtime)
         let created = try await engine.createConversation(with: config)
         conversation = created
         conversationChatID = chat.id
-        conversationAgentMode = agentMode
+        conversationSignature = signature
         return created
     }
 
-    private func buildConversationConfig(chat: ChatSession, settings: SettingsStore) throws -> ConversationConfig {
+    private func runtimeSettings(_ settings: SettingsStore) -> PerModelSettings {
+        settings.settings(for: loadedModel ?? ModelCatalog.builtIn[0])
+    }
+
+    private func buildConversationConfig(chat: ChatSession, settings: SettingsStore, runtime: PerModelSettings) throws -> ConversationConfig {
         let systemText = settings.composedSystemPrompt(
             agentModeEnabled: settings.agentModeEnabled,
             memorySummary: chat.memorySummary
         )
         let sampler = try SamplerConfig(
-            topK: max(1, settings.topK),
-            topP: Float(min(max(settings.topP, 0.0), 1.0)),
-            temperature: Float(max(0.0, settings.temperature))
+            topK: max(1, runtime.topK),
+            topP: Float(min(max(runtime.topP, 0.0), 1.0)),
+            temperature: Float(max(0.0, runtime.temperature))
         )
         let tools: [any ToolProtocol] = settings.agentModeEnabled
             ? AgentToolbox.makeTools(configBox: configBox, bus: toolBus)
@@ -422,8 +435,8 @@ final class LLMEngine {
         let supportsThinking = capabilities?.supportsThinking ?? false
         let thinking: ThinkingConfig? = supportsThinking
             ? ThinkingConfig(
-                enableThinking: settings.thinkingEnabled,
-                thinkingTokenBudget: settings.thinkingEnabled ? settings.thinkingBudget : 0
+                enableThinking: runtime.thinkingEnabled,
+                thinkingTokenBudget: runtime.thinkingEnabled ? runtime.thinkingBudget : 0
             )
             : nil
         return ConversationConfig(
@@ -481,16 +494,18 @@ final class LLMEngine {
 
     private func messageThinkingConfig(settings: SettingsStore) -> ThinkingConfig? {
         guard capabilities?.supportsThinking ?? false else { return nil }
+        let runtime = runtimeSettings(settings)
         return ThinkingConfig(
-            enableThinking: settings.thinkingEnabled,
-            thinkingTokenBudget: settings.thinkingEnabled ? settings.thinkingBudget : 0
+            enableThinking: runtime.thinkingEnabled,
+            thinkingTokenBudget: runtime.thinkingEnabled ? runtime.thinkingBudget : 0
         )
     }
 
     private func effectiveMaxOutputTokens(settings: SettingsStore) -> Int {
-        let limit = contextLimit > 0 ? contextLimit : max(2048, settings.contextTokens)
+        let runtime = runtimeSettings(settings)
+        let limit = contextLimit > 0 ? contextLimit : max(2048, runtime.contextTokens)
         let room = max(256, limit - 1024)
-        return min(max(128, settings.maxOutputTokens), room)
+        return min(max(128, runtime.maxOutputTokens), room)
     }
 
     // MARK: Streaming a turn
@@ -629,7 +644,7 @@ final class LLMEngine {
         let temporary = try await engine.createConversation(with: config)
         conversation = temporary
         conversationChatID = nil
-        conversationAgentMode = nil
+        conversationSignature = nil
         do {
             let response = try await temporary.sendMessage(
                 Message(userPrompt),

@@ -101,6 +101,7 @@ struct ModelRowView: View {
     let model: LocalModel
 
     @State private var confirmDelete = false
+    @State private var showSettings = false
 
     private var progress: DownloadProgress? {
         app.modelManager.progress[model.id]
@@ -128,6 +129,7 @@ struct ModelRowView: View {
 
     private var metaLine: String {
         var parts = [model.sizeLabel, "\(model.contextLabel) context"]
+        if model.isRecommended { parts.append("Recommended") }
         if model.isGPUOnly { parts.append("GPU only") }
         if model.isImported { parts.append("Imported") }
         return parts.joined(separator: " · ")
@@ -135,45 +137,52 @@ struct ModelRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
-                ModelIcon(family: model.family, size: 38)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(model.name)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(Theme.label)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                        if model.isRecommended {
-                            Text("Recommended")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Theme.accent)
+            HStack(alignment: .center, spacing: 8) {
+                Button {
+                    showSettings = true
+                } label: {
+                    HStack(alignment: .center, spacing: 12) {
+                        ModelIcon(family: model.family, size: 38)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(model.name)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(Theme.label)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            Text(metaLine)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(Theme.secondaryLabel)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            if let warning = compatibility.warning, !isActive {
+                                Text(warning)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(compatibility.isSevere ? Theme.orange : Theme.secondaryLabel)
+                                    .lineSpacing(1.5)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .multilineTextAlignment(.leading)
+                            }
                         }
+                        Spacer(minLength: 4)
                     }
-                    Text(metaLine)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Theme.secondaryLabel)
-                        .lineLimit(1)
-
-                    if !isDownloaded, !compatibility.isSupported {
-                        Text(compatibility.message)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.orange)
-                            .lineSpacing(1.5)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else if !isDownloaded, !compatibility.isIdeal {
-                        Text(compatibility.message)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.secondaryLabel)
-                            .lineSpacing(1.5)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    .contentShape(Rectangle())
                 }
-
-                Spacer(minLength: 6)
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(model.name), open model settings")
 
                 trailingControl
+
+                Button {
+                    showSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Theme.secondaryLabel)
+                        .frame(width: 30, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(model.name) settings")
             }
 
             if let progress {
@@ -191,6 +200,11 @@ struct ModelRowView: View {
             }
         }
         .contextMenu {
+            Button {
+                showSettings = true
+            } label: {
+                Label("Model settings", systemImage: "gearshape")
+            }
             if isDownloaded {
                 Button(role: .destructive) {
                     confirmDelete = true
@@ -207,13 +221,17 @@ struct ModelRowView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(isSelected || isActive
-                 ? "This unloads the model and removes its \(model.sizeLabel) download from this device."
-                 : "This removes the \(model.sizeLabel) download from this device.")
+                 ? "This unloads the model, removes its \(model.sizeLabel) download, and resets its settings."
+                 : "This removes the \(model.sizeLabel) download and resets its settings.")
         }
         .onChange(of: isDownloaded) { _, downloaded in
             if downloaded, isSelected, app.settings.autoLoadModel, !app.isBusy {
                 Task { @MainActor in await app.loadSelectedModel() }
             }
+        }
+        .sheet(isPresented: $showSettings) {
+            ModelSettingsView(model: model)
+                .environment(app)
         }
     }
 
@@ -256,17 +274,13 @@ struct ModelRowView: View {
             case .paused, .failed:
                 EmptyView()
             }
-        } else if compatibility.isSupported {
+        } else {
             Button("Get") {
                 app.modelManager.startDownload(model)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .tint(Theme.accent)
-        } else {
-            Text("Unavailable")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Theme.tertiaryLabel)
         }
     }
 

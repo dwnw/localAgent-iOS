@@ -74,8 +74,8 @@ struct ModelPickerSheet: View {
 
                 Section {
                     Button {
+                        app.openModels()
                         dismiss()
-                        app.selectedTab = .models
                     } label: {
                         Label(installedModels.isEmpty ? "Browse models" : "Manage models", systemImage: "square.stack.3d.up")
                     }

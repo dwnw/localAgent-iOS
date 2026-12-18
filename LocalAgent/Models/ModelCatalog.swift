@@ -241,9 +241,15 @@ enum ModelCatalog {
 // MARK: - Device compatibility
 
 struct ModelCompatibility: Equatable {
-    let isSupported: Bool
-    let message: String
     let isIdeal: Bool
+    /// Advisory shown in the UI. LocalAgent never blocks a download or load
+    /// because of memory heuristics — the user is free to try any model.
+    let warning: String?
+    /// True when the advisory is a strong caution (e.g. below minimum RAM or a
+    /// GPU-only bundle on the Simulator), false for mild notes.
+    let isSevere: Bool
+
+    var message: String { warning ?? "Fits this device comfortably." }
 }
 
 enum DeviceCapabilities {
@@ -283,40 +289,36 @@ enum DeviceCapabilities {
     static func compatibility(for model: LocalModel) -> ModelCompatibility {
         let ram = physicalMemoryGB
         // iOS does not always report the full marketed RAM figure. Give a
-        // half-gigabyte of tolerance so a 6 GB phone is not rejected as 5.6 GB.
-        let supported = ram + 0.5 >= Double(model.minRAMGB)
+        // half-gigabyte of tolerance so a 6 GB phone is not treated as 5.6 GB.
+        let effectiveRAM = ram + 0.5
         if isSimulator {
             if model.isGPUOnly {
                 return ModelCompatibility(
-                    isSupported: false,
-                    message: "This 128K GPU edition needs a physical iPhone or iPad with Metal. The Simulator is CPU-only, so pick the standard edition there.",
-                    isIdeal: false
+                    isIdeal: false,
+                    warning: "This GPU-only bundle needs a physical iPhone or iPad with Metal. You can download it, but the Simulator cannot load it.",
+                    isSevere: true
                 )
             }
             return ModelCompatibility(
-                isSupported: supported,
-                message: "The Simulator runs CPU-only and slowly. Use a real iPhone for agent work.",
-                isIdeal: false
+                isIdeal: false,
+                warning: "The Simulator runs CPU-only and slowly. A physical iPhone is recommended.",
+                isSevere: false
             )
         }
-        if !supported {
+        if effectiveRAM < Double(model.minRAMGB) {
             return ModelCompatibility(
-                isSupported: false,
-                message: "Needs a \(model.minRAMGB) GB iPhone or iPad. This device reports \(physicalMemoryLabel) of RAM.",
-                isIdeal: false
+                isIdeal: false,
+                warning: "Needs about \(model.minRAMGB) GB RAM; this device reports \(physicalMemoryLabel). You can still download and try it, but it may run out of memory.",
+                isSevere: true
             )
         }
-        if ram + 0.5 < Double(model.recommendedRAMGB) {
+        if effectiveRAM < Double(model.recommendedRAMGB) {
             return ModelCompatibility(
-                isSupported: true,
-                message: "Runs on this \(physicalMemoryLabel) device. Close other apps and keep the context window modest for stability.",
-                isIdeal: false
+                isIdeal: false,
+                warning: "Runs on this \(physicalMemoryLabel) device. Close other apps for the best experience.",
+                isSevere: false
             )
         }
-        return ModelCompatibility(
-            isSupported: true,
-            message: "Fits this \(physicalMemoryLabel) device comfortably.",
-            isIdeal: true
-        )
+        return ModelCompatibility(isIdeal: true, warning: nil, isSevere: false)
     }
 }

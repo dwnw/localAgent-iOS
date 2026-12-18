@@ -18,27 +18,20 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var bindableApp = app
-        TabView(selection: $bindableApp.selectedTab) {
+        // Chat is the root. Models and Settings are pushed on top when needed,
+        // so there is no permanent bottom tab bar competing with the conversation.
+        NavigationStack(path: $bindableApp.route) {
             ChatView()
-                .tabItem {
-                    Label("Chat", systemImage: "bubble.left.and.bubble.right")
+                .navigationDestination(for: AppRoute.self) { route in
+                    switch route {
+                    case .models:
+                        ModelsView()
+                    case .settings:
+                        SettingsView()
+                    }
                 }
-                .tag(AppTab.chat)
-
-            ModelsView()
-                .tabItem {
-                    Label("Models", systemImage: "square.stack.3d.up")
-                }
-                .tag(AppTab.models)
-
-            SettingsView()
-                .tabItem {
-                    Label("Settings", systemImage: "gearshape")
-                }
-                .tag(AppTab.settings)
         }
         .tint(Theme.accent)
-        .toolbarBackground(.visible, for: .tabBar)
         .preferredColorScheme(app.settings.appearance.colorScheme)
         .task {
             await app.bootstrap()
@@ -57,7 +50,7 @@ struct RootView: View {
                     title: Text(alert.title),
                     message: Text(alert.message),
                     primaryButton: .default(Text("Browse Models")) {
-                        app.selectedTab = .models
+                        app.openModels()
                     },
                     secondaryButton: .cancel(Text("Not now"))
                 )

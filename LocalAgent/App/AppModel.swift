@@ -11,8 +11,7 @@ struct AppAlert: Identifiable {
     var showsModelsButton: Bool = false
 }
 
-enum AppTab: Hashable {
-    case chat
+enum AppRoute: Hashable {
     case models
     case settings
 }
@@ -77,7 +76,9 @@ enum Haptics {
 @Observable
 final class AppModel {
     // MARK: Global UI state
-    var selectedTab: AppTab = .chat
+    /// Navigation path for the root NavigationStack. The chat is the root;
+    /// Models and Settings are pushed on top of it.
+    var route: [AppRoute] = []
     var alert: AppAlert?
     var isGenerating: Bool = false
     var isCompacting: Bool = false
@@ -131,16 +132,21 @@ final class AppModel {
         engine.readyModelID == selectedModel.id
     }
 
+    var selectedModelThinkingEnabled: Bool {
+        settings.settings(for: selectedModel).thinkingEnabled
+    }
+
     /// The context window currently in effect for the selected model.
     var contextLimit: Int {
         if engine.readyModelID == selectedModel.id, engine.contextLimit > 0 {
             return engine.contextLimit
         }
-        return max(1024, min(settings.contextTokens, selectedModel.maxContextTokens))
+        let configured = settings.settings(for: selectedModel).contextTokens
+        return max(1024, min(configured, selectedModel.maxContextTokens))
     }
 
-    var contextOptions: [Int] {
-        let model = selectedModel
+    /// Context sizes that make sense for a particular model.
+    func contextOptions(for model: LocalModel) -> [Int] {
         if engine.readyModelID == model.id, let caps = engine.capabilities {
             if !caps.isDynamicContext, caps.maxContextTokens > 0 {
                 return [caps.maxContextTokens]
@@ -153,13 +159,18 @@ final class AppModel {
         return Self.contextChoices(upTo: model.maxContextTokens)
     }
 
+    var contextOptions: [Int] {
+        contextOptions(for: selectedModel)
+    }
+
     var effectiveContextSelection: Int {
         let options = contextOptions
-        if options.contains(settings.contextTokens) { return settings.contextTokens }
-        if let largestNotOver = options.last(where: { $0 <= settings.contextTokens }) {
+        let configured = settings.settings(for: selectedModel).contextTokens
+        if options.contains(configured) { return configured }
+        if let largestNotOver = options.last(where: { $0 <= configured }) {
             return largestNotOver
         }
-        return options.first ?? settings.contextTokens
+        return options.first ?? configured
     }
 
     var currentContextTokens: Int {
@@ -179,31 +190,28 @@ final class AppModel {
         }
     }
 
-    var headerStatus: String {
-        let model = selectedModel
-        switch engine.loadState {
-        case .loading(let id) where id == model.id:
-            return "Warming up \(model.shortName)…"
-        case .ready(let id) where id == model.id:
-            return "\(model.shortName) · \(ModelFormat.context(engine.contextLimit)) context"
-        case .failed:
-            return "Model error · tap to fix"
-        default:
-            if modelManager.isDownloaded(model) {
-                return "\(model.shortName) · ready to load"
-            }
-            return "No model installed"
-        }
-    }
-
     var selectedBackendLabel: String {
         if engine.readyModelID == selectedModel.id {
             return engine.backendIsGPU ? "Metal GPU" : "CPU"
         }
         if DeviceCapabilities.isSimulator { return "CPU · Simulator" }
-        switch settings.backendPreference {
+        switch settings.settings(for: selectedModel).backendPreference {
         case .auto, .gpu: return "Metal GPU"
         case .cpu: return "CPU"
+        }
+    }
+
+    // MARK: Navigation
+
+    func openModels() {
+        if route.last != .models {
+            route.append(.models)
+        }
+    }
+
+    func openSettings() {
+        if route.last != .settings {
+            route.append(.settings)
         }
     }
 
@@ -224,18 +232,13 @@ final class AppModel {
         guard settings.autoLoadModel else { return }
         let model = selectedModel
         guard modelManager.isDownloaded(model) else { return }
-        guard DeviceCapabilities.compatibility(for: model).isSupported else { return }
         await loadSelectedModel()
     }
 
     private func normalizeModelSelection() {
         if !allModels.contains(where: { $0.id == settings.selectedModelID }) {
-            let fallback = modelManager.downloadedModels.first(where: { DeviceCapabilities.compatibility(for: $0).isSupported }) ?? ModelCatalog.builtIn[0]
+            let fallback = modelManager.downloadedModels.first ?? ModelCatalog.builtIn[0]
             settings.selectedModelID = fallback.id
-        }
-        let model = selectedModel
-        if settings.contextTokens > model.maxContextTokens || settings.contextTokens < 1024 {
-            settings.contextTokens = min(model.defaultContextTokens, model.maxContextTokens)
         }
     }
 
@@ -244,16 +247,8 @@ final class AppModel {
             alert = AppAlert(title: "Busy right now", message: "Stop the current response or compaction before switching models.")
             return
         }
-        let compatibility = DeviceCapabilities.compatibility(for: model)
-        guard compatibility.isSupported else {
-            alert = AppAlert(title: "Can't run this model", message: compatibility.message)
-            return
-        }
         let changed = settings.selectedModelID != model.id
         settings.selectedModelID = model.id
-        if changed || settings.contextTokens > model.maxContextTokens || settings.contextTokens < 1024 {
-            settings.contextTokens = min(model.defaultContextTokens, model.maxContextTokens)
-        }
         if modelManager.isDownloaded(model) {
             Task { @MainActor [weak self] in await self?.loadSelectedModel() }
         } else if changed {
@@ -274,14 +269,12 @@ final class AppModel {
             )
             return
         }
-        let compatibility = DeviceCapabilities.compatibility(for: model)
-        guard compatibility.isSupported else {
-            alert = AppAlert(title: "Can't run this model", message: compatibility.message)
-            return
-        }
         await engine.load(model: model, fileURL: fileURL, settings: settings)
-        if engine.readyModelID == model.id, engine.contextLimit > 0, settings.contextTokens != engine.contextLimit {
-            settings.contextTokens = engine.contextLimit
+        if engine.readyModelID == model.id, engine.contextLimit > 0 {
+            let current = settings.settings(for: model).contextTokens
+            if current != engine.contextLimit {
+                settings.updateSettings(for: model) { $0.contextTokens = engine.contextLimit }
+            }
         }
         if engine.readyModelID == model.id, let chat = chatStore.currentChat, chat.lastModelID == model.id, chat.contextTokens > engine.contextLimit {
             chatStore.mutateChat(chat.id) { $0.contextTokens = 0 }
@@ -309,8 +302,9 @@ final class AppModel {
     }
 
     func setContextTokens(_ tokens: Int) {
-        guard tokens != settings.contextTokens else { return }
-        settings.contextTokens = tokens
+        let model = selectedModel
+        guard tokens != settings.settings(for: model).contextTokens else { return }
+        settings.updateSettings(for: model) { $0.contextTokens = tokens }
         reloadActiveModelIfNeeded()
     }
 
@@ -339,16 +333,14 @@ final class AppModel {
             await engine.unload()
         }
         modelManager.deleteModel(model)
+        settings.resetSettings(for: model)
         if settings.selectedModelID == model.id {
-            let fallback = ModelCatalog.builtIn.first {
-                modelManager.isDownloaded($0) && DeviceCapabilities.compatibility(for: $0).isSupported
-            } ?? ModelCatalog.builtIn[0]
+            let fallback = ModelCatalog.builtIn.first { modelManager.isDownloaded($0) } ?? ModelCatalog.builtIn[0]
             settings.selectedModelID = fallback.id
-            if settings.contextTokens > fallback.maxContextTokens {
-                settings.contextTokens = fallback.defaultContextTokens
-            }
             if modelManager.isDownloaded(fallback) {
                 await loadSelectedModel()
+            } else {
+                await engine.unload()
             }
         }
         chatStore.saveNow()
@@ -379,11 +371,9 @@ final class AppModel {
         }
         let existing = chatStore.currentChat
         if existing?.messages.isEmpty == true {
-            selectedTab = .chat
             return
         }
         chatStore.createNewChat()
-        selectedTab = .chat
         scheduleEngineReset()
     }
 
@@ -392,12 +382,8 @@ final class AppModel {
             alert = AppAlert(title: "Busy right now", message: "Stop the current response before switching chats.")
             return
         }
-        guard id != chatStore.currentChatID else {
-            selectedTab = .chat
-            return
-        }
+        guard id != chatStore.currentChatID else { return }
         chatStore.selectChat(id)
-        selectedTab = .chat
         scheduleEngineReset()
     }
 
@@ -467,12 +453,6 @@ final class AppModel {
             )
             return false
         }
-        let compatibility = DeviceCapabilities.compatibility(for: model)
-        guard compatibility.isSupported else {
-            alert = AppAlert(title: "Can't run this model", message: compatibility.message, showsModelsButton: true)
-            return false
-        }
-
         if chatStore.currentChat == nil {
             chatStore.createNewChat()
         }
@@ -725,12 +705,6 @@ final class AppModel {
             )
             return
         }
-        let compatibility = DeviceCapabilities.compatibility(for: model)
-        guard compatibility.isSupported else {
-            alert = AppAlert(title: "Can't run this model", message: compatibility.message, showsModelsButton: true)
-            return
-        }
-
         chatStore.removeMessages(chatID: chatID, ids: [previous.id, failed.id])
         scheduleEngineReset()
         _ = sendMessage(prompt)
@@ -840,7 +814,7 @@ final class AppModel {
             }
 
             await engine.resetConversation()
-            let activeLimit = engine.contextLimit > 0 ? engine.contextLimit : settings.contextTokens
+            let activeLimit = engine.contextLimit > 0 ? engine.contextLimit : settings.settings(for: selectedModel).contextTokens
             let limits = CompactionLimits(contextLimit: max(2048, activeLimit))
             let chunks = Self.chunkText(transcript, maxChars: limits.chunkChars)
             guard !chunks.isEmpty else { return }

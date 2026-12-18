@@ -145,33 +145,133 @@ final class StateTests: XCTestCase {
     }
 
     @MainActor
-    func testSettingsPersistence() {
+    func testSettingsPersistenceAndPerModelIsolation() {
         let suiteName = "LocalAgentTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
+        let e2b = ModelCatalog.model(withID: "gemma-4-e2b")!
+        let qwen = ModelCatalog.model(withID: "qwen3-0.6b")!
         let settings = SettingsStore(defaults: defaults)
         XCTAssertEqual(settings.selectedModelID, "gemma-4-e2b")
-        XCTAssertEqual(settings.contextTokens, 16_384)
+        XCTAssertEqual(settings.settings(for: e2b).contextTokens, 16_384)
+        XCTAssertTrue(settings.settings(for: e2b).thinkingEnabled)
+
         settings.selectedModelID = "qwen3-0.6b"
-        settings.contextTokens = 8_192
-        settings.temperature = 0.35
+        settings.updateSettings(for: qwen) { value in
+            value.contextTokens = 8_192
+            value.temperature = 0.35
+            value.thinkingEnabled = false
+            value.backendPreference = .cpu
+            value.maxOutputTokens = 4096
+        }
+        settings.updateSettings(for: e2b) { value in
+            value.contextTokens = 32_768
+            value.topP = 0.8
+        }
         settings.agentModeEnabled = false
         settings.braveAPIKey = "test-key"
         settings.searchProvider = .brave
 
         let restored = SettingsStore(defaults: defaults)
         XCTAssertEqual(restored.selectedModelID, "qwen3-0.6b")
-        XCTAssertEqual(restored.contextTokens, 8_192)
-        XCTAssertEqual(restored.temperature, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(restored.settings(for: qwen).contextTokens, 8_192)
+        XCTAssertEqual(restored.settings(for: qwen).temperature, 0.35, accuracy: 0.0001)
+        XCTAssertFalse(restored.settings(for: qwen).thinkingEnabled)
+        XCTAssertEqual(restored.settings(for: qwen).backendPreference, .cpu)
+        XCTAssertEqual(restored.settings(for: qwen).maxOutputTokens, 4096)
+        // The other model keeps its own values.
+        XCTAssertEqual(restored.settings(for: e2b).contextTokens, 32_768)
+        XCTAssertEqual(restored.settings(for: e2b).topP, 0.8, accuracy: 0.0001)
+        XCTAssertEqual(restored.settings(for: e2b).temperature, 0.7, accuracy: 0.0001)
+        XCTAssertTrue(restored.settings(for: e2b).thinkingEnabled)
+        XCTAssertEqual(restored.settings(for: e2b).backendPreference, .auto)
         XCTAssertFalse(restored.agentModeEnabled)
         XCTAssertEqual(restored.braveAPIKey, "test-key")
         XCTAssertEqual(restored.searchProvider, .brave)
 
         restored.resetToDefaults()
         XCTAssertEqual(restored.selectedModelID, "gemma-4-e2b")
+        XCTAssertEqual(restored.settings(for: qwen).contextTokens, 8_192)
+        XCTAssertEqual(restored.settings(for: qwen).temperature, 0.7, accuracy: 0.0001)
+        XCTAssertTrue(restored.settings(for: qwen).thinkingEnabled)
         XCTAssertTrue(restored.agentModeEnabled)
         XCTAssertEqual(restored.searchProvider, .duckDuckGo)
+    }
+
+    @MainActor
+    func testPerModelSettingsClampToModelLimits() {
+        let suiteName = "LocalAgentTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let e2b = ModelCatalog.model(withID: "gemma-4-e2b")!
+        let settings = SettingsStore(defaults: defaults)
+        settings.updateSettings(for: e2b) { value in
+            value.contextTokens = 999_999
+            value.topK = 0
+            value.topP = 5
+            value.temperature = -3
+            value.maxOutputTokens = 1
+        }
+        let clamped = settings.settings(for: e2b)
+        XCTAssertEqual(clamped.contextTokens, e2b.maxContextTokens)
+        XCTAssertEqual(clamped.topK, 1)
+        XCTAssertEqual(clamped.topP, 1)
+        XCTAssertEqual(clamped.temperature, 0)
+        XCTAssertEqual(clamped.maxOutputTokens, 128)
+
+        settings.resetSettings(for: e2b)
+        XCTAssertEqual(settings.settings(for: e2b).contextTokens, e2b.defaultContextTokens)
+    }
+
+    @MainActor
+    func testLegacyGlobalSettingsMigrateToSelectedModel() throws {
+        let suiteName = "LocalAgentTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Shape written by LocalAgent 1.0–1.2: runtime/generation fields were global.
+        let legacy: [String: Any] = [
+            "selectedModelID": "gemma-4-e2b",
+            "autoLoadModel": true,
+            "backendPreference": "cpu",
+            "contextTokens": 8_192,
+            "speculativeDecodingEnabled": false,
+            "agentModeEnabled": true,
+            "thinkingEnabled": false,
+            "thinkingBudget": 2048,
+            "maxOutputTokens": 4096,
+            "temperature": 0.4,
+            "topP": 0.9,
+            "topK": 30,
+            "searchProvider": "duckDuckGo",
+            "braveAPIKey": "",
+            "tavilyAPIKey": "",
+            "customSystemPrompt": "",
+            "appearance": "system",
+            "hapticsEnabled": true
+        ]
+        let data = try JSONSerialization.data(withJSONObject: legacy)
+        defaults.set(data, forKey: "localagent.settings.v1")
+
+        let e2b = ModelCatalog.model(withID: "gemma-4-e2b")!
+        let qwen = ModelCatalog.model(withID: "qwen3-0.6b")!
+        let store = SettingsStore(defaults: defaults)
+        let migrated = store.settings(for: e2b)
+        XCTAssertEqual(migrated.contextTokens, 8_192)
+        XCTAssertEqual(migrated.backendPreference, .cpu)
+        XCTAssertFalse(migrated.speculativeDecodingEnabled)
+        XCTAssertFalse(migrated.thinkingEnabled)
+        XCTAssertEqual(migrated.thinkingBudget, 2048)
+        XCTAssertEqual(migrated.maxOutputTokens, 4096)
+        XCTAssertEqual(migrated.temperature, 0.4, accuracy: 0.0001)
+        XCTAssertEqual(migrated.topP, 0.9, accuracy: 0.0001)
+        XCTAssertEqual(migrated.topK, 30)
+        // Other models start from their own defaults.
+        XCTAssertEqual(store.settings(for: qwen).backendPreference, .auto)
+        XCTAssertEqual(store.settings(for: qwen).contextTokens, 8_192)
+        XCTAssertTrue(store.settings(for: qwen).thinkingEnabled)
     }
 
     @MainActor
@@ -263,8 +363,9 @@ final class StateTests: XCTestCase {
         XCTAssertTrue(e2b.supportsTools && e2b.supportsThinking)
         XCTAssertTrue(qwen.supportsTools && qwen.supportsThinking)
         XCTAssertGreaterThanOrEqual(e2b.maxContextTokens, 32_768)
-        let message = DeviceCapabilities.compatibility(for: e2b).message
-        XCTAssertFalse(message.isEmpty)
+        let compatibility = DeviceCapabilities.compatibility(for: e2b)
+        XCTAssertFalse(compatibility.message.isEmpty)
+        XCTAssertNotNil(compatibility.warning)
 
         let longContext = ModelCatalog.model(withID: "gemma-4-e2b-128k")!
         XCTAssertEqual(longContext.maxContextTokens, 131_072)
