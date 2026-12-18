@@ -24,6 +24,8 @@ struct RootView: View {
             ChatView()
                 .navigationDestination(for: AppRoute.self) { route in
                     switch route {
+                    case .chats:
+                        HistoryView()
                     case .models:
                         ModelsView()
                     case .settings:

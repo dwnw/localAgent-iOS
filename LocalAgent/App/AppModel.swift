@@ -12,6 +12,7 @@ struct AppAlert: Identifiable {
 }
 
 enum AppRoute: Hashable {
+    case chats
     case models
     case settings
 }
@@ -203,6 +204,12 @@ final class AppModel {
 
     // MARK: Navigation
 
+    func openChats() {
+        if route.last != .chats {
+            route.append(.chats)
+        }
+    }
+
     func openModels() {
         if route.last != .models {
             route.append(.models)
@@ -371,9 +378,11 @@ final class AppModel {
         }
         let existing = chatStore.currentChat
         if existing?.messages.isEmpty == true {
+            route = []
             return
         }
         chatStore.createNewChat()
+        route = []
         scheduleEngineReset()
     }
 
@@ -382,8 +391,12 @@ final class AppModel {
             alert = AppAlert(title: "Busy right now", message: "Stop the current response before switching chats.")
             return
         }
-        guard id != chatStore.currentChatID else { return }
+        guard id != chatStore.currentChatID else {
+            route = []
+            return
+        }
         chatStore.selectChat(id)
+        route = []
         scheduleEngineReset()
     }
 

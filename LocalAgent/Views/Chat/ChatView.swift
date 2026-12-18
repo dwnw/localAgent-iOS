@@ -11,9 +11,14 @@ private struct BottomAnchorKey: PreferenceKey {
 struct ChatView: View {
     @Environment(AppModel.self) private var app
 
+    private enum ChatSheet: String, Identifiable {
+        case modelPicker
+        case modelSettings
+        var id: String { rawValue }
+    }
+
     @State private var composerText = ""
-    @State private var showHistory = false
-    @State private var showModelPicker = false
+    @State private var activeSheet: ChatSheet?
     @State private var isNearBottom = true
     @State private var forceScroll = false
     @State private var userDragged = false
@@ -36,14 +41,16 @@ struct ChatView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer
         }
-        .fullScreenCover(isPresented: $showHistory) {
-            HistoryView()
-                .environment(app)
-        }
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $showModelPicker) {
-            ModelPickerSheet()
-                .environment(app)
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .modelPicker:
+                ModelPickerSheet()
+                    .environment(app)
+            case .modelSettings:
+                ModelSettingsView(model: app.selectedModel)
+                    .environment(app)
+            }
         }
         .onChange(of: app.chatStore.currentChatID) { _, _ in
             isNearBottom = true
@@ -85,18 +92,12 @@ struct ChatView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 4) {
-            TopBarIconButton(systemName: "line.3.horizontal", accessibilityLabel: "Menu and chat history") {
-                showHistory = true
-            }
-
-            Spacer(minLength: 4)
-
+        ZStack {
             Button {
                 if app.modelManager.downloadedModels.isEmpty {
                     app.openModels()
                 } else {
-                    showModelPicker = true
+                    activeSheet = .modelPicker
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -110,7 +111,7 @@ struct ChatView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Theme.label)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .minimumScaleFactor(0.8)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Theme.tertiaryLabel)
@@ -122,14 +123,32 @@ struct ChatView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Model: \(modelTitle). Tap to change.")
 
-            Spacer(minLength: 4)
+            HStack(spacing: 0) {
+                TopBarIconButton(systemName: "line.3.horizontal", accessibilityLabel: "Chats, models and settings") {
+                    app.openChats()
+                }
 
-            TopBarIconButton(
-                systemName: "square.and.pencil",
-                accessibilityLabel: "New chat",
-                isEnabled: !app.isBusy
-            ) {
-                app.newChat()
+                Spacer(minLength: 4)
+
+                Button {
+                    activeSheet = .modelSettings
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(Theme.label)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(app.selectedModel.shortName) settings")
+
+                TopBarIconButton(
+                    systemName: "square.and.pencil",
+                    accessibilityLabel: "New chat",
+                    isEnabled: !app.isBusy
+                ) {
+                    app.newChat()
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -144,7 +163,7 @@ struct ChatView: View {
                 .id(chat.id)
         } else {
             EmptyStateView(
-                onOpenModelPicker: { showModelPicker = true },
+                onOpenModelPicker: { activeSheet = .modelPicker },
                 onSuggestion: { prompt in submit(prompt, clearComposer: false) }
             )
         }

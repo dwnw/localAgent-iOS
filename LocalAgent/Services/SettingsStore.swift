@@ -256,6 +256,13 @@ final class SettingsStore {
         }
     }
 
+    /// 1.3 and earlier exposed separate 128K Gemma catalog entries. Their saved
+    /// IDs and per-model settings fold into the unified Gemma entries.
+    private static let legacyModelIDMap = [
+        "gemma-4-e2b-128k": "gemma-4-e2b",
+        "gemma-4-e4b-128k": "gemma-4-e4b"
+    ]
+
     private func apply(_ stored: StoredSettings) {
         selectedModelID = stored.selectedModelID
         autoLoadModel = stored.autoLoadModel
@@ -282,6 +289,18 @@ final class SettingsStore {
                 topK: stored.legacyTopK ?? 40
             )
             modelSettings = [stored.selectedModelID: migrated]
+        }
+
+        if let mappedID = Self.legacyModelIDMap[selectedModelID] {
+            selectedModelID = mappedID
+        }
+        for (oldID, newID) in Self.legacyModelIDMap {
+            if let oldSettings = modelSettings[oldID] {
+                if modelSettings[newID] == nil {
+                    modelSettings[newID] = oldSettings
+                }
+                modelSettings.removeValue(forKey: oldID)
+            }
         }
     }
 

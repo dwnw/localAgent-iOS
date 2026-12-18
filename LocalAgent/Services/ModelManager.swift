@@ -101,8 +101,48 @@ final class ModelManager {
 
     init() {
         ModelStorage.prepare()
+        migrateLegacyDownloads()
         loadImportedModels()
         configureSession()
+    }
+
+    /// 1.3 and earlier shipped separate "128K" Gemma entries and 32K standard
+    /// bundles. 1.4 uses one 128K-capable Gemma bundle per size, so move a
+    /// previously downloaded GPU bundle into the unified slot and remove the
+    /// obsolete standard bundles.
+    private func migrateLegacyDownloads() {
+        let fm = FileManager.default
+        let legacyGPU: [(oldID: String, oldFile: String, newID: String, newFile: String)] = [
+            ("gemma-4-e2b-128k", "gemma-4-E2B-it-gpu.litertlm", "gemma-4-e2b", "gemma-4-E2B-it-gpu.litertlm"),
+            ("gemma-4-e4b-128k", "gemma-4-E4B-it-gpu.litertlm", "gemma-4-e4b", "gemma-4-E4B-it-gpu.litertlm")
+        ]
+        for item in legacyGPU {
+            let oldDirectory = ModelStorage.catalogDirectory(for: item.oldID)
+            let oldURL = oldDirectory.appendingPathComponent(item.oldFile)
+            let newURL = ModelStorage.catalogFileURL(modelID: item.newID, fileName: item.newFile)
+            if fm.fileExists(atPath: oldURL.path), !fm.fileExists(atPath: newURL.path) {
+                do {
+                    try fm.createDirectory(at: newURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try fm.moveItem(at: oldURL, to: newURL)
+                } catch {
+                    // Leave the old file in place if the move fails; the user can redownload.
+                }
+            }
+            if fm.fileExists(atPath: oldDirectory.path) {
+                try? fm.removeItem(at: oldDirectory)
+            }
+        }
+
+        let legacyStandard: [(id: String, file: String)] = [
+            ("gemma-4-e2b", "gemma-4-E2B-it.litertlm"),
+            ("gemma-4-e4b", "gemma-4-E4B-it.litertlm")
+        ]
+        for item in legacyStandard {
+            let url = ModelStorage.catalogFileURL(modelID: item.id, fileName: item.file)
+            if fm.fileExists(atPath: url.path) {
+                try? fm.removeItem(at: url)
+            }
+        }
     }
 
     private func configureSession() {

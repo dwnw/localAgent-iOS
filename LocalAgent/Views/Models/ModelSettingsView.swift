@@ -10,6 +10,7 @@ struct ModelSettingsView: View {
     let model: LocalModel
 
     @State private var showAdvanced = false
+    @State private var isDraggingContext = false
 
     private var runtime: PerModelSettings {
         app.settings.settings(for: model)
@@ -17,10 +18,6 @@ struct ModelSettingsView: View {
 
     private var compatibility: ModelCompatibility {
         DeviceCapabilities.compatibility(for: model)
-    }
-
-    private var contextOptions: [Int] {
-        app.contextOptions(for: model)
     }
 
     private var supportsThinking: Bool {
@@ -34,20 +31,109 @@ struct ModelSettingsView: View {
         model.repo.isEmpty ? nil : URL(string: "https://huggingface.co/\(model.repo)")
     }
 
-    private var contextSelection: Binding<Int> {
+    // MARK: Context slider
+
+    private var contextUpperBound: Int {
+        if app.engine.readyModelID == model.id,
+           let caps = app.engine.capabilities,
+           caps.maxContextTokens > 0 {
+            return max(1024, caps.maxContextTokens)
+        }
+        return max(1024, model.maxContextTokens)
+    }
+
+    /// Highest 1K-aligned context size supported by the bundle.
+    private var contextSliderMax: Int {
+        let upper = contextUpperBound
+        let aligned = (upper / 1024) * 1024
+        return max(1024, aligned)
+    }
+
+    private var isContextAdjustable: Bool {
+        if app.engine.readyModelID == model.id,
+           let caps = app.engine.capabilities,
+           !caps.isDynamicContext,
+           caps.maxContextTokens > 0 {
+            return false
+        }
+        return contextSliderMax > 1024
+    }
+
+    private var contextSliderBinding: Binding<Double> {
         Binding(
             get: {
-                let options = contextOptions
-                let current = runtime.contextTokens
-                if options.contains(current) { return current }
-                return options.last(where: { $0 <= current }) ?? options.first ?? current
+                Double(min(max(runtime.contextTokens, 1024), contextSliderMax))
             },
             set: { newValue in
-                app.settings.updateSettings(for: model) { $0.contextTokens = newValue }
-                reloadIfSelected()
+                let stepped = Int((newValue / 1024).rounded()) * 1024
+                let tokens = min(contextSliderMax, max(1024, stepped))
+                app.settings.updateSettings(for: model) { $0.contextTokens = tokens }
+                if !isDraggingContext {
+                    reloadIfSelected()
+                }
             }
         )
     }
+
+    private func contextShortLabel(_ tokens: Int) -> String {
+        if tokens >= 1024, tokens % 1024 == 0 {
+            return "\(tokens / 1024)K"
+        }
+        return "\(tokens.formatted())"
+    }
+
+    private func contextValueLabel(_ tokens: Int) -> String {
+        if tokens >= 1024, tokens % 1024 == 0 {
+            return "\(tokens / 1024)K tokens"
+        }
+        return "\(tokens.formatted()) tokens"
+    }
+
+    @ViewBuilder private var contextControl: some View {
+        if isContextAdjustable {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Context window")
+                    Spacer()
+                    Text(contextValueLabel(runtime.contextTokens))
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(Theme.secondaryLabel)
+                }
+                Slider(
+                    value: contextSliderBinding,
+                    in: 1024...Double(max(1024, contextSliderMax)),
+                    step: 1024,
+                    onEditingChanged: { editing in
+                        isDraggingContext = editing
+                        if !editing {
+                            reloadIfSelected()
+                        }
+                    }
+                )
+                .tint(Theme.accent)
+
+                HStack {
+                    Text("1K")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Theme.tertiaryLabel)
+                    Spacer()
+                    Text("\(contextShortLabel(contextSliderMax)) max")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Theme.tertiaryLabel)
+                }
+            }
+        } else {
+            HStack {
+                Text("Context window")
+                Spacer()
+                Text("\(contextValueLabel(contextSliderMax)) (fixed)")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(Theme.secondaryLabel)
+            }
+        }
+    }
+
+    // MARK: Other bindings
 
     private var topKBinding: Binding<Double> {
         Binding(
@@ -85,7 +171,7 @@ struct ModelSettingsView: View {
                             Text(model.name)
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(Theme.label)
-                            Text("\(model.sizeLabel) · \(model.contextLabel) max context")
+                            Text("\(model.sizeLabel) · up to \(contextShortLabel(model.maxContextTokens)) context")
                                 .font(.footnote)
                                 .foregroundStyle(Theme.secondaryLabel)
                         }
@@ -138,6 +224,8 @@ struct ModelSettingsView: View {
                 }
 
                 Section {
+                    contextControl
+
                     Picker("Compute backend", selection: binding(\.backendPreference)) {
                         ForEach(BackendPreference.allCases) { preference in
                             Text(preference.title).tag(preference)
@@ -147,12 +235,6 @@ struct ModelSettingsView: View {
                         reloadIfSelected()
                     }
 
-                    Picker("Context window", selection: contextSelection) {
-                        ForEach(contextOptions, id: \.self) { tokens in
-                            Text("\(ModelFormat.context(tokens)) tokens\(tokens == model.maxContextTokens ? " (max)" : "")").tag(tokens)
-                        }
-                    }
-
                     Toggle("MTP speed boost", isOn: binding(\.speculativeDecodingEnabled))
                         .onChange(of: runtime.speculativeDecodingEnabled) { _, _ in
                             reloadIfSelected()
@@ -160,7 +242,20 @@ struct ModelSettingsView: View {
                 } header: {
                     Text("Runtime")
                 } footer: {
-                    Text("Saved only for \(model.name). Changing the backend, context window or MTP setting reloads this model immediately if it is the active one.\(model.isGPUOnly ? " This 128K edition is GPU-only and needs a physical device with Metal." : "")\(DeviceCapabilities.isSimulator ? " The Simulator always runs on CPU." : "")")
+                    VStack(alignment: .leading, spacing: 6) {
+                        if isContextAdjustable {
+                            Text("Drag the context slider to any size from 1K to \(contextShortLabel(contextSliderMax)) tokens in 1K steps. It reloads \(model.name) when you let go if it is active.")
+                        } else {
+                            Text("This bundle has a fixed \(contextValueLabel(contextSliderMax)) context window.")
+                        }
+                        Text("Backend and MTP changes reload \(model.name) immediately if it is active. Everything on this screen is saved only for this model.")
+                        if model.isGPUOnly {
+                            Text("This Gemma bundle is GPU-only and needs a physical iPhone or iPad with Metal.")
+                        }
+                        if DeviceCapabilities.isSimulator {
+                            Text("The Simulator always runs on CPU.")
+                        }
+                    }
                 }
 
                 Section {

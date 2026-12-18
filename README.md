@@ -8,39 +8,39 @@ No account, no API proxy, no cloud inference. Only search queries and page reque
 
 ## What it does
 
-- **Local models, downloaded in-app** — Gemma 4 E2B, Gemma 4 E4B, Qwen3 0.6B and Qwen3 1.7B as public, ungated `.litertlm` bundles from `litert-community` on Hugging Face — plus GPU editions of Gemma 4 E2B and E4B with a 128K context window. You can also import any compatible `.litertlm` file from Files.
+- **Local models, downloaded in-app** — one entry each for Gemma 4 E2B, Gemma 4 E4B, Qwen3 0.6B and Qwen3 1.7B as public, ungated `.litertlm` bundles from `litert-community` on Hugging Face. Gemma 4 uses the GPU-optimised bundles so a single download supports every context size from 1K to 128K. You can also import any compatible `.litertlm` file from Files.
 - **Real agent tools** — `web_search`, `fetch_url` and `current_datetime` are native LiteRT-LM tools. The model decides when to call them; LocalAgent executes them, streams the activity to the UI, and feeds results back to the model in a loop.
 - **Web search out of the box** — keyless DuckDuckGo HTML search by default, plus optional Brave Search and Tavily API providers in Settings.
 - **Readable page fetch** — downloads public pages, strips scripts/styles/navigation, extracts the main article text, and blocks localhost/private-network URLs.
 - **Long context** — context window picker up to the bundle maximum. Standard Gemma 4 and Qwen3 mobile bundles support 32K tokens; the dedicated **Gemma 4 128K GPU editions** advertise up to 128K tokens and unlock 64K/128K choices when the runtime reports that limit. Start modest and raise it as needed. A live token meter shows how much of the KV cache is used.
 - **Context compaction** — when a chat starts filling the window, LocalAgent can condense earlier turns into a structured memory note (chunked, with map-reduce merging) and continue in the same chat. The full transcript stays visible; the native context is rebuilt from the memory note.
 - **Thinking mode** — exposes Gemma 4 / Qwen3 reasoning as a quiet, collapsible "Thought process" row above the answer, with a configurable thinking budget.
-- **Chat-first, no bottom tab bar** — the chat is the root screen. A menu button in the top bar opens a **full-screen Chats page** with New chat, Models, Settings and your conversation history (never a small popup). Models and Settings are pushed on the navigation stack with a normal back button.
+- **Chat-first, no bottom tab bar** — the chat is the root screen. The top bar is simply: menu · model selector · settings gear · new chat. The menu pushes the **Chats page from the right** like a normal navigation screen (with a back button, never a bottom-up popup or sheet) containing New chat, Models, Settings, and conversation history. Models and Settings are pushed the same way.
 - **Minimal, native chat UI** — centered model switcher in the top bar, flat message stream with Markdown, subtle indigo user bubbles, collapsible tool steps and sources, follow-tail scrolling with a jump-to-latest button, and a compact composer. Sending dismisses the keyboard. Failed or interrupted responses get a **Try again** button, and the waiting indicator says **Loading model…** while weights are warming up. Token streams are coalesced to ~20 UI updates per second so long answers stay smooth.
 - **Chat history** — every cold launch opens a fresh chat, and the untouched draft is never saved into history. Previous conversations live in the full-screen Chats page, with auto-titles, swipe-to-delete, a checkmark on the open chat, and safeguards while a response is running.
-- **Per-model settings** — every model has its own context window, compute backend, MTP toggle, thinking mode, thinking budget, max response length, temperature, top P and top K. Tap a model row or its gear in Models to edit that model only; resetting or deleting one model never touches another. Global Settings only holds Agent (web search / system prompt), General (auto-load, theme, haptics), Data and About.
+- **Per-model settings** — the **gear next to New chat** opens settings for the current model directly; tapping a model row or its gear in Models opens the same page for that model. Each model has its own context window (a slider with **every 1K step from 1K up to its maximum**, e.g. 1K–128K for Gemma 4), compute backend, MTP toggle, thinking mode, thinking budget, max response length, temperature, top P and top K. Resetting or deleting one model never touches another. Global Settings only holds Agent (web search / system prompt), General (auto-load, theme, haptics), Data and About.
 - **Your device, your call** — LocalAgent never blocks a model because of RAM heuristics. Low-memory or GPU-only bundles show a clear advisory, but you can still download and try any model. Each model links to its Hugging Face page, and any `.litertlm` file downloaded from Hugging Face can be imported from Files. The runtime picks GPU (Metal) with automatic CPU fallback, optionally uses MTP when supported, and unloads on memory pressure when idle.
 
 ## Models
 
-| Model | Size | Context | Min RAM | Notes |
+| Model | Size | Context | Suggested RAM | Notes |
 | --- | --- | --- | --- | --- |
-| Gemma 4 E2B | 2.48 GB | 32K | 6 GB | Recommended. Best balance of agent quality and speed. CPU or GPU. |
-| Gemma 4 E4B | 3.49 GB | 32K | 8 GB | Better reasoning; best on 12 GB devices. CPU or GPU. |
-| Gemma 4 E2B 128K | 2.39 GB | 128K | 8 GB | GPU-only export with the full 128K window. Best on 12 GB+ devices. |
-| Gemma 4 E4B 128K | 3.36 GB | 128K | 12 GB | GPU-only, larger model and 128K window. Best on 16 GB devices. |
-| Qwen3 0.6B | 0.34 GB | 32K | 4 GB | Tiny and quick. Less reliable at multi-step research. |
-| Qwen3 1.7B | 0.98 GB | 32K | 6 GB | Compact thinking model from a different family. |
+| Gemma 4 E2B | 2.39 GB | 1K–128K | 6 GB+ | Recommended. Best balance of agent quality, speed and memory. GPU-only bundle. |
+| Gemma 4 E4B | 3.36 GB | 1K–128K | 8 GB+ (12 GB+ ideal) | Stronger reasoning and tool use. GPU-only bundle. |
+| Qwen3 0.6B | 0.34 GB | 1K–32K | 4 GB+ | Tiny and quick; runs on CPU or GPU. |
+| Qwen3 1.7B | 0.98 GB | 1K–32K | 6 GB+ | Compact thinking model; runs on CPU or GPU. |
 
-All six are Apache-2.0 licensed and public. They expose tool calling, thinking and tool schemas in their LiteRT-LM exports. The actual maximum context is read from the bundle metadata at load time (`ModelInfo.maxContextTokens()`), and LocalAgent's picker is built from that value, so imported or future bundles with different limits are handled automatically.
+All four are Apache-2.0 licensed and public. They expose tool calling, thinking and tool schemas in their LiteRT-LM exports. The actual maximum context is read from the bundle metadata at load time (`ModelInfo.maxContextTokens()`), and the context slider is built from that value, so imported or future bundles with different limits are handled automatically.
 
-The standard Gemma 4 and Qwen3 **mobile** bundles are limited to 32K tokens by the published LiteRT-LM exports even though the base Gemma 4 architecture supports 128K. The **128K GPU editions** are the `*-gpu.litertlm` exports from the same `litert-community` repositories: they run on LiteRT-LM's GPU engine (the official prebuilt `CLiteRTLM.xcframework` includes that executor) and advertise up to 128K tokens. They have no CPU fallback, so LocalAgent:
-- labels them "GPU only" and shows an advisory on the CPU-only Simulator — downloads are never blocked,
+There used to be separate "128K" catalogue entries for Gemma 4; 1.4 folds them into the single E2B/E4B entries. A previously downloaded 128K GPU bundle is moved into the unified slot automatically, and its settings are migrated.
+
+The **Gemma 4 entries use the GPU-optimised `*-gpu.litertlm` exports**: they run on LiteRT-LM's GPU engine (the official prebuilt `CLiteRTLM.xcframework` includes that executor) and support up to 128K tokens. They have no CPU fallback, so LocalAgent:
+- labels them "GPU only" and shows an advisory on the CPU-only Simulator, while still allowing download,
 - gives a clear error if Compute backend is set to CPU,
 - skips CPU fallback when loading them on a device,
-- still defaults them to a modest context (8K–16K) so first load is safe; raise that model's context window in its own settings when you need more.
+- defaults them to a modest context (E2B 16K, E4B 8K) so first load is safe; the context slider in the model's settings can then pick any size in 1K steps up to the runtime maximum.
 
-The 128K GPU artisan editions are newer than the standard bundles and depend on the device's Metal runtime. If one fails to initialize on a particular device or iOS beta, use the standard 32K edition.
+The Qwen3 bundles can run on CPU or GPU and default to 8K, adjustable from 1K to their maximum.
 
 Even at 32K, a conversation can outlive the window after several web-research turns. LocalAgent's compaction lets chats continue indefinitely by condensing older turns into memory.
 
@@ -83,8 +83,8 @@ The IPA is unsigned, so install it with a sideloading tool such as AltStore, Sid
 
 ## Using LocalAgent
 
-1. Open the **menu** (top-left) → **Models** and download a model. Gemma 4 E2B is the default recommendation. Pick a **128K** GPU edition on a physical device if you want the largest window. You can also import any `.litertlm` file downloaded from Hugging Face via **Import from Files**. Each model row links to its model settings and Hugging Face page.
-2. Tap a model row or its **gear** to change settings for that model only: context window, backend, MTP, thinking, response length and sampling. Changes apply on its next turn or reload it if it is active.
+1. Tap the **menu** (top-left) → **Models** and download a model. Gemma 4 E2B is the default recommendation. You can also import any `.litertlm` file downloaded from Hugging Face via **Import from Files**. Each model row links to its settings page and Hugging Face page.
+2. Tap the **gear next to New chat** to open settings for the current model, or tap a model row / its gear in Models. Drag the context slider to any size in 1K steps up to 128K for Gemma 4, and change backend, MTP, thinking, response length and sampling for that model only. Model reloads when you let go of the context slider (or change backend/MTP) if it is active.
 3. Return to **Chat** (back button). The selected model loads automatically on the first message (or tap **Load**).
 4. Ask something that needs live information. The model calls `web_search`, optionally `fetch_url`, and then streams a cited answer. Tap any compact tool step to see exactly what it searched and read.
 5. Watch the context indicator above the composer. At 50% a **Compact** button appears; you can also compact from a context-full notice. Compaction summarizes older turns into memory, keeps the transcript visible, and lets the chat continue.

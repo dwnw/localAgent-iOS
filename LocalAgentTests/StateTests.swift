@@ -275,6 +275,42 @@ final class StateTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacy128KModelIDFoldsIntoUnifiedGemmaEntry() throws {
+        let suiteName = "LocalAgentTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let legacy: [String: Any] = [
+            "selectedModelID": "gemma-4-e2b-128k",
+            "autoLoadModel": true,
+            "backendPreference": "auto",
+            "contextTokens": 65_536,
+            "speculativeDecodingEnabled": true,
+            "agentModeEnabled": true,
+            "thinkingEnabled": true,
+            "thinkingBudget": 2048,
+            "maxOutputTokens": 2048,
+            "temperature": 0.7,
+            "topP": 0.95,
+            "topK": 40,
+            "searchProvider": "duckDuckGo",
+            "braveAPIKey": "",
+            "tavilyAPIKey": "",
+            "customSystemPrompt": "",
+            "appearance": "system",
+            "hapticsEnabled": true
+        ]
+        defaults.set(try JSONSerialization.data(withJSONObject: legacy), forKey: "localagent.settings.v1")
+
+        let e2b = ModelCatalog.model(withID: "gemma-4-e2b")!
+        let store = SettingsStore(defaults: defaults)
+        XCTAssertEqual(store.selectedModelID, "gemma-4-e2b")
+        XCTAssertEqual(store.settings(for: e2b).contextTokens, 65_536)
+        XCTAssertEqual(store.settings(for: e2b).thinkingBudget, 2048)
+        XCTAssertNil(store.modelSettings["gemma-4-e2b-128k"])
+    }
+
+    @MainActor
     func testComposedSystemPrompt() {
         let defaults = UserDefaults(suiteName: "LocalAgentTests-\(UUID().uuidString)")!
         let settings = SettingsStore(defaults: defaults)
@@ -362,18 +398,26 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(qwen.family, .qwen)
         XCTAssertTrue(e2b.supportsTools && e2b.supportsThinking)
         XCTAssertTrue(qwen.supportsTools && qwen.supportsThinking)
-        XCTAssertGreaterThanOrEqual(e2b.maxContextTokens, 32_768)
+        // One Gemma 4 E2B entry now covers every context size from 1K to 128K.
+        XCTAssertEqual(e2b.maxContextTokens, 131_072)
+        XCTAssertTrue(e2b.isGPUOnly)
+        XCTAssertTrue(e2b.fileName.contains("-gpu"))
+        let e4b = ModelCatalog.model(withID: "gemma-4-e4b")!
+        XCTAssertEqual(e4b.maxContextTokens, 131_072)
+        XCTAssertTrue(e4b.isGPUOnly)
+        XCTAssertNil(ModelCatalog.model(withID: "gemma-4-e2b-128k"))
+        XCTAssertNil(ModelCatalog.model(withID: "gemma-4-e4b-128k"))
+
         let compatibility = DeviceCapabilities.compatibility(for: e2b)
         XCTAssertFalse(compatibility.message.isEmpty)
+        // The Simulator can still download a GPU-only model; it only shows an advisory.
         XCTAssertNotNil(compatibility.warning)
+        XCTAssertTrue(compatibility.warning?.contains("GPU-only") ?? false)
 
-        let longContext = ModelCatalog.model(withID: "gemma-4-e2b-128k")!
-        XCTAssertEqual(longContext.maxContextTokens, 131_072)
-        XCTAssertTrue(longContext.isGPUOnly)
-        XCTAssertEqual(ModelCatalog.model(withID: "gemma-4-e4b-128k")?.maxContextTokens, 131_072)
         let ids = ModelCatalog.builtIn.map { $0.id }
         XCTAssertEqual(Set(ids).count, ids.count)
-        XCTAssertEqual(ModelCatalog.builtIn.count, 6)
+        XCTAssertEqual(ModelCatalog.builtIn.count, 4)
+        XCTAssertEqual(ids, ["gemma-4-e2b", "gemma-4-e4b", "qwen3-0.6b", "qwen3-1.7b"])
         for model in ModelCatalog.builtIn {
             XCTAssertNotNil(model.downloadURL)
             XCTAssertGreaterThan(model.sizeBytes, 100_000_000)
