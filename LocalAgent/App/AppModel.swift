@@ -1,0 +1,919 @@
+import Foundation
+import Observation
+import UIKit
+
+// MARK: - Supporting types
+
+struct AppAlert: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    var showsModelsButton: Bool = false
+}
+
+enum AppTab: Hashable {
+    case chat
+    case models
+    case settings
+}
+
+enum CompactionError: LocalizedError {
+    case emptySummary
+
+    var errorDescription: String? {
+        switch self {
+        case .emptySummary:
+            return "The model returned an empty memory note."
+        }
+    }
+}
+
+struct CompactionLimits {
+    let chunkChars: Int
+    let summaryChars: Int
+    let maxOutputTokens: Int
+    let wordBudget: Int
+
+    init(contextLimit: Int) {
+        if contextLimit >= 16_384 {
+            chunkChars = 12_000
+            summaryChars = 6_000
+            wordBudget = 350
+            maxOutputTokens = 900
+        } else if contextLimit >= 8_192 {
+            chunkChars = 8_000
+            summaryChars = 4_000
+            wordBudget = 260
+            maxOutputTokens = 800
+        } else {
+            chunkChars = 4_500
+            summaryChars = 2_400
+            wordBudget = 180
+            maxOutputTokens = 700
+        }
+    }
+}
+
+enum Haptics {
+    static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        let generator = UIImpactFeedbackGenerator(style: style)
+        generator.impactOccurred()
+    }
+
+    static func notify(_ type: UINotificationFeedbackGenerator.FeedbackType) {
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(type)
+    }
+}
+
+// MARK: - App model
+
+@MainActor
+@Observable
+final class AppModel {
+    // MARK: Global UI state
+    var selectedTab: AppTab = .chat
+    var alert: AppAlert?
+    var isGenerating: Bool = false
+    var isCompacting: Bool = false
+    var isStopping: Bool = false
+    var compactionStatus: String?
+    var isTestingSearch: Bool = false
+    var scrollTick: Int = 0
+
+    // MARK: Services
+    let settings = SettingsStore()
+    let modelManager = ModelManager()
+    let engine = LLMEngine()
+    let chatStore = ChatStore()
+
+    @ObservationIgnored private var generationTask: Task<Void, Never>?
+    @ObservationIgnored private var compactionTask: Task<Void, Never>?
+    @ObservationIgnored private var hasBootstrapped = false
+
+    init() {
+        normalizeModelSelection()
+    }
+
+    // MARK: Computed state
+
+    var allModels: [LocalModel] {
+        ModelCatalog.builtIn + modelManager.importedModels
+    }
+
+    var selectedModel: LocalModel {
+        if let match = allModels.first(where: { $0.id == settings.selectedModelID }) {
+            return match
+        }
+        return ModelCatalog.builtIn[0]
+    }
+
+    var currentChat: ChatSession? {
+        chatStore.currentChat
+    }
+
+    var chatsSorted: [ChatSession] {
+        chatStore.sortedChats
+    }
+
+    var isBusy: Bool {
+        isGenerating || isCompacting
+    }
+
+    var isSelectedModelReady: Bool {
+        engine.readyModelID == selectedModel.id
+    }
+
+    /// The context window currently in effect for the selected model.
+    var contextLimit: Int {
+        if engine.readyModelID == selectedModel.id, engine.contextLimit > 0 {
+            return engine.contextLimit
+        }
+        return max(1024, min(settings.contextTokens, selectedModel.maxContextTokens))
+    }
+
+    var contextOptions: [Int] {
+        let model = selectedModel
+        if engine.readyModelID == model.id, let caps = engine.capabilities {
+            if !caps.isDynamicContext, caps.maxContextTokens > 0 {
+                return [caps.maxContextTokens]
+            }
+            let maxContext = caps.maxContextTokens > 0 ? caps.maxContextTokens : model.maxContextTokens
+            return Self.contextChoices(upTo: maxContext)
+        }
+        return Self.contextChoices(upTo: model.maxContextTokens)
+    }
+
+    var effectiveContextSelection: Int {
+        let options = contextOptions
+        if options.contains(settings.contextTokens) { return settings.contextTokens }
+        if let largestNotOver = options.last(where: { $0 <= settings.contextTokens }) {
+            return largestNotOver
+        }
+        return options.first ?? settings.contextTokens
+    }
+
+    var currentContextTokens: Int {
+        guard let chat = chatStore.currentChat, chat.lastModelID == selectedModel.id else { return 0 }
+        return min(chat.contextTokens, contextLimit)
+    }
+
+    var contextFraction: Double {
+        let limit = max(1, contextLimit)
+        return min(1, max(0, Double(currentContextTokens) / Double(limit)))
+    }
+
+    var canCompactCurrentChat: Bool {
+        guard let chat = chatStore.currentChat else { return false }
+        return chat.messages.contains {
+            ($0.role == .user || $0.role == .assistant) && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    var headerStatus: String {
+        let model = selectedModel
+        switch engine.loadState {
+        case .loading(let id) where id == model.id:
+            return "Warming up \(model.shortName)…"
+        case .ready(let id) where id == model.id:
+            return "\(model.shortName) · \(ModelFormat.context(engine.contextLimit)) context"
+        case .failed:
+            return "Model error · tap to fix"
+        default:
+            if modelManager.isDownloaded(model) {
+                return "\(model.shortName) · ready to load"
+            }
+            return "No model installed"
+        }
+    }
+
+    var selectedBackendLabel: String {
+        if engine.readyModelID == selectedModel.id {
+            return engine.backendIsGPU ? "Metal GPU" : "CPU"
+        }
+        if DeviceCapabilities.isSimulator { return "CPU · Simulator" }
+        switch settings.backendPreference {
+        case .auto, .gpu: return "Metal GPU"
+        case .cpu: return "CPU"
+        }
+    }
+
+    static func contextChoices(upTo maxContext: Int) -> [Int] {
+        let candidates = [2048, 4096, 8192, 16384, 32768, 65536, 131072].filter { $0 <= maxContext }
+        if candidates.isEmpty {
+            return [max(1024, maxContext)]
+        }
+        return candidates
+    }
+
+    // MARK: Launch & model selection
+
+    func bootstrap() async {
+        guard !hasBootstrapped else { return }
+        hasBootstrapped = true
+        normalizeModelSelection()
+        guard settings.autoLoadModel else { return }
+        let model = selectedModel
+        guard modelManager.isDownloaded(model) else { return }
+        guard DeviceCapabilities.compatibility(for: model).isSupported else { return }
+        await loadSelectedModel()
+    }
+
+    private func normalizeModelSelection() {
+        if !allModels.contains(where: { $0.id == settings.selectedModelID }) {
+            let fallback = modelManager.downloadedModels.first(where: { DeviceCapabilities.compatibility(for: $0).isSupported }) ?? ModelCatalog.builtIn[0]
+            settings.selectedModelID = fallback.id
+        }
+        let model = selectedModel
+        if settings.contextTokens > model.maxContextTokens || settings.contextTokens < 1024 {
+            settings.contextTokens = min(model.defaultContextTokens, model.maxContextTokens)
+        }
+    }
+
+    func selectModel(_ model: LocalModel) {
+        guard !isBusy else {
+            alert = AppAlert(title: "Busy right now", message: "Stop the current response or compaction before switching models.")
+            return
+        }
+        let compatibility = DeviceCapabilities.compatibility(for: model)
+        guard compatibility.isSupported else {
+            alert = AppAlert(title: "Not enough memory", message: compatibility.message)
+            return
+        }
+        let changed = settings.selectedModelID != model.id
+        settings.selectedModelID = model.id
+        if settings.contextTokens > model.maxContextTokens || settings.contextTokens < 1024 {
+            settings.contextTokens = min(model.defaultContextTokens, model.maxContextTokens)
+        }
+        if modelManager.isDownloaded(model) {
+            Task { @MainActor [weak self] in await self?.loadSelectedModel() }
+        } else if changed {
+            Task { @MainActor [weak self] in await self?.engine.unload() }
+        }
+    }
+
+    func loadSelectedModel() async {
+        guard !isBusy else { return }
+        await normalizeSelectionForLoadedImportsIfNeeded()
+        let model = selectedModel
+        guard let fileURL = modelManager.downloadedFileURL(for: model) else {
+            alert = AppAlert(
+                title: "Model not downloaded",
+                message: "Download \(model.name) first. It is a one-time download; after that the model runs entirely on-device.",
+                showsModelsButton: true
+            )
+            return
+        }
+        let compatibility = DeviceCapabilities.compatibility(for: model)
+        guard compatibility.isSupported else {
+            alert = AppAlert(title: "Not enough memory", message: compatibility.message)
+            return
+        }
+        await engine.load(model: model, fileURL: fileURL, settings: settings)
+        if engine.readyModelID == model.id, engine.contextLimit > 0, settings.contextTokens != engine.contextLimit {
+            settings.contextTokens = engine.contextLimit
+        }
+        if engine.readyModelID == model.id, let chat = chatStore.currentChat, chat.lastModelID == model.id, chat.contextTokens > engine.contextLimit {
+            chatStore.mutateChat(chat.id) { $0.contextTokens = 0 }
+        }
+    }
+
+    private func normalizeSelectionForLoadedImportsIfNeeded() async {
+        if !allModels.contains(where: { $0.id == settings.selectedModelID }) {
+            normalizeModelSelection()
+        }
+    }
+
+    func reloadActiveModelIfNeeded() {
+        guard !isBusy else { return }
+        guard modelManager.isDownloaded(selectedModel) else { return }
+        let isActiveOrAttempted = engine.readyModelID == selectedModel.id
+            || engine.isLoading
+            || engine.errorMessage != nil
+        guard isActiveOrAttempted else { return }
+        Task { @MainActor [weak self] in await self?.loadSelectedModel() }
+    }
+
+    func setContextTokens(_ tokens: Int) {
+        guard tokens != settings.contextTokens else { return }
+        settings.contextTokens = tokens
+        reloadActiveModelIfNeeded()
+    }
+
+    func unloadActiveModel() async {
+        guard !isBusy else {
+            alert = AppAlert(title: "Busy right now", message: "Stop the current response or compaction before unloading the model.")
+            return
+        }
+        await engine.unload()
+    }
+
+    func deleteModel(_ model: LocalModel) async {
+        guard !isBusy else {
+            alert = AppAlert(title: "Busy right now", message: "Stop the current response or compaction before deleting a model.")
+            return
+        }
+        for chat in chatStore.chats where chat.lastModelID == model.id {
+            chatStore.mutateChat(chat.id) { session in
+                session.lastModelID = nil
+                session.contextTokens = 0
+            }
+        }
+        if engine.readyModelID == model.id || engine.loadState == .loading(model.id) {
+            await engine.unload()
+        }
+        modelManager.deleteModel(model)
+        if settings.selectedModelID == model.id {
+            let fallback = ModelCatalog.builtIn.first {
+                modelManager.isDownloaded($0) && DeviceCapabilities.compatibility(for: $0).isSupported
+            } ?? ModelCatalog.builtIn[0]
+            settings.selectedModelID = fallback.id
+            if settings.contextTokens > fallback.maxContextTokens {
+                settings.contextTokens = fallback.defaultContextTokens
+            }
+            if modelManager.isDownloaded(fallback) {
+                await loadSelectedModel()
+            }
+        }
+        chatStore.saveNow()
+    }
+
+    func importModel(from url: URL) async {
+        guard !isBusy else {
+            alert = AppAlert(title: "Busy right now", message: "Stop the current response before importing a model.")
+            return
+        }
+        do {
+            let model = try await modelManager.importModel(from: url)
+            alert = AppAlert(
+                title: "Model imported",
+                message: "\(model.name) is ready. Tap “Use model” to load it on-device with \(ModelFormat.context(model.maxContextTokens)) context."
+            )
+        } catch {
+            alert = AppAlert(title: "Import failed", message: error.localizedDescription)
+        }
+    }
+
+    // MARK: Chats
+
+    func newChat() {
+        guard !isBusy else {
+            alert = AppAlert(title: "Busy right now", message: "Stop the current response before starting a new chat.")
+            return
+        }
+        let existing = chatStore.currentChat
+        if existing?.messages.isEmpty == true {
+            selectedTab = .chat
+            return
+        }
+        chatStore.createNewChat()
+        selectedTab = .chat
+        Task { @MainActor [weak self] in await self?.engine.resetConversation() }
+    }
+
+    func selectChat(_ id: UUID) {
+        guard !isBusy else {
+            alert = AppAlert(title: "Busy right now", message: "Stop the current response before switching chats.")
+            return
+        }
+        guard id != chatStore.currentChatID else {
+            selectedTab = .chat
+            return
+        }
+        chatStore.selectChat(id)
+        selectedTab = .chat
+        Task { @MainActor [weak self] in await self?.engine.resetConversation() }
+    }
+
+    func deleteChat(_ id: UUID) {
+        guard !isBusy else {
+            alert = AppAlert(title: "Busy right now", message: "Stop the current response before deleting a chat.")
+            return
+        }
+        let wasCurrent = chatStore.currentChatID == id
+        chatStore.deleteChat(id)
+        if wasCurrent {
+            Task { @MainActor [weak self] in await self?.engine.resetConversation() }
+        }
+    }
+
+    func clearAllChats() {
+        guard !isBusy else {
+            alert = AppAlert(title: "Busy right now", message: "Stop the current response before clearing chats.")
+            return
+        }
+        chatStore.deleteAllChats()
+        Task { @MainActor [weak self] in await self?.engine.resetConversation() }
+    }
+
+    func persistNow() {
+        chatStore.saveNow()
+    }
+
+    // MARK: Sending a message
+
+    @discardableResult
+    func sendMessage(_ raw: String) -> Bool {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isGenerating, !isCompacting else { return false }
+
+        let model = selectedModel
+        guard modelManager.isDownloaded(model) else {
+            alert = AppAlert(
+                title: "No model installed",
+                message: "Download \(model.name) in the Models tab to start. It is a one-time download; after that, everything runs on-device.",
+                showsModelsButton: true
+            )
+            return false
+        }
+        let compatibility = DeviceCapabilities.compatibility(for: model)
+        guard compatibility.isSupported else {
+            alert = AppAlert(title: "Not enough memory", message: compatibility.message, showsModelsButton: true)
+            return false
+        }
+
+        if chatStore.currentChat == nil {
+            chatStore.createNewChat()
+        }
+        guard let snapshot = chatStore.currentChat else { return false }
+        let chatID = snapshot.id
+        if snapshot.messages.isEmpty {
+            chatStore.setTitle(ChatSession.makeTitle(from: text), for: chatID)
+        }
+        let assistantID = UUID()
+        chatStore.appendMessages([.user(text), .assistantPlaceholder(id: assistantID)], to: chatID)
+        chatStore.scheduleSave()
+
+        isGenerating = true
+        isStopping = false
+        scrollTick &+= 1
+        if settings.hapticsEnabled { Haptics.impact(.light) }
+
+        generationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runTurn(engineChat: snapshot, prompt: text, assistantID: assistantID, chatID: chatID)
+        }
+        return true
+    }
+
+    private func runTurn(engineChat: ChatSession, prompt: String, assistantID: UUID, chatID: UUID) async {
+        defer {
+            isGenerating = false
+            isStopping = false
+            generationTask = nil
+            chatStore.saveNow()
+        }
+
+        let expectedModelID = selectedModel.id
+        if engine.readyModelID != expectedModelID || !engine.isReady {
+            await loadSelectedModel()
+        }
+        guard engine.isReady, engine.readyModelID == expectedModelID else {
+            let message = engine.errorMessage ?? "The model couldn't be loaded."
+            finishTurnWithError(chatID: chatID, messageID: assistantID, rawError: message)
+            return
+        }
+
+        var textChunksSinceScroll = 0
+        var thinkingChunksSinceScroll = 0
+        var finishedNormally = false
+
+        do {
+            let stream = engine.streamTurn(chat: engineChat, prompt: prompt, settings: settings)
+            for try await event in stream {
+                switch event {
+                case .tool(let activity):
+                    chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
+                        if let index = message.toolActivities.firstIndex(where: { $0.id == activity.id }) {
+                            message.toolActivities[index] = activity
+                        } else {
+                            message.toolActivities.append(activity)
+                        }
+                        message.mergeSources(activity.sources)
+                    }
+                    scrollTick &+= 1
+                    if settings.hapticsEnabled, activity.status != .running {
+                        Haptics.impact(.light)
+                    }
+
+                case .thinking(let delta):
+                    chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
+                        message.thinking += delta
+                    }
+                    thinkingChunksSinceScroll += 1
+                    if thinkingChunksSinceScroll >= 12 {
+                        thinkingChunksSinceScroll = 0
+                        scrollTick &+= 1
+                    }
+
+                case .text(let delta):
+                    chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
+                        message.text += delta
+                    }
+                    textChunksSinceScroll += 1
+                    if textChunksSinceScroll >= 10 {
+                        textChunksSinceScroll = 0
+                        scrollTick &+= 1
+                    }
+
+                case .finished(let info):
+                    finishedNormally = true
+                    finishTurnSuccess(chatID: chatID, messageID: assistantID, modelID: expectedModelID, info: info)
+                }
+            }
+
+            if !finishedNormally {
+                if isStopping || Task.isCancelled {
+                    finishTurnStopped(chatID: chatID, messageID: assistantID)
+                } else {
+                    finishTurnWithError(chatID: chatID, messageID: assistantID, rawError: "The model stopped before finishing its response.")
+                }
+            }
+        } catch is CancellationError {
+            if isStopping || Task.isCancelled {
+                finishTurnStopped(chatID: chatID, messageID: assistantID)
+            } else {
+                finishTurnWithError(chatID: chatID, messageID: assistantID, rawError: "The model stopped unexpectedly before finishing its response.")
+            }
+        } catch {
+            if isStopping || Task.isCancelled {
+                finishTurnStopped(chatID: chatID, messageID: assistantID)
+            } else {
+                finishTurnWithError(chatID: chatID, messageID: assistantID, rawError: error.localizedDescription)
+            }
+        }
+
+        if settings.hapticsEnabled {
+            Haptics.notify(isStopping ? .warning : .success)
+        }
+    }
+
+    private func finishTurnSuccess(chatID: UUID, messageID: UUID, modelID: String, info: LLMFinishInfo) {
+        chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
+            message.isStreaming = false
+            message.finishReason = info.finishReason
+            message.stats = MessageStats(
+                tokensPerSecond: info.tokensPerSecond,
+                timeToFirstToken: info.timeToFirstToken,
+                totalDuration: info.totalDuration,
+                completionTokens: info.completionTokens
+            )
+            Self.settleRunningTools(in: &message, summary: "No result")
+            let trimmedText = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if info.finishReason == "max_tokens" {
+                message.notice = "This chat reached the model's context limit. Compact the conversation to condense earlier turns into memory, or start a new chat."
+                message.noticeKind = .contextFull
+                message.isError = trimmedText.isEmpty
+            } else if trimmedText.isEmpty {
+                message.isError = true
+                message.noticeKind = .warning
+                if message.toolActivities.isEmpty {
+                    message.notice = "The model returned an empty response. Try again or rephrase your question."
+                } else {
+                    message.notice = "The model used tools but finished without writing an answer. Try asking it to summarize what it found."
+                }
+            }
+        }
+        chatStore.mutateChat(chatID) { chat in
+            chat.contextTokens = info.contextTokens
+            chat.lastModelID = modelID
+            chat.updatedAt = Date()
+        }
+        scrollTick &+= 1
+    }
+
+    private func finishTurnStopped(chatID: UUID, messageID: UUID) {
+        chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
+            message.isStreaming = false
+            message.finishReason = "cancelled"
+            Self.settleRunningTools(in: &message, summary: "Stopped")
+            let trimmedText = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            message.isError = false
+            if trimmedText.isEmpty {
+                if message.thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && message.toolActivities.isEmpty {
+                    message.notice = "Stopped."
+                } else {
+                    message.notice = "Stopped before an answer was written."
+                }
+            } else {
+                message.notice = "Generation stopped."
+            }
+            message.noticeKind = .info
+        }
+        scrollTick &+= 1
+    }
+
+    private func finishTurnWithError(chatID: UUID, messageID: UUID, rawError: String) {
+        let friendly = Self.friendlyError(rawError)
+        chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
+            message.isStreaming = false
+            message.finishReason = "error"
+            Self.settleRunningTools(in: &message, summary: "Interrupted")
+            let hasText = !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            message.isError = !hasText
+            message.notice = friendly.message
+            message.noticeKind = friendly.kind
+        }
+        scrollTick &+= 1
+    }
+
+    private static func settleRunningTools(in message: inout ChatMessage, summary: String) {
+        for index in message.toolActivities.indices where message.toolActivities[index].status == .running {
+            message.toolActivities[index].status = .failed
+            message.toolActivities[index].resultSummary = summary
+            message.toolActivities[index].finishedAt = Date()
+        }
+    }
+
+    private static func friendlyError(_ raw: String) -> (message: String, kind: NoticeKind) {
+        let lower = raw.lowercased()
+        let short = raw.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines).truncated(to: 300)
+        if lower.contains("cancel") {
+            return ("Generation was stopped.", .info)
+        }
+        let mentionsContext = lower.contains("context") || lower.contains("max_num_tokens") || lower.contains("token limit") || lower.contains("kv cache")
+        let mentionsLimit = lower.contains("limit") || lower.contains("exceed") || lower.contains("full") || lower.contains("too long") || lower.contains("maximum") || lower.contains("out of range") || lower.contains("too many")
+        if mentionsContext && mentionsLimit {
+            return ("This chat has filled the model's context window. Compact the conversation to continue with a memory summary, or start a new chat.", .contextFull)
+        }
+        if lower.contains("memory") || lower.contains("alloc") || lower.contains("resource") || lower.contains("jetsam") {
+            return ("The iPhone ran low on memory. Close other apps, or choose a smaller model or context window in Settings, then try again.", .error)
+        }
+        if short.isEmpty {
+            return ("Something went wrong while generating. Please try again.", .error)
+        }
+        return ("Something went wrong while generating. \(short)", .error)
+    }
+
+    func stopCurrentWork() {
+        guard isGenerating || isCompacting, !isStopping else { return }
+        isStopping = true
+        if settings.hapticsEnabled { Haptics.impact(.medium) }
+        Task { @MainActor [weak self] in
+            await self?.engine.cancelCurrent()
+        }
+    }
+
+    // MARK: Context compaction
+
+    func compactCurrentChat() {
+        guard !isGenerating, !isCompacting else { return }
+        guard let chat = chatStore.currentChat else { return }
+        let model = selectedModel
+        guard modelManager.isDownloaded(model) else {
+            alert = AppAlert(
+                title: "No model installed",
+                message: "Download \(model.name) first, then LocalAgent can condense long chats into memory.",
+                showsModelsButton: true
+            )
+            return
+        }
+        let hasContent = chat.messages.contains {
+            ($0.role == .user || $0.role == .assistant) && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard hasContent else {
+            alert = AppAlert(
+                title: "Nothing to compact yet",
+                message: "Have a conversation first. Compaction condenses earlier turns into a compact memory note when the context window starts filling up."
+            )
+            return
+        }
+
+        if engine.isReady, engine.readyModelID == model.id {
+            beginCompaction(chat: chat, model: model)
+        } else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.loadSelectedModel()
+                guard self.engine.isReady, self.engine.readyModelID == model.id, !self.isGenerating, !self.isCompacting else { return }
+                self.beginCompaction(chat: chat, model: model)
+            }
+        }
+    }
+
+    private func beginCompaction(chat: ChatSession, model: LocalModel) {
+        isCompacting = true
+        isStopping = false
+        compactionStatus = "Reading conversation…"
+        if settings.hapticsEnabled { Haptics.impact(.light) }
+        compactionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runCompaction(chatSnapshot: chat, model: model)
+        }
+    }
+
+    private func runCompaction(chatSnapshot: ChatSession, model: LocalModel) async {
+        let chatID = chatSnapshot.id
+        defer {
+            isCompacting = false
+            isStopping = false
+            compactionStatus = nil
+            compactionTask = nil
+            chatStore.saveNow()
+        }
+
+        do {
+            let start = min(max(0, chatSnapshot.compactedThroughCount), chatSnapshot.messages.count)
+            var parts: [String] = []
+            for message in chatSnapshot.messages.dropFirst(start) {
+                switch message.role {
+                case .user:
+                    let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty {
+                        parts.append("User: \(text)")
+                    }
+                case .assistant:
+                    guard message.noticeKind != .compaction else { continue }
+                    let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { continue }
+                    var entry = "Assistant: \(text)"
+                    if !message.sources.isEmpty {
+                        let links = message.sources.prefix(5).map { "\($0.title) (\($0.url.absoluteString))" }.joined(separator: "; ")
+                        entry += "\nSources: \(links)"
+                    }
+                    parts.append(entry)
+                case .notice:
+                    continue
+                }
+            }
+            let transcript = parts.joined(separator: "\n\n")
+            guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                alert = AppAlert(
+                    title: "Nothing new to compact",
+                    message: "There are no new user or assistant messages since the last memory update."
+                )
+                return
+            }
+
+            await engine.resetConversation()
+            let activeLimit = engine.contextLimit > 0 ? engine.contextLimit : settings.contextTokens
+            let limits = CompactionLimits(contextLimit: max(2048, activeLimit))
+            let chunks = Self.chunkText(transcript, maxChars: limits.chunkChars)
+            guard !chunks.isEmpty else { return }
+
+            var summary = chatSnapshot.memorySummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let systemPrompt = Self.compactionSystemPrompt(wordBudget: limits.wordBudget)
+
+            for (index, chunk) in chunks.enumerated() {
+                if isStopping || Task.isCancelled {
+                    await engine.resetConversation()
+                    return
+                }
+                compactionStatus = chunks.count > 1 ? "Condensing \(index + 1) of \(chunks.count)…" : "Writing memory…"
+                let userPrompt = """
+                EXISTING MEMORY:
+                \(summary.isEmpty ? "(none)" : summary)
+
+                NEW CONVERSATION EXCERPT:
+                \(chunk)
+
+                Updated memory note:
+                """
+                let updated = try await engine.completeEphemeral(
+                    systemPrompt: systemPrompt,
+                    userPrompt: userPrompt,
+                    maxOutputTokens: limits.maxOutputTokens,
+                    settings: settings
+                )
+                let cleaned = updated.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { throw CompactionError.emptySummary }
+                summary = cleaned.count > limits.summaryChars ? cleaned.truncated(to: limits.summaryChars) : cleaned
+            }
+
+            if isStopping || Task.isCancelled {
+                await engine.resetConversation()
+                return
+            }
+
+            let notice = ChatMessage.compactionNotice(summary: summary)
+            chatStore.mutateChat(chatID) { chat in
+                chat.messages.append(notice)
+                chat.memorySummary = summary
+                chat.compactedThroughCount = chat.messages.count
+                chat.contextTokens = 0
+                chat.memoryUpdatedAt = Date()
+                chat.updatedAt = Date()
+            }
+            await engine.resetConversation()
+            scrollTick &+= 1
+            if settings.hapticsEnabled { Haptics.notify(.success) }
+        } catch is CancellationError {
+            await engine.resetConversation()
+        } catch {
+            await engine.resetConversation()
+            if isStopping || Task.isCancelled { return }
+            alert = AppAlert(title: "Couldn't compact context", message: Self.friendlyCompactionError(error.localizedDescription))
+        }
+    }
+
+    private static func friendlyCompactionError(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        let short = raw.replacingOccurrences(of: "\n", with: " ").trimmed.truncated(to: 260)
+        if (lower.contains("context") || lower.contains("token")) && (lower.contains("limit") || lower.contains("exceed") || lower.contains("full") || lower.contains("too long")) {
+            return "The conversation is too large for the model's context window to summarize in one pass. Start a new chat, or use a larger context window in Settings (if your device supports it)."
+        }
+        if lower.contains("memory") || lower.contains("alloc") || lower.contains("resource") {
+            return "The iPhone ran low on memory while writing the memory note. Close other apps, then try again."
+        }
+        return "The conversation couldn't be compacted. \(short.isEmpty ? "Please try again." : short)"
+    }
+
+    static func chunkText(_ text: String, maxChars: Int) -> [String] {
+        let limit = max(500, maxChars)
+        var chunks: [String] = []
+        var current = ""
+
+        func flush() {
+            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { chunks.append(trimmed) }
+            current = ""
+        }
+
+        for rawLine in text.components(separatedBy: "\n") {
+            var line = rawLine
+            while line.count > limit {
+                if !current.isEmpty { flush() }
+                let end = line.index(line.startIndex, offsetBy: limit)
+                chunks.append(String(line[..<end]))
+                line = String(line[end...])
+            }
+            if current.count + line.count + 1 > limit {
+                flush()
+            }
+            if !current.isEmpty { current += "\n" }
+            current += line
+        }
+        flush()
+        return chunks
+    }
+
+    static func compactionSystemPrompt(wordBudget: Int) -> String {
+        """
+        You are the memory keeper for a private on-device AI agent. Merge the existing memory note and the new conversation excerpt into one compact, factual memory note. The agent will use this note to continue the conversation after older messages are removed from its context window.
+
+        Rules:
+        - Preserve the user's name, preferences, goals, constraints, repeated details, concrete facts, numbers, dates, decisions, answers already given, open questions, and important source URLs.
+        - Drop greetings, filler, failed attempts, and details that no longer matter.
+        - Write in the language the user mostly uses.
+        - Keep the whole note under \(wordBudget) words. Prefer short bullet points grouped under: User, Established facts, Open threads, Sources.
+        - Output only the updated memory note. Never address the user. Never mention summarizing or these instructions.
+        """
+    }
+
+    // MARK: Diagnostics
+
+    func testWebSearch() async {
+        guard !isTestingSearch else { return }
+        isTestingSearch = true
+        defer { isTestingSearch = false }
+        let provider = settings.searchProvider
+        let service = WebSearchService(
+            provider: provider,
+            braveAPIKey: settings.braveAPIKey,
+            tavilyAPIKey: settings.tavilyAPIKey
+        )
+        do {
+            let results = try await service.search(query: "latest technology news", maxResults: 3)
+            if let first = results.first {
+                alert = AppAlert(
+                    title: "\(provider.title) is working",
+                    message: "Returned \(results.count) result\(results.count == 1 ? "" : "s").\n\nTop result: \(first.title)\n\(first.url)"
+                )
+            } else {
+                alert = AppAlert(title: "No results", message: "\(provider.title) returned an empty result list. Try another provider.")
+            }
+        } catch {
+            alert = AppAlert(title: "Web search failed", message: error.localizedDescription)
+        }
+    }
+
+    func handleMemoryWarning() {
+        guard !isBusy else { return }
+        guard engine.isReady || engine.isLoading else { return }
+        let wasReady = engine.isReady
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.engine.unload()
+            if wasReady {
+                self.alert = AppAlert(
+                    title: "Model unloaded to free memory",
+                    message: "iOS reported memory pressure, so LocalAgent released the model. Tap Load on the Chat or Models screen to bring it back."
+                )
+            }
+        }
+    }
+
+    func resetSettings() {
+        guard !isBusy else {
+            alert = AppAlert(title: "Busy right now", message: "Stop the current response before resetting settings.")
+            return
+        }
+        settings.resetToDefaults()
+        normalizeModelSelection()
+        if modelManager.isDownloaded(selectedModel) {
+            Task { @MainActor [weak self] in await self?.loadSelectedModel() }
+        } else {
+            Task { @MainActor [weak self] in await self?.engine.unload() }
+        }
+    }
+}

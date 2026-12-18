@@ -1,0 +1,98 @@
+import XCTest
+@testable import LocalAgent
+
+final class TextProcessingTests: XCTestCase {
+    func testDecodeEntities() {
+        XCTAssertEqual(HTMLText.decodeEntities("Tom &amp; Jerry &lt;3 &#39;quoted&#39; &#x1F600;"), "Tom & Jerry <3 'quoted' 😀")
+        XCTAssertEqual(HTMLText.decodeEntities("No entities here"), "No entities here")
+        XCTAssertEqual(HTMLText.decodeEntities("&nbsp;a&mdash;b&hellip;"), " a—b…")
+    }
+
+    func testStripTagsKeepsParagraphsAndLists() {
+        let html = """
+        <div><h1>Title</h1><p>First <b>bold</b> paragraph.</p>
+        <ul><li>One</li><li>Two &amp; three</li></ul>
+        <script>alert("bad")</script><style>.x{color:red}</style>
+        </div>
+        """
+        let text = HTMLText.stripTags(html)
+        XCTAssertTrue(text.contains("Title"))
+        XCTAssertTrue(text.contains("First bold paragraph."))
+        XCTAssertTrue(text.contains("• One"))
+        XCTAssertTrue(text.contains("• Two & three"))
+        XCTAssertFalse(text.lowercased().contains("alert"))
+        XCTAssertFalse(text.contains("color:red"))
+    }
+
+    func testExtractReadableTextPrefersArticle() {
+        let html = """
+        <html><head><title>  Example &amp; Co  </title><style>.a{}</style></head>
+        <body>
+          <nav>Home About Contact</nav>
+          <article><h2>Real story</h2><p>\(String(repeating: "Meaningful sentence here. ", count: 40))</p></article>
+          <footer>Copyright</footer>
+        </body></html>
+        """
+        let extracted = HTMLText.extractReadableText(from: html, maxLength: 4000)
+        XCTAssertEqual(extracted.title, "Example & Co")
+        XCTAssertTrue(extracted.text.contains("Real story"))
+        XCTAssertTrue(extracted.text.contains("Meaningful sentence here."))
+        XCTAssertFalse(extracted.text.contains("Copyright"))
+    }
+
+    func testTruncateAtBoundary() {
+        let text = (1...40).map { "Sentence number \($0) is here." }.joined(separator: " ")
+        let truncated = HTMLText.truncateForAgent(text, maxLength: 200)
+        XCTAssertTrue(truncated.hasSuffix("[Content truncated at 200 characters]"))
+        XCTAssertLessThanOrEqual(truncated.count, 260)
+        XCTAssertTrue(truncated.contains("Sentence number 1"))
+    }
+
+    func testMarkdownBlocks() {
+        let markdown = """
+        # Heading
+
+        A paragraph with **bold** text.
+
+        - First item
+        - Second item
+
+        1. Step one
+        2. Step two
+
+        > A quoted line
+
+        ```swift
+        let x = 1
+        ```
+
+        ---
+        """
+        let blocks = MarkdownParser.parse(markdown)
+        XCTAssertEqual(blocks.first, .heading(level: 1, text: "Heading"))
+        XCTAssertTrue(blocks.contains(.paragraph("A paragraph with **bold** text.")))
+        XCTAssertTrue(blocks.contains(.bulletList(["First item", "Second item"])))
+        XCTAssertTrue(blocks.contains(.numberedList(["Step one", "Step two"])))
+        XCTAssertTrue(blocks.contains(.quote("A quoted line")))
+        XCTAssertTrue(blocks.contains(.codeBlock(language: "swift", code: "let x = 1")))
+        XCTAssertTrue(blocks.contains(.divider))
+    }
+
+    func testMarkdownUnclosedFenceDoesNotCrash() {
+        let blocks = MarkdownParser.parse("```python\nprint(1)\nprint(2)")
+        XCTAssertEqual(blocks, [.codeBlock(language: "python", code: "print(1)\nprint(2)")])
+    }
+
+    func testURLSafety() {
+        XCTAssertNotNil(URLSafety.normalizedPublicURL(from: "example.com/article"))
+        XCTAssertNotNil(URLSafety.normalizedPublicURL(from: "https://en.wikipedia.org/wiki/Swift_(programming_language)"))
+        XCTAssertNil(URLSafety.normalizedPublicURL(from: "http://localhost:8080/admin"))
+        XCTAssertNil(URLSafety.normalizedPublicURL(from: "http://127.0.0.1/"))
+        XCTAssertNil(URLSafety.normalizedPublicURL(from: "http://192.168.1.1/"))
+        XCTAssertNil(URLSafety.normalizedPublicURL(from: "http://10.0.0.5/"))
+        XCTAssertNil(URLSafety.normalizedPublicURL(from: "http://172.20.1.4/"))
+        XCTAssertNil(URLSafety.normalizedPublicURL(from: "http://printer.local/"))
+        XCTAssertNil(URLSafety.normalizedPublicURL(from: "file:///etc/passwd"))
+        XCTAssertNil(URLSafety.normalizedPublicURL(from: "javascript:alert(1)"))
+    }
+}

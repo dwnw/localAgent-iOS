@@ -52,6 +52,8 @@ jobs:
             -scheme LocalAgent \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build/DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
             -quiet
 

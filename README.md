@@ -1,0 +1,149 @@
+# LocalAgent for iOS
+
+A private, on-device AI agent for iPhone and iPad. LocalAgent runs small language models locally with Google's [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) runtime, gives them live web tools, and keeps long conversations going with a long context window and explicit memory compaction.
+
+No account, no API proxy, no cloud inference. Only search queries and page requests leave the device when the agent uses a web tool.
+
+## What it does
+
+- **Local models, downloaded in-app** — Gemma 4 E2B, Gemma 4 E4B, Qwen3 0.6B and Qwen3 1.7B as public, ungated `.litertlm` bundles from `litert-community` on Hugging Face. You can also import any compatible `.litertlm` file from Files.
+- **Real agent tools** — `web_search`, `fetch_url` and `current_datetime` are native LiteRT-LM tools. The model decides when to call them; LocalAgent executes them, streams the activity to the UI, and feeds results back to the model in a loop.
+- **Web search out of the box** — keyless DuckDuckGo HTML search by default, plus optional Brave Search and Tavily API providers in Settings.
+- **Readable page fetch** — downloads public pages, strips scripts/styles/navigation, extracts the main article text, and blocks localhost/private-network URLs.
+- **Long context** — context window picker up to the bundle maximum (Gemma 4 and Qwen3 mobile bundles support 32K tokens; the picker automatically offers more for bundles that report a larger limit). A live token meter shows how much of the KV cache is used.
+- **Context compaction** — when a chat starts filling the window, LocalAgent can condense earlier turns into a structured memory note (chunked, with map-reduce merging) and continue in the same chat. The full transcript stays visible; the native context is rebuilt from the memory note.
+- **Thinking mode** — exposes Gemma 4 / Qwen3 reasoning separately from the final answer in a collapsible card, with a configurable thinking budget.
+- **Streaming UI** — markdown rendering, tool activity cards with expandable previews, tappable source cards, generated-reasoning disclosure, copy, token/s and time-to-first-token stats, stop button.
+- **Chat history** — multiple persisted chats, auto-titles, token usage, memory state, delete/clear.
+- **Hardware-aware** — chooses GPU (Metal) with automatic CPU fallback, optionally enables MTP speculative decoding when the bundle supports it, gates models by physical RAM, forces CPU on the Simulator, and unloads on memory pressure when idle.
+
+## Models
+
+| Model | Size | Context | Min RAM | Notes |
+| --- | --- | --- | --- | --- |
+| Gemma 4 E2B | 2.5 GB | 32K | 6 GB | Recommended. Best balance of agent quality and speed. |
+| Gemma 4 E4B | 3.5 GB | 32K | 8 GB | Better reasoning; best on 12 GB devices. |
+| Qwen3 0.6B | 0.34 GB | 32K | 4 GB | Tiny and quick. Less reliable at multi-step research. |
+| Qwen3 1.7B | 0.98 GB | 32K | 6 GB | Compact thinking model from a different family. |
+
+All four are Apache-2.0 licensed, public, and expose tool calling, thinking and a 32K cache in their LiteRT-LM exports. The actual maximum context is read from the bundle metadata at load time (`ModelInfo.maxContextTokens()`), so imported models with different limits are handled automatically.
+
+The Gemma 4 and Qwen3 **mobile** bundles are limited to 32K tokens by the published LiteRT-LM exports even though the base Gemma 4 architecture supports 128K. That is still a large working memory for a phone, and LocalAgent's compaction lets chats outlive it. Newer bundles that report larger limits get 64K/128K options automatically.
+
+## Building
+
+Requirements: macOS with Xcode 26+, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and an iOS 17+ device or Simulator.
+
+```sh
+brew install xcodegen
+xcodegen generate
+open LocalAgent.xcodeproj
+```
+
+The only Swift package dependency is `google-ai-edge/LiteRT-LM`, pinned to `0.21.0`. Xcode resolves the prebuilt `CLiteRTLM.xcframework` (device arm64 + Simulator arm64) from the package's binary target.
+
+Command-line build:
+
+```sh
+xcodebuild -project LocalAgent.xcodeproj -scheme LocalAgent \
+  -destination 'generic/platform=iOS Simulator' ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+  CODE_SIGNING_ALLOWED=NO build
+```
+
+> The Simulator slice is arm64-only, so force `ARCHS=arm64` when building for a generic Simulator destination. On a physical device, Metal GPU inference is used; the Simulator always falls back to CPU and is very slow for multi-gigabyte models.
+
+### GitHub Actions
+
+`.github/workflows/ios.yml` runs on `macos-26` for every push and pull request:
+
+1. Generates the Xcode project with XcodeGen.
+2. Resolves the LiteRT-LM package.
+3. Builds for the iOS Simulator.
+4. Runs the unit tests on the newest available iPhone Simulator.
+5. Archives an unsigned device build and packages an unsigned IPA.
+6. Uploads `LocalAgent-unsigned.ipa` and `LocalAgent-simulator.zip` as artifacts.
+
+The IPA is unsigned, so install it with a sideloading tool such as AltStore, SideStore or TrollStore (or sign it with your own certificate). No restricted entitlements are used, so standard sideloading works. Large models (2.5–3.5 GB) are memory-mapped by LiteRT-LM; on 6 GB devices prefer Gemma 4 E2B or Qwen and close other apps.
+
+## Using LocalAgent
+
+1. Open the **Models** tab and download a model. Gemma 4 E2B is the default recommendation. You can also import a `.litertlm` file from Files.
+2. Return to **Chat**. The selected model loads automatically the first time you send a message (or tap **Load**).
+3. Ask something that needs live information. The model calls `web_search`, optionally `fetch_url`, and then streams a cited answer. Expand **Agent activity** to see exactly what it searched and read.
+4. Watch the **Context** meter above the composer. At ~45% a **Compact** button appears; you can also compact from a context-full notice. Compaction summarizes older turns into memory, keeps the transcript visible, and lets the chat continue.
+5. Tune **Settings → Agent** to switch search provider, enter an API key, test the provider, or customize the system prompt.
+
+### Web search providers
+
+| Provider | Key | Notes |
+| --- | --- | --- |
+| DuckDuckGo | None | Default. Parses DuckDuckGo's HTML/Lite endpoints. Can be rate-limited on some networks. |
+| Brave Search | Subscription token | Independent index; free tier available. Sent as `X-Subscription-Token`. |
+| Tavily | API key | LLM-oriented results API. |
+
+If DuckDuckGo is rate-limiting you, the tool returns a clear error to the model, which can report it or try another query. Add a Brave or Tavily key for heavier research use.
+
+## Architecture
+
+```
+LocalAgent/
+  App/
+    LocalAgentApp.swift      SwiftUI entry point
+    AppModel.swift           Chat orchestration, compaction, model selection, alerts
+    RootView.swift           Tab shell
+  Agent/
+    WebTools.swift           Search providers, DuckDuckGo parsers, page fetcher, URL safety
+    AgentTools.swift         Tool schemas, OpenApiTool bridge, event bus, activity reporting
+  Services/
+    LLMEngine.swift          LiteRT-LM Engine/Conversation lifecycle, streaming, fallback, replay
+    ModelManager.swift       Resumable URLSession downloads, import, storage
+    ModelStorage.swift       Application Support / Caches layout
+    SettingsStore.swift      Persisted settings and system-prompt construction
+  Models/
+    ModelCatalog.swift       Model catalog, RAM gating, formatting
+    ChatModels.swift         Transcript/chat models and ChatStore persistence
+  Utilities/
+    HTMLText.swift           Entity decoding, tag stripping, readability, truncation
+    MarkdownParser.swift     Markdown block parser for model output
+  Views/                     Chat, Models, Settings, shared components
+  Theme/Theme.swift          Adaptive colors, layout, buttons, chips
+LocalAgentTests/             Parser, tool schema, persistence, prompt and replay tests
+```
+
+### How tool calling works
+
+LiteRT-LM's `Conversation` API supports automatic tool calling. LocalAgent creates lightweight `OpenApiTool` values from `AgentToolSpec`s. When the model emits a tool call, the runtime decodes arguments, calls our tool, appends the tool response to the conversation and asks the model to continue. Our wrapper emits start/finish `ToolActivity` events on a thread-safe bus; the active stream forwards them to the UI, which shows live progress and sources. Tool failures are returned to the model as JSON errors so it can recover gracefully.
+
+### How context compaction works
+
+The native KV cache is fixed at engine load (`maxNumTokens`). LocalAgent never silently drops messages. When compaction is requested:
+
+1. The transcript since the last compaction point is split into chunks sized to the active context window.
+2. A temporary, tool-free, non-thinking LiteRT-LM conversation folds each chunk into a structured memory note (`User`, `Established facts`, `Open threads`, `Sources`), carrying the previous note forward.
+3. A "Memory refreshed" notice is appended to the transcript. `compactedThroughCount` and `memorySummary` are saved on the chat.
+4. The next native conversation is created with the memory note appended to the system prompt and only the messages after the compaction point as initial messages.
+
+`LLMEngine.replayMessages(from:)` handles app restarts and chat switching by replaying persisted user/assistant turns into a fresh `Conversation`, skipping errors/notices and merging consecutive same-role messages.
+
+### Runtime notes
+
+- **Engine load** preflights the bundle with `ModelInfo` (capabilities, max context, supported backends, MTP support), then tries GPU + MTP → GPU → CPU, falling back automatically and reporting the fallback in the UI.
+- **Cancellation** closes the native conversation off the main actor. The next turn rebuilds from the persisted transcript, so stopping a response never corrupts state.
+- **Memory pressure** triggers an unload when no generation/compaction is running.
+- **Tool activity streaming** is surfaced by our wrapper rather than the experimental tool-call token channel, avoiding dependence on preview flags.
+
+## Testing
+
+`LocalAgentTests` covers HTML entity/text extraction, truncation, DuckDuckGo HTML/Lite parsing, URL safety, tool argument decoding, runtime tool-schema construction via `ToolManager`, Markdown block parsing, chat persistence, settings persistence, prompt composition, initial-message replay, context choices, compaction limits and text chunking.
+
+## Privacy
+
+- Prompts, chat history and reasoning are processed and stored on-device only.
+- Search queries are sent only to the selected search provider when the model calls `web_search`.
+- Page URLs are fetched directly from the device when the model calls `fetch_url`; localhost and private-network targets are blocked.
+- Downloads come from Hugging Face (`litert-community` repositories).
+- Chat transcripts are stored in Application Support on-device. Downloaded models are excluded from backups.
+
+## Licenses
+
+LocalAgent is provided as-is. Gemma 4 and Qwen3 model weights are Apache-2.0; LiteRT-LM is Apache-2.0. See the respective repositories for details.

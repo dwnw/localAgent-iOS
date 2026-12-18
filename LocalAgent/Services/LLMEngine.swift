@@ -1,0 +1,576 @@
+import Foundation
+import Observation
+import LiteRTLM
+
+// MARK: - Public event & state types
+
+enum LLMEngineState: Equatable {
+    case idle
+    case loading(String)
+    case ready(String)
+    case failed(String)
+}
+
+struct LLMRuntimeCapabilities: Equatable, Sendable {
+    let maxContextTokens: Int
+    let isDynamicContext: Bool
+    let supportsThinking: Bool
+    let supportsFunctionCalling: Bool
+    let supportsSpeculativeDecoding: Bool
+    let supportsGPU: Bool
+    let supportsCPU: Bool
+}
+
+struct LLMFinishInfo: Sendable {
+    let finishReason: String?
+    let totalDuration: Double
+    let timeToFirstToken: Double?
+    let contextTokens: Int
+    let completionTokens: Int?
+    let tokensPerSecond: Double?
+}
+
+enum LLMStreamEvent: Sendable {
+    case tool(ToolActivity)
+    case thinking(String)
+    case text(String)
+    case finished(LLMFinishInfo)
+}
+
+enum LLMEngineError: LocalizedError {
+    case notReady
+    case notAnLLM
+    case incompleteTurn
+
+    var errorDescription: String? {
+        switch self {
+        case .notReady:
+            return "The model is not loaded yet."
+        case .notAnLLM:
+            return "This file is not a LiteRT-LM language model bundle."
+        case .incompleteTurn:
+            return "The model stopped unexpectedly before finishing its response."
+        }
+    }
+}
+
+// MARK: - Engine controller
+
+/// Owns the LiteRT-LM `Engine` and the active `Conversation`. All UI-facing
+/// properties are main-actor isolated; native inference itself runs on the
+/// runtime's own threads.
+@MainActor
+@Observable
+final class LLMEngine {
+    var loadState: LLMEngineState = .idle
+    var contextLimit: Int = 0
+    var capabilities: LLMRuntimeCapabilities?
+    var backendIsGPU: Bool = false
+    /// A human-readable note when the runtime fell back to a safer configuration.
+    var fallbackNote: String?
+
+    @ObservationIgnored private var engine: Engine?
+    @ObservationIgnored private var conversation: Conversation?
+    @ObservationIgnored private var conversationChatID: UUID?
+    @ObservationIgnored private var conversationAgentMode: Bool?
+    @ObservationIgnored private var appliedConfigurationKey: String?
+    @ObservationIgnored private var loadingKey: String?
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var loadToken: Int = 0
+    @ObservationIgnored private let toolBus = ToolEventBus()
+    @ObservationIgnored private let configBox = ToolConfigBox(
+        config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
+    )
+
+    var readyModelID: String? {
+        if case .ready(let id) = loadState { return id }
+        return nil
+    }
+
+    var isReady: Bool { readyModelID != nil }
+
+    var isLoading: Bool {
+        if case .loading = loadState { return true }
+        return false
+    }
+
+    var errorMessage: String? {
+        if case .failed(let message) = loadState { return message }
+        return nil
+    }
+
+    // MARK: Loading
+
+    private struct LoadOptions: Sendable {
+        let modelID: String
+        let modelName: String
+        let filePath: String
+        let requestedContextTokens: Int
+        let fallbackMaxContext: Int
+        let backendPreference: BackendPreference
+        let speculativeEnabled: Bool
+        let isSimulator: Bool
+        let engineCachePath: String
+    }
+
+    private struct InspectedModel: Sendable {
+        let isLLM: Bool
+        let maxContextTokens: Int
+        let isDynamicContext: Bool
+        let supportsThinking: Bool
+        let supportsFunctionCalling: Bool
+        let supportsSpeculativeDecoding: Bool
+        let supportsGPU: Bool
+        let supportsCPU: Bool
+    }
+
+    /// Loads a model into memory. Repeated calls with the same configuration are
+    /// coalesced, and a newer call supersedes an older in-flight load.
+    func load(model: LocalModel, fileURL: URL, settings: SettingsStore) async {
+        let key = Self.configurationKey(model: model, fileURL: fileURL, settings: settings)
+        if case .ready(let id) = loadState, id == model.id, appliedConfigurationKey == key {
+            return
+        }
+        if let active = loadTask, loadingKey == key {
+            await active.value
+            return
+        }
+
+        loadToken += 1
+        let token = loadToken
+        loadTask?.cancel()
+        loadingKey = key
+
+        let options = LoadOptions(
+            modelID: model.id,
+            modelName: model.name,
+            filePath: fileURL.path,
+            requestedContextTokens: settings.contextTokens,
+            fallbackMaxContext: model.maxContextTokens,
+            backendPreference: settings.backendPreference,
+            speculativeEnabled: settings.speculativeDecodingEnabled,
+            isSimulator: DeviceCapabilities.isSimulator,
+            engineCachePath: ModelStorage.engineCacheDirectory.path
+        )
+
+        loadState = .loading(model.id)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performLoad(options: options, key: key, token: token)
+        }
+        loadTask = task
+        await task.value
+    }
+
+    private static func configurationKey(model: LocalModel, fileURL: URL, settings: SettingsStore) -> String {
+        let backend = DeviceCapabilities.isSimulator ? "sim-cpu" : settings.backendPreference.rawValue
+        return "\(model.id)|\(fileURL.path)|\(settings.contextTokens)|\(backend)|\(settings.speculativeDecodingEnabled)"
+    }
+
+    private func performLoad(options: LoadOptions, key: String, token: Int) async {
+        await resetConversation()
+        engine = nil
+        contextLimit = 0
+        capabilities = nil
+        backendIsGPU = false
+        fallbackNote = nil
+        appliedConfigurationKey = nil
+
+        guard token == loadToken else { return }
+
+        let fileURL = URL(fileURLWithPath: options.filePath)
+        let inspected: InspectedModel
+        do {
+            inspected = try await Self.inspectModel(at: fileURL)
+        } catch {
+            guard token == loadToken else { return }
+            loadState = .failed(Self.describeLoadFailure(error, modelName: options.modelName))
+            loadingKey = nil
+            loadTask = nil
+            return
+        }
+
+        guard token == loadToken else { return }
+        guard inspected.isLLM else {
+            loadState = .failed("\(options.modelName) is not a LiteRT-LM language model bundle.")
+            loadingKey = nil
+            loadTask = nil
+            return
+        }
+
+        let modelMax = inspected.maxContextTokens > 0 ? inspected.maxContextTokens : options.fallbackMaxContext
+        let appliedContext: Int
+        if !inspected.isDynamicContext, inspected.maxContextTokens > 0 {
+            appliedContext = inspected.maxContextTokens
+        } else {
+            appliedContext = min(max(options.requestedContextTokens, 1024), max(1024, modelMax))
+        }
+
+        let wantsGPU = !options.isSimulator && options.backendPreference != .cpu && inspected.supportsGPU
+        let specAllowed = options.speculativeEnabled && inspected.supportsSpeculativeDecoding
+        struct Attempt {
+            let backend: Backend
+            let isGPU: Bool
+            let usesSpeculative: Bool
+            let label: String
+        }
+        var attempts: [Attempt] = []
+        if wantsGPU {
+            attempts.append(Attempt(backend: .gpu, isGPU: true, usesSpeculative: specAllowed, label: "GPU"))
+            if specAllowed {
+                attempts.append(Attempt(backend: .gpu, isGPU: true, usesSpeculative: false, label: "GPU without MTP"))
+            }
+            attempts.append(Attempt(backend: .cpu(), isGPU: false, usesSpeculative: false, label: "CPU"))
+        } else {
+            attempts.append(Attempt(backend: .cpu(), isGPU: false, usesSpeculative: specAllowed, label: "CPU"))
+            if specAllowed {
+                attempts.append(Attempt(backend: .cpu(), isGPU: false, usesSpeculative: false, label: "CPU without MTP"))
+            }
+        }
+
+        var lastError: Error?
+        for attempt in attempts {
+            guard token == loadToken else { return }
+            do {
+                let speculative: SpeculativeDecodingConfig? = attempt.usesSpeculative
+                    ? SpeculativeDecodingConfig(mode: .adaptive)
+                    : nil
+                let config = try EngineConfig(
+                    modelPath: fileURL.path,
+                    backend: attempt.backend,
+                    maxNumTokens: appliedContext,
+                    cacheDir: options.engineCachePath,
+                    speculativeDecodingConfig: speculative
+                )
+                let candidate = Engine(engineConfig: config)
+                try await candidate.initialize()
+
+                guard token == loadToken else { return }
+                engine = candidate
+                contextLimit = appliedContext
+                capabilities = LLMRuntimeCapabilities(
+                    maxContextTokens: modelMax,
+                    isDynamicContext: inspected.isDynamicContext,
+                    supportsThinking: inspected.supportsThinking,
+                    supportsFunctionCalling: inspected.supportsFunctionCalling,
+                    supportsSpeculativeDecoding: inspected.supportsSpeculativeDecoding,
+                    supportsGPU: inspected.supportsGPU,
+                    supportsCPU: inspected.supportsCPU
+                )
+                backendIsGPU = attempt.isGPU
+                appliedConfigurationKey = key
+                loadingKey = nil
+                loadState = .ready(options.modelID)
+
+                var notes: [String] = []
+                if options.isSimulator {
+                    notes.append("The Simulator runs CPU-only.")
+                } else if wantsGPU && !attempt.isGPU {
+                    notes.append("GPU was unavailable, so LocalAgent fell back to CPU.")
+                }
+                if specAllowed && !attempt.usesSpeculative && attempt.label != "CPU" {
+                    notes.append("MTP speculative decoding was unavailable for this bundle.")
+                }
+                fallbackNote = notes.isEmpty ? nil : notes.joined(separator: " ")
+                loadTask = nil
+                return
+            } catch {
+                lastError = error
+                continue
+            }
+        }
+
+        guard token == loadToken else { return }
+        loadState = .failed(Self.describeLoadFailure(lastError, modelName: options.modelName))
+        loadingKey = nil
+        loadTask = nil
+    }
+
+    /// Releases the model and any active conversation.
+    func unload() async {
+        loadToken += 1
+        loadTask?.cancel()
+        loadTask = nil
+        loadingKey = nil
+        appliedConfigurationKey = nil
+        await resetConversation()
+        engine = nil
+        contextLimit = 0
+        capabilities = nil
+        backendIsGPU = false
+        fallbackNote = nil
+        loadState = .idle
+    }
+
+    private static func inspectModel(at fileURL: URL) async throws -> InspectedModel {
+        try await Task.detached(priority: .userInitiated) {
+            let info = try ModelInfo(throwingModelPath: fileURL.path)
+            let llm = info.llm
+            let backends = info.supportedBackends(for: .text)
+            let supportsGPU = backends.isEmpty ? true : backends.contains(.gpu)
+            let supportsCPU = backends.isEmpty ? true : backends.contains(.cpu)
+            return InspectedModel(
+                isLLM: info.isLlmModel(),
+                maxContextTokens: info.maxContextTokens(),
+                isDynamicContext: info.isDynamicContext(),
+                supportsThinking: llm?.supportsThinking() ?? false,
+                supportsFunctionCalling: llm?.supportsFunctionCalling() ?? false,
+                supportsSpeculativeDecoding: llm?.hasSpeculativeDecodingSupport() ?? false,
+                supportsGPU: supportsGPU,
+                supportsCPU: supportsCPU
+            )
+        }.value
+    }
+
+    private static func describeLoadFailure(_ error: Error?, modelName: String) -> String {
+        let raw = error?.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Unknown error"
+        let lower = raw.lowercased()
+        if lower.contains("memory") || lower.contains("alloc") || lower.contains("resource") {
+            return "\(modelName) ran out of memory while loading. Close other apps, choose a smaller model, or lower the context window in Settings."
+        }
+        if lower.contains("no such file") || lower.contains("not found") || lower.contains("does not exist") {
+            return "\(modelName)'s model file is missing. Download it again from the Models tab."
+        }
+        return "Couldn't load \(modelName). \(raw.truncated(to: 280))"
+    }
+
+    // MARK: Conversation lifecycle
+
+    /// Closes the active conversation. Safe to call while a turn is streaming:
+    /// `Conversation.close()` cancels native work and waits for it to unwind.
+    func resetConversation() async {
+        toolBus.setHandler(nil)
+        let existing = conversation
+        conversation = nil
+        conversationChatID = nil
+        conversationAgentMode = nil
+        guard let existing else { return }
+        await Task.detached(priority: .userInitiated) {
+            existing.close()
+        }.value
+    }
+
+    /// Cancels current generation or compaction work. The next turn rebuilds
+    /// the conversation from the persisted transcript.
+    func cancelCurrent() async {
+        await resetConversation()
+    }
+
+    private func makeConversation(chat: ChatSession, settings: SettingsStore) async throws -> Conversation {
+        configBox.update(ToolRuntimeConfig(
+            provider: settings.searchProvider,
+            braveAPIKey: settings.braveAPIKey,
+            tavilyAPIKey: settings.tavilyAPIKey
+        ))
+        let agentMode = settings.agentModeEnabled
+        if let existing = conversation,
+           conversationChatID == chat.id,
+           existing.isAlive,
+           conversationAgentMode == agentMode {
+            return existing
+        }
+        await resetConversation()
+        guard let engine else { throw LLMEngineError.notReady }
+        let config = try buildConversationConfig(chat: chat, settings: settings)
+        let created = try await engine.createConversation(with: config)
+        conversation = created
+        conversationChatID = chat.id
+        conversationAgentMode = agentMode
+        return created
+    }
+
+    private func buildConversationConfig(chat: ChatSession, settings: SettingsStore) throws -> ConversationConfig {
+        let systemText = settings.composedSystemPrompt(
+            agentModeEnabled: settings.agentModeEnabled,
+            memorySummary: chat.memorySummary
+        )
+        let sampler = try SamplerConfig(
+            topK: max(1, settings.topK),
+            topP: Float(min(max(settings.topP, 0.0), 1.0)),
+            temperature: Float(max(0.0, settings.temperature))
+        )
+        let tools: [any ToolProtocol] = settings.agentModeEnabled
+            ? AgentToolbox.makeTools(configBox: configBox, bus: toolBus)
+            : []
+        let supportsThinking = capabilities?.supportsThinking ?? false
+        let thinking: ThinkingConfig? = supportsThinking
+            ? ThinkingConfig(
+                enableThinking: settings.thinkingEnabled,
+                thinkingTokenBudget: settings.thinkingEnabled ? settings.thinkingBudget : 0
+            )
+            : nil
+        return ConversationConfig(
+            systemMessage: Message(systemText, role: .system),
+            initialMessages: Self.replayMessages(from: chat),
+            tools: tools,
+            samplerConfig: sampler,
+            enableToolCallStreaming: false,
+            thinkingConfig: thinking,
+            automaticToolCalling: true,
+            enableResponseFormat: false
+        )
+    }
+
+    /// Converts persisted user/assistant turns into LiteRT-LM initial messages.
+    /// Notices, failed placeholders, notices and messages covered by a memory
+    /// summary are skipped; consecutive same-role turns are merged.
+    static func replayMessages(from chat: ChatSession) -> [Message] {
+        let start = min(max(0, chat.compactedThroughCount), chat.messages.count)
+        var pairs: [(role: ChatRole, text: String)] = []
+        for message in chat.messages.dropFirst(start) {
+            guard message.role == .user || message.role == .assistant else { continue }
+            guard !message.isStreaming, !message.isError, message.noticeKind != .error, message.noticeKind != .compaction else { continue }
+            let cleaned = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            if let last = pairs.last, last.role == message.role {
+                pairs[pairs.count - 1].text += "\n\n" + cleaned
+            } else {
+                pairs.append((role: message.role, text: cleaned))
+            }
+        }
+        while pairs.first?.role == .assistant {
+            pairs.removeFirst()
+        }
+        while pairs.last?.role == .user {
+            pairs.removeLast()
+        }
+        return pairs.map { pair in
+            Message(pair.text, role: pair.role == .user ? .user : .model)
+        }
+    }
+
+    private func messageThinkingConfig(settings: SettingsStore) -> ThinkingConfig? {
+        guard capabilities?.supportsThinking ?? false else { return nil }
+        return ThinkingConfig(
+            enableThinking: settings.thinkingEnabled,
+            thinkingTokenBudget: settings.thinkingEnabled ? settings.thinkingBudget : 0
+        )
+    }
+
+    private func effectiveMaxOutputTokens(settings: SettingsStore) -> Int {
+        let limit = contextLimit > 0 ? contextLimit : max(2048, settings.contextTokens)
+        let room = max(256, limit - 1024)
+        return min(max(128, settings.maxOutputTokens), room)
+    }
+
+    // MARK: Streaming a turn
+
+    /// Streams a complete agent turn for `prompt`. Native automatic tool calling
+    /// executes our web tools and reports them as `.tool` events; the model then
+    /// continues until it produces its final answer.
+    func streamTurn(chat: ChatSession, prompt: String, settings: SettingsStore) -> AsyncThrowingStream<LLMStreamEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task { @MainActor [weak self] in
+                guard let self else {
+                    continuation.finish()
+                    return
+                }
+                do {
+                    let activeConversation = try await self.makeConversation(chat: chat, settings: settings)
+                    let startTokens = (try? activeConversation.getTokenCount()) ?? 0
+                    self.toolBus.setHandler { activity in
+                        continuation.yield(.tool(activity))
+                    }
+                    defer { self.toolBus.setHandler(nil) }
+
+                    let startedAt = Date()
+                    var firstTokenAt: Date?
+                    var finishReason: String?
+
+                    let stream = activeConversation.sendMessageStream(
+                        Message(prompt),
+                        maxOutputTokens: self.effectiveMaxOutputTokens(settings: settings),
+                        thinkingConfig: self.messageThinkingConfig(settings: settings)
+                    )
+
+                    for try await chunk in stream {
+                        if Task.isCancelled { break }
+                        if let reason = chunk.finishReason {
+                            finishReason = reason
+                            continue
+                        }
+                        for (channel, value) in chunk.channels where channel != "tool_call" && !value.isEmpty {
+                            if firstTokenAt == nil { firstTokenAt = Date() }
+                            continuation.yield(.thinking(value))
+                        }
+                        for content in chunk.contents {
+                            if case .text(let text) = content, !text.isEmpty {
+                                if firstTokenAt == nil { firstTokenAt = Date() }
+                                continuation.yield(.text(text))
+                            }
+                        }
+                    }
+
+                    if Task.isCancelled {
+                        continuation.finish(throwing: CancellationError())
+                        return
+                    }
+                    guard finishReason != nil, activeConversation.isAlive else {
+                        continuation.finish(throwing: CancellationError())
+                        return
+                    }
+
+                    let endTokens = (try? activeConversation.getTokenCount()) ?? startTokens
+                    let finishedAt = Date()
+                    let totalDuration = finishedAt.timeIntervalSince(startedAt)
+                    let timeToFirstToken = firstTokenAt.map { $0.timeIntervalSince(startedAt) }
+                    let delta = max(0, endTokens - startTokens)
+                    let decodeSeconds = max(0.001, totalDuration - (timeToFirstToken ?? 0))
+                    let tokensPerSecond = delta > 0 ? Double(delta) / decodeSeconds : nil
+
+                    continuation.yield(.finished(LLMFinishInfo(
+                        finishReason: finishReason,
+                        totalDuration: totalDuration,
+                        timeToFirstToken: timeToFirstToken,
+                        contextTokens: endTokens,
+                        completionTokens: delta > 0 ? delta : nil,
+                        tokensPerSecond: tokensPerSecond
+                    )))
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish(throwing: CancellationError())
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { @Sendable _ in
+                task.cancel()
+            }
+        }
+    }
+
+    // MARK: Ephemeral completion (context compaction)
+
+    /// Runs a single non-streaming, tool-free completion on a temporary
+    /// conversation, then closes it. Used to summarize older turns.
+    func completeEphemeral(systemPrompt: String, userPrompt: String, maxOutputTokens: Int, settings: SettingsStore) async throws -> String {
+        guard let engine else { throw LLMEngineError.notReady }
+        await resetConversation()
+        let sampler = try SamplerConfig(topK: 40, topP: 0.9, temperature: 0.2)
+        let supportsThinking = capabilities?.supportsThinking ?? false
+        let noThinking = ThinkingConfig(enableThinking: false, thinkingTokenBudget: 0)
+        let config = ConversationConfig(
+            systemMessage: Message(systemPrompt, role: .system),
+            samplerConfig: sampler,
+            thinkingConfig: supportsThinking ? noThinking : nil,
+            automaticToolCalling: false
+        )
+        let temporary = try await engine.createConversation(with: config)
+        conversation = temporary
+        conversationChatID = nil
+        conversationAgentMode = nil
+        do {
+            let response = try await temporary.sendMessage(
+                Message(userPrompt),
+                maxOutputTokens: maxOutputTokens,
+                thinkingConfig: supportsThinking ? noThinking : nil
+            )
+            let text = response.toString.trimmingCharacters(in: .whitespacesAndNewlines)
+            await resetConversation()
+            return text
+        } catch {
+            await resetConversation()
+            throw error
+        }
+    }
+}

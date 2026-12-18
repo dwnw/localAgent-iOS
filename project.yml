@@ -43,6 +43,15 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         UIRequiresFullScreen: false
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: com.google.litert.lm
+            UTTypeDescription: LiteRT-LM Model
+            UTTypeConformsTo:
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - litertlm
+        UIApplicationSupportsIndirectInputEvents: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.dwnw.localagent

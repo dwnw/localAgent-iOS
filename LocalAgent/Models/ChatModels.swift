@@ -1,0 +1,440 @@
+import Foundation
+import Observation
+
+// MARK: - Chat transcript models
+
+enum ChatRole: String, Codable, Hashable {
+    case user
+    case assistant
+    case notice
+}
+
+enum NoticeKind: String, Codable, Hashable {
+    case info
+    case warning
+    case error
+    case contextFull
+    case compaction
+}
+
+enum ToolActivityStatus: String, Codable, Hashable {
+    case running
+    case succeeded
+    case failed
+}
+
+struct SourceReference: Codable, Hashable, Identifiable {
+    let title: String
+    let url: URL
+    let domain: String
+    let snippet: String?
+
+    var id: String { url.absoluteString }
+
+    init(title: String, url: URL, snippet: String? = nil) {
+        self.title = title
+        self.url = url
+        self.domain = url.host?.replacingOccurrences(of: "www.", with: "") ?? url.absoluteString
+        self.snippet = snippet
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case title, url, domain, snippet
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        title = try container.decode(String.self, forKey: .title)
+        url = try container.decode(URL.self, forKey: .url)
+        let decodedDomain = try container.decodeIfPresent(String.self, forKey: .domain)
+        domain = decodedDomain ?? url.host?.replacingOccurrences(of: "www.", with: "") ?? url.absoluteString
+        snippet = try container.decodeIfPresent(String.self, forKey: .snippet)
+    }
+}
+
+struct ToolActivity: Codable, Hashable, Identifiable {
+    let id: UUID
+    let toolName: String
+    let displayName: String
+    let iconName: String
+    /// The query, URL or other human-readable argument summary.
+    let detail: String
+    var status: ToolActivityStatus
+    var resultSummary: String?
+    var resultPreview: String?
+    var sources: [SourceReference]
+    let startedAt: Date
+    var finishedAt: Date?
+    var duration: Double?
+
+    init(
+        id: UUID = UUID(),
+        toolName: String,
+        displayName: String,
+        iconName: String,
+        detail: String,
+        status: ToolActivityStatus = .running,
+        resultSummary: String? = nil,
+        resultPreview: String? = nil,
+        sources: [SourceReference] = [],
+        startedAt: Date = Date(),
+        finishedAt: Date? = nil,
+        duration: Double? = nil
+    ) {
+        self.id = id
+        self.toolName = toolName
+        self.displayName = displayName
+        self.iconName = iconName
+        self.detail = detail
+        self.status = status
+        self.resultSummary = resultSummary
+        self.resultPreview = resultPreview
+        self.sources = sources
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.duration = duration
+    }
+}
+
+struct MessageStats: Codable, Hashable {
+    var tokensPerSecond: Double?
+    var timeToFirstToken: Double?
+    var totalDuration: Double?
+    var completionTokens: Int?
+}
+
+struct ChatMessage: Codable, Identifiable, Hashable {
+    let id: UUID
+    let role: ChatRole
+    var text: String
+    /// Reasoning ("thought" channel) for assistant messages, or the memory note
+    /// for a compaction notice.
+    var thinking: String
+    var toolActivities: [ToolActivity]
+    var sources: [SourceReference]
+    let createdAt: Date
+    var isStreaming: Bool
+    var isError: Bool
+    var notice: String?
+    var noticeKind: NoticeKind?
+    var finishReason: String?
+    var stats: MessageStats?
+
+    init(
+        id: UUID = UUID(),
+        role: ChatRole,
+        text: String = "",
+        thinking: String = "",
+        toolActivities: [ToolActivity] = [],
+        sources: [SourceReference] = [],
+        createdAt: Date = Date(),
+        isStreaming: Bool = false,
+        isError: Bool = false,
+        notice: String? = nil,
+        noticeKind: NoticeKind? = nil,
+        finishReason: String? = nil,
+        stats: MessageStats? = nil
+    ) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.thinking = thinking
+        self.toolActivities = toolActivities
+        self.sources = sources
+        self.createdAt = createdAt
+        self.isStreaming = isStreaming
+        self.isError = isError
+        self.notice = notice
+        self.noticeKind = noticeKind
+        self.finishReason = finishReason
+        self.stats = stats
+    }
+
+    static func user(_ text: String) -> ChatMessage {
+        ChatMessage(role: .user, text: text)
+    }
+
+    static func assistantPlaceholder(id: UUID = UUID()) -> ChatMessage {
+        ChatMessage(id: id, role: .assistant, isStreaming: true)
+    }
+
+    static func compactionNotice(summary: String) -> ChatMessage {
+        ChatMessage(
+            role: .notice,
+            text: "Earlier turns were condensed into a memory summary to free up context. The full transcript is still visible above.",
+            thinking: summary,
+            noticeKind: .compaction
+        )
+    }
+
+    /// Merges newly discovered sources, keeping the first occurrence of each URL.
+    mutating func mergeSources(_ incoming: [SourceReference]) {
+        guard !incoming.isEmpty else { return }
+        var seen = Set(sources.map { $0.url.absoluteString })
+        for source in incoming where !seen.contains(source.url.absoluteString) {
+            sources.append(source)
+            seen.insert(source.url.absoluteString)
+        }
+    }
+}
+
+struct ChatSession: Codable, Identifiable, Hashable {
+    let id: UUID
+    var title: String
+    var createdAt: Date
+    var updatedAt: Date
+    var messages: [ChatMessage]
+    /// Last measured KV-cache token count for this chat (valid for `lastModelID`).
+    var contextTokens: Int
+    var lastModelID: String?
+    /// A compact summary that replaces messages before `compactedThroughCount`
+    /// when the native conversation is rebuilt.
+    var memorySummary: String?
+    var compactedThroughCount: Int
+    var memoryUpdatedAt: Date?
+
+    init(
+        id: UUID = UUID(),
+        title: String = "",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        messages: [ChatMessage] = [],
+        contextTokens: Int = 0,
+        lastModelID: String? = nil,
+        memorySummary: String? = nil,
+        compactedThroughCount: Int = 0,
+        memoryUpdatedAt: Date? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.messages = messages
+        self.contextTokens = contextTokens
+        self.lastModelID = lastModelID
+        self.memorySummary = memorySummary
+        self.compactedThroughCount = compactedThroughCount
+        self.memoryUpdatedAt = memoryUpdatedAt
+    }
+
+    var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "New chat" : trimmed
+    }
+
+    var previewText: String {
+        guard let last = messages.last(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            return "No messages yet"
+        }
+        let prefix = last.role == .user ? "You: " : ""
+        let singleLine = last.text
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix + String(singleLine.prefix(110))
+    }
+
+    var hasVisibleConversation: Bool {
+        messages.contains { $0.role == .user || ($0.role == .assistant && !$0.text.isEmpty) }
+    }
+
+    static func makeTitle(from prompt: String) -> String {
+        var cleaned = prompt
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while let first = cleaned.first, first.isPunctuation || first.isWhitespace {
+            cleaned.removeFirst()
+        }
+        guard !cleaned.isEmpty else { return "New chat" }
+        if cleaned.count <= 46 { return cleaned }
+        let prefix = cleaned.prefix(46)
+        if let lastSpace = prefix.lastIndex(of: " "), prefix.distance(from: prefix.startIndex, to: lastSpace) > 24 {
+            return String(prefix[..<lastSpace]).trimmingCharacters(in: .whitespaces) + "…"
+        }
+        return String(prefix).trimmingCharacters(in: .whitespaces) + "…"
+    }
+}
+
+// MARK: - Chat persistence
+
+@MainActor
+@Observable
+final class ChatStore {
+    var chats: [ChatSession] = []
+    var currentChatID: UUID?
+
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private let fileURL: URL
+
+    init(fileURL: URL? = nil) {
+        self.fileURL = fileURL ?? ModelStorage.chatStoreURL
+        load()
+        if chats.isEmpty {
+            let chat = ChatSession()
+            chats = [chat]
+            currentChatID = chat.id
+        } else if currentChatID == nil || !chats.contains(where: { $0.id == currentChatID }) {
+            currentChatID = sortedChats.first?.id
+        }
+    }
+
+    var sortedChats: [ChatSession] {
+        chats.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    var currentChat: ChatSession? {
+        guard let id = currentChatID else { return nil }
+        return chats.first { $0.id == id }
+    }
+
+    var currentIndex: Int? {
+        guard let id = currentChatID else { return nil }
+        return chats.firstIndex { $0.id == id }
+    }
+
+    // MARK: Loading & saving
+
+    private func load() {
+        guard let data = try? Data(contentsOf: fileURL) else { return }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let decoded = try? decoder.decode([ChatSession].self, from: data) else { return }
+        let now = Date()
+        chats = decoded.map { chat in
+            var normalized = chat
+            for index in normalized.messages.indices {
+                normalized.messages[index].isStreaming = false
+                let message = normalized.messages[index]
+                if message.role == .assistant,
+                   message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   message.thinking.isEmpty,
+                   message.toolActivities.isEmpty,
+                   message.notice == nil {
+                    normalized.messages[index].isError = true
+                    normalized.messages[index].notice = "This response was interrupted. Tap Retry below or send your message again."
+                    normalized.messages[index].noticeKind = .warning
+                }
+                for toolIndex in normalized.messages[index].toolActivities.indices
+                where normalized.messages[index].toolActivities[toolIndex].status == .running {
+                    normalized.messages[index].toolActivities[toolIndex].status = .failed
+                    normalized.messages[index].toolActivities[toolIndex].resultSummary = "Interrupted"
+                }
+            }
+            if normalized.compactedThroughCount > normalized.messages.count {
+                normalized.compactedThroughCount = 0
+                normalized.memorySummary = nil
+            }
+            if normalized.updatedAt > now { normalized.updatedAt = now }
+            return normalized
+        }
+        currentChatID = sortedChats.first?.id
+    }
+
+    func scheduleSave() {
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.saveNow()
+        }
+    }
+
+    func saveNow() {
+        saveTask?.cancel()
+        saveTask = nil
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        guard let data = try? encoder.encode(chats) else { return }
+        try? FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    // MARK: Mutations
+
+    @discardableResult
+    func createNewChat() -> ChatSession {
+        if let current = currentChat, current.messages.isEmpty {
+            return current
+        }
+        let chat = ChatSession()
+        chats.insert(chat, at: 0)
+        currentChatID = chat.id
+        saveNow()
+        return chat
+    }
+
+    func selectChat(_ id: UUID) {
+        guard chats.contains(where: { $0.id == id }) else { return }
+        currentChatID = id
+    }
+
+    func setTitle(_ title: String, for id: UUID) {
+        guard let index = chats.firstIndex(where: { $0.id == id }) else { return }
+        chats[index].title = title
+        chats[index].updatedAt = Date()
+    }
+
+    func appendMessages(_ messages: [ChatMessage], to id: UUID) {
+        guard let index = chats.firstIndex(where: { $0.id == id }) else { return }
+        chats[index].messages.append(contentsOf: messages)
+        chats[index].updatedAt = Date()
+    }
+
+    func updateMessage(chatID: UUID, messageID: UUID, _ body: (inout ChatMessage) -> Void) {
+        guard let chatIndex = chats.firstIndex(where: { $0.id == chatID }),
+              let messageIndex = chats[chatIndex].messages.firstIndex(where: { $0.id == messageID })
+        else { return }
+        body(&chats[chatIndex].messages[messageIndex])
+        chats[chatIndex].updatedAt = Date()
+        scheduleSave()
+    }
+
+    func mutateChat(_ id: UUID, _ body: (inout ChatSession) -> Void) {
+        guard let index = chats.firstIndex(where: { $0.id == id }) else { return }
+        body(&chats[index])
+    }
+
+    func removeMessage(chatID: UUID, messageID: UUID) {
+        guard let chatIndex = chats.firstIndex(where: { $0.id == chatID }) else { return }
+        chats[chatIndex].messages.removeAll { $0.id == messageID }
+        chats[chatIndex].updatedAt = Date()
+        scheduleSave()
+    }
+
+    /// Deletes a chat. Returns true when the current chat was removed.
+    @discardableResult
+    func deleteChat(_ id: UUID) -> Bool {
+        let wasCurrent = currentChatID == id
+        chats.removeAll { $0.id == id }
+        if chats.isEmpty {
+            let chat = ChatSession()
+            chats = [chat]
+            currentChatID = chat.id
+        } else if wasCurrent {
+            currentChatID = sortedChats.first?.id
+        }
+        saveNow()
+        return wasCurrent
+    }
+
+    @discardableResult
+    func deleteAllChats() -> ChatSession {
+        let chat = ChatSession()
+        chats = [chat]
+        currentChatID = chat.id
+        saveNow()
+        return chat
+    }
+
+    func removeIncompletePlaceholders(chatID: UUID) {
+        guard let index = chats.firstIndex(where: { $0.id == chatID }) else { return }
+        chats[index].messages.removeAll {
+            $0.role == .assistant && $0.isError && $0.text.isEmpty && $0.toolActivities.isEmpty
+        }
+        scheduleSave()
+    }
+}

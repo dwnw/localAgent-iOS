@@ -1,10 +1,14 @@
 import SwiftUI
 
 @main
+@MainActor
 struct LocalAgentApp: App {
+    @State private var app = AppModel()
+
     var body: some Scene {
         WindowGroup {
-            Text("LocalAgent")
+            RootView()
+                .environment(app)
         }
     }
 }
