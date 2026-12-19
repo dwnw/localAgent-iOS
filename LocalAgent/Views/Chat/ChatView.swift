@@ -11,11 +11,14 @@ final class ChatScrollController {
     private(set) var isNearBottom = true
     private(set) var isUserInteracting = false
     private(set) var autoFollow = true
+    private var autoFollowPaused = false
     private var lastContentSize: CGSize = .zero
+    private var lastBoundsSize: CGSize = .zero
 
     func attach(_ scrollView: UIScrollView) {
         self.scrollView = scrollView
         lastContentSize = scrollView.contentSize
+        lastBoundsSize = scrollView.bounds.size
         if autoFollow {
             scrollToBottom(animated: false, force: true)
         }
@@ -30,8 +33,17 @@ final class ChatScrollController {
     func startFollowing(animated: Bool = false) {
         isUserInteracting = false
         autoFollow = true
+        autoFollowPaused = false
         setNearBottom(true)
         scrollToBottom(animated: animated, force: true)
+    }
+
+    /// Stops auto-follow when the user expands or collapses a section. Without
+    /// this, layout growth would yank the transcript to the bottom and fight
+    /// the user's scroll gesture.
+    func pauseAutoFollow() {
+        autoFollow = false
+        autoFollowPaused = true
     }
 
     func scrollToBottomIfFollowing() {
@@ -58,15 +70,17 @@ final class ChatScrollController {
         isUserInteracting = active
         if active {
             autoFollow = false
+            autoFollowPaused = false
         } else if isNearBottom {
             autoFollow = true
+            autoFollowPaused = false
             scrollToBottom(animated: false, force: false)
         }
     }
 
     func updateNearBottom(_ near: Bool) {
         setNearBottom(near)
-        if near, !isUserInteracting {
+        if near, !isUserInteracting, !autoFollowPaused {
             autoFollow = true
         } else if !near, isUserInteracting {
             autoFollow = false
@@ -82,15 +96,17 @@ final class ChatScrollController {
     func contentGeometryChanged() {
         guard let scrollView else { return }
         let contentChanged = scrollView.contentSize != lastContentSize
+        let boundsChanged = scrollView.bounds.size != lastBoundsSize
         lastContentSize = scrollView.contentSize
-        guard autoFollow, !isUserInteracting else { return }
+        lastBoundsSize = scrollView.bounds.size
+        guard autoFollow, !isUserInteracting, contentChanged || boundsChanged else { return }
         let insetTop = scrollView.adjustedContentInset.top
         let insetBottom = scrollView.adjustedContentInset.bottom
         let targetY = max(
             -insetTop,
             scrollView.contentSize.height - scrollView.bounds.height + insetBottom
         )
-        if contentChanged || abs(scrollView.contentOffset.y - targetY) > 1 {
+        if abs(scrollView.contentOffset.y - targetY) > 1 {
             scrollView.setContentOffset(
                 CGPoint(x: scrollView.contentOffset.x, y: targetY),
                 animated: false
@@ -513,7 +529,8 @@ struct ChatView: View {
                         MessageRow(
                             message: message,
                             expandedReasoningIDs: $expandedReasoningIDs,
-                            expandedToolIDs: $expandedToolIDs
+                            expandedToolIDs: $expandedToolIDs,
+                            onSectionToggle: { scrollController.pauseAutoFollow() }
                         )
                         .id(message.id)
                     }
@@ -540,9 +557,6 @@ struct ChatView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                 scrollController.scrollToBottomIfFollowing()
             }
-        }
-        .onChange(of: app.scrollTick) { _, _ in
-            scrollController.contentGeometryChanged()
         }
         .overlay(alignment: .bottomTrailing) {
             if !isNearBottom {

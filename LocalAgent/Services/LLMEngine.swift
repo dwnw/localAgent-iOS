@@ -618,6 +618,7 @@ final class LLMEngine {
                         var roundLastTokenCount = 0
                         var roundCompletionTokens = 0
                         var roundFirstTokenAt: Date?
+                        var announcedKind = ""
 
                         /// `getTokenCount()` includes the KV-cache prompt prefill.
                         /// Anchor the baseline on the first streamed token so prompt
@@ -665,30 +666,54 @@ final class LLMEngine {
                             if !chunk.toolCalls.isEmpty {
                                 stepToolCalls.append(contentsOf: chunk.toolCalls)
                             }
+                            var chunkThinking = ""
                             for (channel, value) in chunk.channels where channel != "tool_call" && !value.isEmpty {
-                                pendingThinking += value
-                                roundStreamedCharacters += value.count
+                                chunkThinking += value
                             }
+                            var chunkText = ""
                             for content in chunk.contents {
                                 if case .text(let text) = content, !text.isEmpty {
-                                    pendingText += text
-                                    roundStreamedCharacters += text.count
+                                    chunkText += text
                                 }
+                            }
+                            // Update the visible phase from the raw chunk as soon
+                            // as it arrives, before coalescing the text for UI.
+                            if !chunkThinking.isEmpty, announcedKind != "thinking" {
+                                announcedKind = "thinking"
+                                continuation.yield(.phase("Thinking…"))
+                                await Task.yield()
+                            } else if !chunkText.isEmpty, chunkThinking.isEmpty, announcedKind != "text" {
+                                announcedKind = "text"
+                                continuation.yield(.phase("Generating…"))
+                                await Task.yield()
+                            }
+                            if !chunkThinking.isEmpty {
+                                pendingThinking += chunkThinking
+                                roundStreamedCharacters += chunkThinking.count
+                            }
+                            if !chunkText.isEmpty {
+                                pendingText += chunkText
+                                roundStreamedCharacters += chunkText.count
                             }
                             let now = Date()
                             if !pendingText.isEmpty || !pendingThinking.isEmpty {
-                                if roundFirstTokenAt == nil {
+                                let isFirstChunk = roundFirstTokenAt == nil
+                                if isFirstChunk {
                                     roundFirstTokenAt = now
                                     if firstTokenAt == nil { firstTokenAt = now }
                                     lastMetricsAt = now
                                     lastMetricsTotalTokens = totalCompletionTokens
                                 }
-                                if now.timeIntervalSince(lastFlush) >= 0.04
-                                    || pendingText.count + pendingThinking.count >= 24 {
+                                if isFirstChunk
+                                    || now.timeIntervalSince(lastFlush) >= 0.06
+                                    || pendingText.count + pendingThinking.count >= 48 {
                                     flushPending(at: now)
                                 }
                                 updateRoundMetrics(now: now)
                             }
+                            // Let the UI consume this chunk even when the native
+                            // stream delivers a burst of buffered tokens.
+                            await Task.yield()
                         }
 
                         if Task.isCancelled { break }

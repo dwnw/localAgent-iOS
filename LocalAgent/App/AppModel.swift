@@ -660,20 +660,20 @@ final class AppModel {
                     }
 
                 case .thinking(let delta):
-                    chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
-                        message.appendThinkingDelta(delta)
-                    }
                     if generationPhase != "Thinking…" {
                         generationPhase = "Thinking…"
+                    }
+                    chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
+                        message.appendThinkingDelta(delta)
                     }
                     scrollTick &+= 1
 
                 case .text(let delta):
-                    chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
-                        message.appendTextDelta(delta)
-                    }
                     if generationPhase != "Generating…" {
                         generationPhase = "Generating…"
+                    }
+                    chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
+                        message.appendTextDelta(delta)
                     }
                     scrollTick &+= 1
 
@@ -700,6 +700,9 @@ final class AppModel {
                     liveElapsedSeconds = info.totalDuration
                     generationPhase = nil
                 }
+                // Keep the main actor responsive so phase changes and scroll
+                // updates render even while tokens arrive in bursts.
+                await Task.yield()
             }
 
             if finishedNormally, let info = finishInfo {

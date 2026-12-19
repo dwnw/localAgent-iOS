@@ -212,24 +212,22 @@ struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
 
     mutating func appendThinkingDelta(_ delta: String) {
         thinking += delta
-        var current = parts ?? []
-        if let lastIndex = current.indices.last, current[lastIndex].kind == .thinking {
-            current[lastIndex].text += delta
+        if parts == nil { parts = [] }
+        if let lastIndex = parts?.indices.last, parts?[lastIndex].kind == .thinking {
+            parts?[lastIndex].text += delta
         } else {
-            current.append(MessagePart(kind: .thinking, text: delta))
+            parts?.append(MessagePart(kind: .thinking, text: delta))
         }
-        parts = current
     }
 
     mutating func appendTextDelta(_ delta: String) {
         text += delta
-        var current = parts ?? []
-        if let lastIndex = current.indices.last, current[lastIndex].kind == .text {
-            current[lastIndex].text += delta
+        if parts == nil { parts = [] }
+        if let lastIndex = parts?.indices.last, parts?[lastIndex].kind == .text {
+            parts?[lastIndex].text += delta
         } else {
-            current.append(MessagePart(kind: .text, text: delta))
+            parts?.append(MessagePart(kind: .text, text: delta))
         }
-        parts = current
     }
 
     mutating func upsertToolActivity(_ activity: ToolActivity) {
@@ -237,9 +235,8 @@ struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
             toolActivities[index] = activity
         } else {
             toolActivities.append(activity)
-            var current = parts ?? []
-            current.append(MessagePart(kind: .tool, toolActivityID: activity.id))
-            parts = current
+            if parts == nil { parts = [] }
+            parts?.append(MessagePart(kind: .tool, toolActivityID: activity.id))
         }
         mergeSources(activity.sources)
     }
@@ -411,11 +408,18 @@ final class ChatStore {
     }
 
     func scheduleSave() {
-        saveTask?.cancel()
+        // Coalesce streaming mutations instead of cancelling and recreating a
+        // save task on every token.
+        guard saveTask == nil else { return }
         saveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard !Task.isCancelled else { return }
-            self?.saveNow()
+            guard let self else { return }
+            guard !Task.isCancelled else {
+                self.saveTask = nil
+                return
+            }
+            self.saveTask = nil
+            self.saveNow()
         }
     }
 

@@ -6,6 +6,7 @@ struct MessageRow: View {
     let message: ChatMessage
     @Binding var expandedReasoningIDs: Set<UUID>
     @Binding var expandedToolIDs: Set<UUID>
+    let onSectionToggle: () -> Void
 
     var body: some View {
         switch message.role {
@@ -15,7 +16,8 @@ struct MessageRow: View {
             AssistantMessageRow(
                 message: message,
                 expandedReasoningIDs: $expandedReasoningIDs,
-                expandedToolIDs: $expandedToolIDs
+                expandedToolIDs: $expandedToolIDs,
+                onSectionToggle: onSectionToggle
             )
         case .notice:
             CompactionNoticeRow(message: message)
@@ -62,6 +64,7 @@ struct AssistantMessageRow: View {
     let message: ChatMessage
     @Binding var expandedReasoningIDs: Set<UUID>
     @Binding var expandedToolIDs: Set<UUID>
+    let onSectionToggle: () -> Void
 
     @State private var copied = false
 
@@ -74,7 +77,7 @@ struct AssistantMessageRow: View {
             return parts.contains { part in
                 switch part.kind {
                 case .thinking:
-                    return !part.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    return !part.text.isEmpty
                 case .text:
                     return !part.text.isEmpty
                 case .tool:
@@ -115,12 +118,13 @@ struct AssistantMessageRow: View {
                 ForEach(parts) { part in
                     switch part.kind {
                     case .thinking:
-                        if !part.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if !part.text.isEmpty {
                             ThinkingSection(
                                 id: part.id,
                                 text: part.text,
                                 isActive: message.isStreaming && part.id == parts.last?.id,
-                                expandedIDs: $expandedReasoningIDs
+                                expandedIDs: $expandedReasoningIDs,
+                                onToggle: onSectionToggle
                             )
                         }
                     case .text:
@@ -132,7 +136,8 @@ struct AssistantMessageRow: View {
                            let activity = message.toolActivities.first(where: { $0.id == activityID }) {
                             ToolActivitySection(
                                 activities: [activity],
-                                expandedIDs: $expandedToolIDs
+                                expandedIDs: $expandedToolIDs,
+                                onToggle: onSectionToggle
                             )
                         }
                     }
@@ -143,14 +148,16 @@ struct AssistantMessageRow: View {
                         id: message.id,
                         text: message.thinking,
                         isActive: message.isStreaming && message.text.isEmpty && !hasRunningTool,
-                        expandedIDs: $expandedReasoningIDs
+                        expandedIDs: $expandedReasoningIDs,
+                        onToggle: onSectionToggle
                     )
                 }
 
                 if !message.toolActivities.isEmpty {
                     ToolActivitySection(
                         activities: message.toolActivities,
-                        expandedIDs: $expandedToolIDs
+                        expandedIDs: $expandedToolIDs,
+                        onToggle: onSectionToggle
                     )
                 }
 
@@ -222,6 +229,7 @@ struct ThinkingSection: View {
     let text: String
     let isActive: Bool
     @Binding var expandedIDs: Set<UUID>
+    let onToggle: () -> Void
 
     private var expanded: Bool {
         expandedIDs.contains(id)
@@ -230,12 +238,11 @@ struct ThinkingSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    if expandedIDs.contains(id) {
-                        expandedIDs.remove(id)
-                    } else {
-                        expandedIDs.insert(id)
-                    }
+                onToggle()
+                if expandedIDs.contains(id) {
+                    expandedIDs.remove(id)
+                } else {
+                    expandedIDs.insert(id)
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -257,18 +264,18 @@ struct ThinkingSection: View {
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                     Spacer(minLength: 0)
                 }
-                .padding(.vertical, 2)
+                .frame(minHeight: 32)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if expanded {
-                Text(text.trimmingCharacters(in: .whitespacesAndNewlines))
+                Text(text)
                     .font(.system(size: 13.5))
                     .foregroundStyle(Theme.secondaryLabel)
                     .lineSpacing(3)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .allowsHitTesting(false)
                     .padding(.leading, 11)
                     .overlay(alignment: .leading) {
                         RoundedRectangle(cornerRadius: 1.5)
@@ -286,13 +293,15 @@ struct ThinkingSection: View {
 struct ToolActivitySection: View {
     let activities: [ToolActivity]
     @Binding var expandedIDs: Set<UUID>
+    let onToggle: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(activities) { activity in
                 VStack(alignment: .leading, spacing: 6) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.16)) { toggle(activity.id) }
+                        onToggle()
+                        toggle(activity.id)
                     } label: {
                         HStack(spacing: 7) {
                             statusIcon(activity)
@@ -307,6 +316,7 @@ struct ToolActivitySection: View {
                                 .rotationEffect(.degrees(expandedIDs.contains(activity.id) ? 90 : 0))
                             Spacer(minLength: 0)
                         }
+                        .frame(minHeight: 32)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
