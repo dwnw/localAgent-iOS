@@ -172,7 +172,7 @@ final class TextProcessingTests: XCTestCase {
         let markdown = """
         Spec | Value
         --- | ---
-        Camera \| Zoom | 5x
+        Camera \\| Zoom | 5x
         """
         let blocks = MarkdownParser.parse(markdown)
         XCTAssertEqual(
