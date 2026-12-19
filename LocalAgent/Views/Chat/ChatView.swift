@@ -2,6 +2,13 @@ import Foundation
 import SwiftUI
 import UIKit
 
+private struct ChatContainerWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 /// Owns auto-follow and direct UIScrollView scrolling. Scrolling the underlying
 /// scroll view only when its content size grows avoids the per-token
 /// `ScrollViewReader` churn that made scrolling feel frozen and swallowed taps.
@@ -311,64 +318,88 @@ struct ChatView: View {
     @State private var scrollController = ChatScrollController()
     @State private var expandedReasoningIDs: Set<UUID> = []
     @State private var expandedToolIDs: Set<UUID> = []
+    @State private var containerWidth: CGFloat = 390
     @FocusState private var composerFocused: Bool
 
     var body: some View {
-        GeometryReader { geometry in
-            ZStack(alignment: .leading) {
-                chatLayer
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        composer
-                    }
+        // Read the streaming state directly in ChatView.body so SwiftUI
+        // definitely invalidates this view even though the transcript and
+        // composer live inside escaping view-builder closures.
+        let _ = app.chatStore.revision
+        let _ = app.generationPhase
+        let _ = app.liveTokensPerSecond
+        let _ = app.liveMemoryBytes
+        let _ = app.liveElapsedSeconds
+        let _ = app.isGenerating
+        let _ = app.isCompacting
+        let _ = app.isStopping
+        let _ = expandedReasoningIDs
+        let _ = expandedToolIDs
+        let _ = isNearBottom
 
-                if app.isChatsOpen {
-                    Color.black.opacity(0.28)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            app.closeChats()
-                        }
-                        .transition(.opacity)
-                        .zIndex(1)
-
-                    HistoryView()
-                        .environment(app)
-                        .frame(width: drawerWidth(for: geometry.size.width))
-                        .frame(maxHeight: .infinity)
-                        .background(
-                            UnevenRoundedRectangle(
-                                bottomTrailingRadius: 16,
-                                topTrailingRadius: 16,
-                                style: .continuous
-                            )
-                            .fill(Theme.background)
-                        )
-                        .clipShape(
-                            UnevenRoundedRectangle(
-                                bottomTrailingRadius: 16,
-                                topTrailingRadius: 16,
-                                style: .continuous
-                            )
-                        )
-                        .shadow(color: Color.black.opacity(0.16), radius: 14, x: 4, y: 0)
-                        .transition(.move(edge: .leading))
-                        .zIndex(2)
+        ZStack(alignment: .leading) {
+            chatLayer
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    composer
                 }
-            }
-            .animation(.easeOut(duration: 0.22), value: app.isChatsOpen)
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 18)
-                    .onEnded { value in
-                        guard !app.isChatsOpen else { return }
-                        let horizontal = abs(value.translation.width) > abs(value.translation.height)
-                        guard horizontal,
-                              value.startLocation.x < 28,
-                              value.translation.width > 50 else { return }
-                        app.openChats()
+
+            if app.isChatsOpen {
+                Color.black.opacity(0.28)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        app.closeChats()
                     }
-            )
+                    .transition(.opacity)
+                    .zIndex(1)
+
+                HistoryView()
+                    .environment(app)
+                    .frame(width: drawerWidth(for: containerWidth))
+                    .frame(maxHeight: .infinity)
+                    .background(
+                        UnevenRoundedRectangle(
+                            bottomTrailingRadius: 16,
+                            topTrailingRadius: 16,
+                            style: .continuous
+                        )
+                        .fill(Theme.background)
+                    )
+                    .clipShape(
+                        UnevenRoundedRectangle(
+                            bottomTrailingRadius: 16,
+                            topTrailingRadius: 16,
+                            style: .continuous
+                        )
+                    )
+                    .shadow(color: Color.black.opacity(0.16), radius: 14, x: 4, y: 0)
+                    .transition(.move(edge: .leading))
+                    .zIndex(2)
+            }
         }
+        .animation(.easeOut(duration: 0.22), value: app.isChatsOpen)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 18)
+                .onEnded { value in
+                    guard !app.isChatsOpen else { return }
+                    let horizontal = abs(value.translation.width) > abs(value.translation.height)
+                    guard horizontal,
+                          value.startLocation.x < 28,
+                          value.translation.width > 50 else { return }
+                    app.openChats()
+                }
+        )
         .background(Theme.background.ignoresSafeArea())
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: ChatContainerWidthKey.self, value: proxy.size.width)
+            }
+        )
+        .onPreferenceChange(ChatContainerWidthKey.self) { width in
+            if width > 0, abs(width - containerWidth) > 0.5 {
+                containerWidth = width
+            }
+        }
         .toolbar(.hidden, for: .navigationBar)
         .sheet(item: $activeSheet) { sheet in
             switch sheet {

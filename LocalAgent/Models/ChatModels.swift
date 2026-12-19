@@ -332,6 +332,9 @@ struct ChatSession: Codable, Identifiable, Hashable, Sendable {
 final class ChatStore {
     var chats: [ChatSession] = []
     var currentChatID: UUID?
+    /// Explicit observable revision bumped on every transcript mutation so
+    /// views always refresh for streaming updates inside nested arrays.
+    var revision: Int = 0
 
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private let fileURL: URL
@@ -451,6 +454,7 @@ final class ChatStore {
         let chat = ChatSession()
         chats.insert(chat, at: 0)
         currentChatID = chat.id
+        revision &+= 1
         saveNow()
         return chat
     }
@@ -458,18 +462,21 @@ final class ChatStore {
     func selectChat(_ id: UUID) {
         guard chats.contains(where: { $0.id == id }) else { return }
         currentChatID = id
+        revision &+= 1
     }
 
     func setTitle(_ title: String, for id: UUID) {
         guard let index = chats.firstIndex(where: { $0.id == id }) else { return }
         chats[index].title = title
         chats[index].updatedAt = Date()
+        revision &+= 1
     }
 
     func appendMessages(_ messages: [ChatMessage], to id: UUID) {
         guard let index = chats.firstIndex(where: { $0.id == id }) else { return }
         chats[index].messages.append(contentsOf: messages)
         chats[index].updatedAt = Date()
+        revision &+= 1
     }
 
     func updateMessage(chatID: UUID, messageID: UUID, _ body: (inout ChatMessage) -> Void) {
@@ -478,18 +485,21 @@ final class ChatStore {
         else { return }
         body(&chats[chatIndex].messages[messageIndex])
         chats[chatIndex].updatedAt = Date()
+        revision &+= 1
         scheduleSave()
     }
 
     func mutateChat(_ id: UUID, _ body: (inout ChatSession) -> Void) {
         guard let index = chats.firstIndex(where: { $0.id == id }) else { return }
         body(&chats[index])
+        revision &+= 1
     }
 
     func removeMessages(chatID: UUID, ids: Set<UUID>) {
         guard let chatIndex = chats.firstIndex(where: { $0.id == chatID }) else { return }
         chats[chatIndex].messages.removeAll { ids.contains($0.id) }
         chats[chatIndex].updatedAt = Date()
+        revision &+= 1
         scheduleSave()
     }
 
@@ -508,6 +518,7 @@ final class ChatStore {
             chats.insert(draft, at: 0)
             currentChatID = draft.id
         }
+        revision &+= 1
         saveNow()
         return needsFreshDraft
     }
@@ -517,6 +528,7 @@ final class ChatStore {
         let chat = ChatSession()
         chats = [chat]
         currentChatID = chat.id
+        revision &+= 1
         saveNow()
         return chat
     }
@@ -526,6 +538,7 @@ final class ChatStore {
         chats[index].messages.removeAll {
             $0.role == .assistant && $0.isError && $0.text.isEmpty && $0.toolActivities.isEmpty
         }
+        revision &+= 1
         scheduleSave()
     }
 }
