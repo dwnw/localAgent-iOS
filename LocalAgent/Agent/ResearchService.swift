@@ -34,10 +34,8 @@ enum ResearchPlanner {
         ("review", ["review", "reviews", "rating", "pros", "cons", "opinion", "opinions"]),
         ("specs", [
             "spec", "specs", "specification", "specifications", "spec sheet",
-            "dimensions", "weight", "chipset", "ram", "storage", "mah",
-            "milliamp", "milliamp-hours", "battery capacity", "display",
-            "screen", "resolution", "refresh rate", "camera", "megapixel",
-            "processor", "cores", "charging"
+            "raw specs", "dimensions", "weight", "chipset", "ram", "storage",
+            "mah", "milliamp", "milliamp-hours", "battery capacity"
         ])
     ]
 
@@ -149,6 +147,15 @@ enum ResearchPlanner {
         if let entry = aspectLexicon.first(where: { $0.name == aspect }) {
             terms.formUnion(entry.keywords)
             terms.formUnion(tokenize(entry.keywords.joined(separator: " ")))
+        }
+        if aspect == "specs" {
+            terms.formUnion([
+                "mah", "milliamp", "mp", "megapixel", "gb", "tb", "inch",
+                "inches", "hz", "nits", "ppi", "resolution", "refresh",
+                "display", "screen", "battery", "camera", "processor",
+                "cores", "charging", "weight", "dimensions", "chipset",
+                "ram", "storage"
+            ])
         }
         return terms
     }

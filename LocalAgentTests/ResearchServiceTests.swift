@@ -361,11 +361,20 @@ final class ResearchServiceTests: XCTestCase {
         }
         let fetch: ResearchService.FetchOperation = { url, _ in
             guard let parsed = URL(string: url) else { throw PageFetchError.invalidURL }
-            if url.contains("official.example.com") || url.contains("gsmarena.example.com") {
+            if url.contains("official.example.com") {
                 return FetchedPage(
                     title: "Official specifications",
                     url: parsed,
-                    text: "iPhone 18 Pro specifications: 6.3-inch display and 4000 mAh battery. Samsung Galaxy S26 Ultra specifications: 6.9-inch display and 5000 mAh battery.",
+                    text: "Official Apple documentation lists iPhone 18 Pro display size 6.3 inches and battery 4000 mAh. Samsung Galaxy S26 Ultra display size 6.9 inches and battery 5000 mAh.",
+                    contentType: "text/html",
+                    truncated: false
+                )
+            }
+            if url.contains("gsmarena.example.com") {
+                return FetchedPage(
+                    title: "GSMArena specs",
+                    url: parsed,
+                    text: "GSMArena hands-on notes for the iPhone 18 Pro include a 6.3-inch screen and 4000 mAh cell.",
                     contentType: "text/html",
                     truncated: false
                 )
@@ -382,7 +391,7 @@ final class ResearchServiceTests: XCTestCase {
             )
         }
         let planner: @Sendable (ResearchObservation) async -> ResearchPlanStep? = { observation in
-            if observation.sourceSummaries.contains(where: { $0.contains("Official specifications") }) {
+            if observation.sourceSummaries.contains(where: { $0.contains("https://official.example.com/iphone-18-pro/specs") }) {
                 return ResearchPlanStep(thought: "Specs found", searchQueries: [], fetchURLs: [], done: true)
             }
             return ResearchPlanStep(
