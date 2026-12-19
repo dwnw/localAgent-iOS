@@ -276,7 +276,7 @@ final class ResearchServiceTests: XCTestCase {
         let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
         let search: ResearchService.SearchOperation = { query, _ in
             let lower = query.lowercased()
-            if lower.contains("specs review specs") {
+            if lower.contains("chipset ram") {
                 return [
                     SearchResult(
                         title: "iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications",
@@ -327,7 +327,7 @@ final class ResearchServiceTests: XCTestCase {
             now: fixedNow
         )
         XCTAssertGreaterThan(result.searches.count, 4)
-        XCTAssertTrue(result.searches.contains { $0.contains("specs review specs") })
+        XCTAssertTrue(result.searches.contains { $0.contains("full specifications battery mAh display size chipset ram") })
         XCTAssertTrue(result.sources.contains { $0.url == "https://specs.example.com/compare" })
         XCTAssertTrue(result.highlights.contains { $0.aspect == "specs" })
         XCTAssertTrue(result.trace.contains { $0.phase == "gap-search" })

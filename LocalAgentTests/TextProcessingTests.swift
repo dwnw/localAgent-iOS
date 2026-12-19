@@ -24,6 +24,13 @@ final class TextProcessingTests: XCTestCase {
         XCTAssertFalse(text.contains("color:red"))
     }
 
+    func testStripTagsKeepsTableCellSeparators() {
+        let html = "<table><tr><td>Battery</td><td>5000 mAh</td></tr><tr><td>Display</td><td>6.9-inch</td></tr></table>"
+        let text = HTMLText.stripTags(html)
+        XCTAssertTrue(text.contains("Battery | 5000 mAh"))
+        XCTAssertTrue(text.contains("Display | 6.9-inch"))
+    }
+
     func testExtractReadableTextPrefersArticle() {
         let html = """
         <html><head><title>  Example &amp; Co  </title><style>.a{}</style></head>

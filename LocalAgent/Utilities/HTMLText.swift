@@ -122,7 +122,7 @@ enum HTMLText {
         text = text.replacingRegex("<li\\b[^>]*>", with: "\n• ")
         text = text.replacingRegex("</(p|div|li|h[1-6]|tr|section|article|header|footer|blockquote|pre|table|ul|ol|dl|dt|dd|figure|figcaption)\\s*>", with: "\n")
         text = text.replacingRegex("<(p|div|h[1-6]|tr|section|article|blockquote|pre|ul|ol|table)\\b[^>]*>", with: "\n")
-        text = text.replacingRegex("</t[dh]\\s*>", with: "  ")
+        text = text.replacingRegex("</t[dh]\\s*>", with: " | ")
         text = text.removingRegex("<[^>]+>")
         text = decodeEntities(text)
         return normalizeWhitespace(text)

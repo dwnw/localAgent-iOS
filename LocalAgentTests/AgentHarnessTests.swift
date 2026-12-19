@@ -183,6 +183,31 @@ final class AgentHarnessTests: XCTestCase {
         )
         XCTAssertTrue(badCitation.needsRepair)
         XCTAssertEqual(badCitation.citations.invalidNumbers, [2])
+
+        let vague = AgentHarness.verifyAnswer(
+            "The iPhone has significantly better battery while Samsung wins on AI features [1].",
+            research: research
+        )
+        XCTAssertTrue(vague.needsRepair)
+        XCTAssertTrue(vague.missingAspects.contains("battery"))
+    }
+
+    func testSpecsQueryPlanningAndQuantitativeAspectDetection() {
+        let plan = ResearchPlanner.plan(
+            query: "Compare the latest iPhone and Samsung raw specs including battery mAh and display size",
+            now: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        XCTAssertTrue(plan.isComparison)
+        XCTAssertTrue(plan.requestedAspects.contains("specs"))
+        XCTAssertTrue(plan.searches.contains { $0.contains("official specifications battery mAh display size chipset") })
+        XCTAssertTrue(ResearchPlanner.hasQuantitativeEvidence(
+            for: "battery",
+            in: "The Galaxy S26 Ultra has a 5000 mAh battery."
+        ))
+        XCTAssertFalse(ResearchPlanner.hasQuantitativeEvidence(
+            for: "battery",
+            in: "The iPhone has significantly better battery life."
+        ))
     }
 
     func testEvidenceBudgetScalesWithContext() {

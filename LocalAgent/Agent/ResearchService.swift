@@ -32,7 +32,13 @@ enum ResearchPlanner {
         ("design", ["design", "build", "durability", "weight", "size", "materials", "colors", "colour"]),
         ("audio", ["audio", "speaker", "sound", "microphone"]),
         ("review", ["review", "reviews", "rating", "pros", "cons", "opinion", "opinions"]),
-        ("specs", ["spec", "specs", "specification", "specifications", "spec sheet", "dimensions", "weight", "chipset", "ram", "storage"])
+        ("specs", [
+            "spec", "specs", "specification", "specifications", "spec sheet",
+            "dimensions", "weight", "chipset", "ram", "storage", "mah",
+            "milliamp", "milliamp-hours", "battery capacity", "display",
+            "screen", "resolution", "refresh rate", "camera", "megapixel",
+            "processor", "cores", "charging"
+        ])
     ]
 
     static let defaultComparisonAspects = ["camera", "battery", "performance", "display", "price", "review"]
@@ -66,12 +72,28 @@ enum ResearchPlanner {
             if aspects.isEmpty { aspects = defaultComparisonAspects }
             let aspectWords = aspects.filter { $0 != "review" }.prefix(2).joined(separator: " ")
             let aspectSuffix = aspectWords.isEmpty ? "" : " \(aspectWords)"
-            var searches = [
-                "\(left) specs review \(year)",
-                "\(right) specs review \(year)",
-                "\(left) vs \(right) comparison review\(aspectSuffix) \(year)",
-                "\(left) \(right) pros and cons review \(year)"
-            ]
+            let lowerTrimmed = trimmed.lowercased()
+            let wantsRawSpecs = requestedAspects.contains("specs") ||
+                lowerTrimmed.contains("raw spec") ||
+                lowerTrimmed.contains("milliamp") ||
+                lowerTrimmed.contains("mah") ||
+                lowerTrimmed.contains("specification")
+            var searches: [String]
+            if wantsRawSpecs {
+                searches = [
+                    "\(left) official specifications battery mAh display size chipset \(year)",
+                    "\(right) official specifications battery mAh display size chipset \(year)",
+                    "\(left) vs \(right) full specifications comparison table \(year)",
+                    "\(left) \(right) specs battery capacity mAh"
+                ]
+            } else {
+                searches = [
+                    "\(left) specs review \(year)",
+                    "\(right) specs review \(year)",
+                    "\(left) vs \(right) comparison review\(aspectSuffix) \(year)",
+                    "\(left) \(right) pros and cons review \(year)"
+                ]
+            }
             searches = deduplicateSearches(searches)
             return Plan(
                 originalQuery: trimmed,
@@ -91,13 +113,18 @@ enum ResearchPlanner {
         let lower = query.lowercased()
         let aspects = extractAspects(from: query)
         var searches = [query]
-        if !lower.contains(year) {
-            searches.append("\(query) \(year)")
-        }
-        if !aspects.isEmpty {
-            searches.append("\(query) \(aspects.prefix(2).joined(separator: " "))")
-        } else if !lower.contains("review") && !lower.contains("facts") {
-            searches.append("\(query) facts explanation")
+        if aspects.contains("specs") {
+            searches.append("\(query) official specifications")
+            searches.append("\(query) battery mAh display size chipset specs \(year)")
+        } else {
+            if !lower.contains(year) {
+                searches.append("\(query) \(year)")
+            }
+            if !aspects.isEmpty {
+                searches.append("\(query) \(aspects.prefix(2).joined(separator: " "))")
+            } else if !lower.contains("review") && !lower.contains("facts") {
+                searches.append("\(query) facts explanation")
+            }
         }
         return Plan(
             originalQuery: query,
@@ -124,6 +151,30 @@ enum ResearchPlanner {
             terms.formUnion(tokenize(entry.keywords.joined(separator: " ")))
         }
         return terms
+    }
+
+    static func quantitativePattern(for aspect: String) -> String? {
+        switch aspect {
+        case "specs":
+            return "\\d[\\d.,]*\\s*(?:mah|milliamp(?:[- ]hours?)?|mp|gb|tb|inch(?:es)?|hz|nits|mm|w|wh|ppi|ghz|mb|%|hours?|hrs?)|\\d{3,4}\\s*[x×]\\s*\\d{3,4}|f/\\d(?:\\.\\d+)?"
+        case "battery":
+            return "\\d[\\d.,]*\\s*(?:mah|milliamp(?:[- ]hours?)?|wh|w|hours?|hrs?|minutes?|%)"
+        case "camera":
+            return "\\d[\\d.,]*\\s*(?:mp|megapixels?|mm|fps|x\\s*zoom|k)|f/\\d(?:\\.\\d+)?"
+        case "display":
+            return "\\d[\\d.,]*\\s*(?:inch(?:es)?|hz|nits|ppi|mm)|\\d{3,4}\\s*[x×]\\s*\\d{3,4}"
+        case "price":
+            return "(?:\\$|€|£)\\s?\\d|\\d[\\d.,]*\\s*(?:dollars|usd|eur|gbp)"
+        case "performance":
+            return "\\d[\\d.,]*\\s*(?:gb|ghz|mhz|cores?)|\\d{3,}"
+        default:
+            return nil
+        }
+    }
+
+    static func hasQuantitativeEvidence(for aspect: String, in text: String) -> Bool {
+        guard let pattern = quantitativePattern(for: aspect) else { return true }
+        return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     private static func comparisonPair(in query: String) -> (String, String)? {
@@ -350,11 +401,48 @@ enum ResearchPlanner {
 
     static func missingRequestedAspects(
         plan: Plan,
-        highlights: [ResearchHighlight]
+        highlights: [ResearchHighlight],
+        sources: [ResearchSource]
     ) -> [String] {
         guard !plan.requestedAspects.isEmpty else { return [] }
-        let covered = Set(highlights.map(\.aspect))
-        return plan.requestedAspects.filter { !covered.contains($0) }
+        return plan.requestedAspects.filter { aspect in
+            let terms = aspectTerms(aspect)
+            var passages = highlights.filter { $0.aspect == aspect }.map(\.text)
+            for source in sources {
+                for passage in source.passages {
+                    let tokens = tokenize(passage)
+                    if !tokens.intersection(terms).isEmpty {
+                        passages.append(passage)
+                    }
+                }
+            }
+            if passages.isEmpty { return true }
+            if let pattern = quantitativePattern(for: aspect) {
+                return !passages.contains {
+                    $0.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+                }
+            }
+            return false
+        }
+    }
+
+    static func searchSuffix(for aspect: String) -> String {
+        switch aspect {
+        case "specs":
+            return "full specifications battery mAh display size chipset ram"
+        case "battery":
+            return "battery capacity mAh"
+        case "camera":
+            return "camera megapixels zoom specs"
+        case "display":
+            return "display size resolution refresh rate nits"
+        case "price":
+            return "price cost"
+        case "performance":
+            return "chipset ram benchmark specs"
+        default:
+            return "\(aspect) specs review"
+        }
     }
 
     static func missingEntities(plan: Plan, sources: [ResearchSource]) -> [String] {
@@ -380,14 +468,15 @@ enum ResearchPlanner {
             ? "\(entities[0]) vs \(entities[1])"
             : entities.first
         for aspect in missingAspects.prefix(2) {
+            let suffix = searchSuffix(for: aspect)
             if let pair {
-                queries.append("\(pair) \(aspect) review specs \(year)")
+                queries.append("\(pair) \(suffix) \(year)")
             } else {
-                queries.append("\(plan.originalQuery) \(aspect) \(year)")
+                queries.append("\(plan.originalQuery) \(suffix) \(year)")
             }
         }
         for entity in missingEntities.prefix(2) {
-            queries.append("\(entity) specs review \(year)")
+            queries.append("\(entity) official specifications battery mAh display chipset \(year)")
         }
         var seen = Set(existingSearches.map { $0.lowercased() })
         var result: [String] = []
@@ -579,11 +668,32 @@ enum ResearchEvidence {
             if !buffer.isEmpty { appendChunk(buffer) }
         }
 
+        var shortBuffer = ""
+        func flushShortBuffer() {
+            let buffered = shortBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            shortBuffer = ""
+            guard !buffered.isEmpty else { return }
+            if buffered.count >= minimumPassageLength {
+                result.append(buffered.truncated(to: maximumPassageLength))
+            } else {
+                shortLines.append(buffered)
+            }
+        }
+
         for rawLine in normalized.components(separatedBy: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
+            if line.count < minimumPassageLength {
+                shortBuffer += shortBuffer.isEmpty ? line : " | " + line
+                if shortBuffer.count >= maximumPassageLength / 2 {
+                    flushShortBuffer()
+                }
+                continue
+            }
+            flushShortBuffer()
             appendSentenceWindow(line)
         }
+        flushShortBuffer()
         if result.isEmpty {
             for line in shortLines.prefix(4) {
                 result.append(line.truncated(to: maximumPassageLength))
@@ -882,7 +992,11 @@ struct ResearchService: Sendable {
                 break
             }
 
-            let missingAspects = ResearchPlanner.missingRequestedAspects(plan: plan, highlights: highlights)
+            let missingAspects = ResearchPlanner.missingRequestedAspects(
+                plan: plan,
+                highlights: highlights,
+                sources: sources
+            )
             let missingEntities = ResearchPlanner.missingEntities(plan: plan, sources: sources)
             if missingAspects.isEmpty && missingEntities.isEmpty {
                 if !plan.requestedAspects.isEmpty {
@@ -971,7 +1085,8 @@ struct ResearchService: Sendable {
                     let aspectHits = tokens.intersection(terms).count
                     guard aspectHits > 0 else { continue }
                     let entityHits = tokens.intersection(entityTerms).count
-                    let score = Double(aspectHits) * 1.5 + Double(entityHits) * 1.2
+                    let quantitativeBonus = ResearchPlanner.hasQuantitativeEvidence(for: aspect, in: passage) ? 5.0 : 0.0
+                    let score = Double(aspectHits) * 1.5 + Double(entityHits) * 1.2 + quantitativeBonus
                     candidates.append((source, passage, score))
                 }
             }
@@ -1072,6 +1187,15 @@ struct ResearchService: Sendable {
         let terms = ResearchPlanner.keyTerms(for: plan)
         var aspects = Set(ResearchPlanner.comparisonAspects)
         aspects.formUnion(plan.aspects)
+        let wantsRawSpecs = plan.requestedAspects.contains("specs")
+        if wantsRawSpecs {
+            aspects.formUnion([
+                "mah", "milliamp", "battery", "capacity", "display", "screen",
+                "resolution", "refresh", "chipset", "processor", "ram", "storage",
+                "camera", "megapixel", "weight", "dimensions", "charging", "nits",
+                "hz", "ppi", "inch", "inches"
+            ])
+        }
 
         func matchesEntity(_ text: String, _ tokens: Set<String>, _ entity: String) -> Bool {
             let target = ResearchPlanner.entityTokens(entity)
@@ -1127,6 +1251,11 @@ struct ResearchService: Sendable {
             "wired.com", "arstechnica.com", "reuters.com", "bbc.com", "bbc.co.uk",
             "nytimes.com", "theguardian.com", "wikipedia.org", "apple.com", "samsung.com"
         ]
+        let specDomains: Set<String> = [
+            "gsmarena.com", "phonearena.com", "notebookcheck.net", "kimovil.com",
+            "nanoreview.net", "versus.com", "devicespecifications.com",
+            "apple.com", "samsung.com", "google.com"
+        ]
 
         var seenURLs = Set<String>()
         var ranked: [RankedResult] = []
@@ -1148,20 +1277,26 @@ struct ResearchService: Sendable {
                 !$0.isEmpty && matchesEntity(text, tokens, $0)
             }.count)
             let domainBoost = preferredDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) ? 1.5 : 0.0
+            let specDomainBoost = wantsRawSpecs && specDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) ? 2.0 : 0.0
             let snippetBoost = result.snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.0 : 0.5
             let lowerTitle = result.title.lowercased()
             var intentBoost = 0.0
             if lowerTitle.contains("review") || lowerTitle.contains("hands-on") || lowerTitle.contains("tested") {
-                intentBoost += 0.8
+                intentBoost += wantsRawSpecs ? 0.2 : 0.8
             }
-            if lowerTitle.contains("specs") || lowerTitle.contains("specifications") {
-                intentBoost += 0.4
+            if lowerTitle.contains("specs") || lowerTitle.contains("specifications") || lowerTitle.contains("spec sheet") {
+                intentBoost += wantsRawSpecs ? 1.4 : 0.4
             }
             if lowerTitle.contains(" vs ") || lowerTitle.contains("comparison") {
                 intentBoost += 0.4
             }
+            let lowerSnippet = result.snippet.lowercased()
+            if wantsRawSpecs {
+                let specTerms = ["mah", "display", "chipset", "ram", "storage", "camera", "inch", "hz", "nits", "weight"]
+                intentBoost += Double(specTerms.filter { lowerSnippet.contains($0) }.count) * 0.3
+            }
             let score = titleScore + snippetScore + urlScore + aspectScore +
-                entityMatches * 4.0 + domainBoost + snippetBoost + intentBoost +
+                entityMatches * 4.0 + domainBoost + specDomainBoost + snippetBoost + intentBoost +
                 recencyBoost(in: text)
             ranked.append(RankedResult(result: result, queryIndex: queryIndex, score: score))
         }

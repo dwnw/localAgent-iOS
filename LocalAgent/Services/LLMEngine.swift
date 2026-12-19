@@ -744,7 +744,7 @@ final class LLMEngine {
         let evidence = AgentHarness.evidenceText(for: research)
         let issueList = issues.map { "- \($0)" }.joined(separator: "\n")
         let system = """
-        You revise a draft answer so it is fully grounded in the supplied research evidence. Fix every listed issue: use only facts, numbers, quotes, and URLs found in the evidence, cite claims with the source numbers like [1], cover every requested aspect, and remove unsupported details. Keep the answer concise and direct. Output only the revised Markdown answer.
+        You revise a draft answer so it is fully grounded in the supplied research evidence. Fix every listed issue: use only facts, numbers, quotes, and URLs found in the evidence, cite claims with the source numbers like [1], cover every requested aspect, and remove unsupported details. When the request asks for specifications or battery capacity, include the exact numeric values from the evidence (mAh, display size, chipset, RAM, storage, camera megapixels, weight, charging) for each item, and say "not available in the sources" if a value is missing rather than using vague comparisons. Keep the answer concise and direct. Output only the revised Markdown answer.
         """
         let userPrompt = """
         Issues to fix:
