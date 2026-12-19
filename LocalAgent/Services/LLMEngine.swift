@@ -624,7 +624,7 @@ final class LLMEngine {
                         /// tokens never leak into the decode rate. Fall back to a
                         /// character estimate if the runtime count lags behind.
                         func updateRoundMetrics(now: Date) {
-                            guard let first = roundFirstTokenAt else { return }
+                            guard roundFirstTokenAt != nil else { return }
                             let raw = (try? activeConversation.getTokenCount()) ?? roundLastTokenCount
                             let estimate = Self.estimatedDecodedTokens(
                                 rawTokenCount: raw,
@@ -824,7 +824,7 @@ final class LLMEngine {
     /// `getTokenCount()` counts the KV cache including the prompt prefill, so
     /// the first streamed chunk anchors a per-round baseline to keep prefill
     /// tokens out of the live tokens/s rate.
-    static func estimatedDecodedTokens(
+    nonisolated static func estimatedDecodedTokens(
         rawTokenCount: Int,
         roundBaseline: Int?,
         conversationStartTokens: Int,
