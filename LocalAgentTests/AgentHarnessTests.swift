@@ -248,7 +248,7 @@ final class AgentHarnessTests: XCTestCase {
         )
         XCTAssertLessThan(small, large)
         XCTAssertGreaterThanOrEqual(small, 1_200)
-        XCTAssertLessThanOrEqual(large, 5_500)
+        XCTAssertLessThanOrEqual(large, 7_000)
     }
 
     func testCleanedRewrittenQueryStripsFormatting() {

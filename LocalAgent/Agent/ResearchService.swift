@@ -133,15 +133,19 @@ enum ResearchPlanner {
         return result
     }
 
+    private static let stopWords: Set<String> = [
+        "the", "and", "for", "with", "that", "this", "from", "are", "was",
+        "were", "have", "has", "had", "not", "but", "you", "your", "what",
+        "which", "how", "who", "when", "where", "why", "about", "into",
+        "over", "under", "than", "then", "its", "their", "they", "them",
+        "more", "most", "some", "any", "can", "will", "would", "should",
+        "could", "does", "did", "doing", "been", "being", "also", "just",
+        "vs", "of", "to", "in", "on", "at", "by", "or", "as", "an", "is",
+        "it", "be", "we", "us", "if", "no", "so", "do", "up", "my", "me",
+        "he", "she", "our", "all", "out", "per", "via"
+    ]
+
     static func tokenize(_ text: String) -> Set<String> {
-        let stopWords: Set<String> = [
-            "the", "and", "for", "with", "that", "this", "from", "are", "was",
-            "were", "have", "has", "had", "not", "but", "you", "your", "what",
-            "which", "how", "who", "when", "where", "why", "about", "into",
-            "over", "under", "than", "then", "its", "their", "they", "them",
-            "more", "most", "some", "any", "can", "will", "would", "should",
-            "could", "does", "did", "doing", "been", "being", "also", "just"
-        ]
         let lower = text.lowercased()
         var terms = Set<String>()
         var current = ""
@@ -149,16 +153,52 @@ enum ResearchPlanner {
             if CharacterSet.alphanumerics.contains(scalar) {
                 current.append(contentsOf: String(scalar))
             } else if !current.isEmpty {
-                if current.count >= 3, !stopWords.contains(current) {
+                if current.count >= 2, !stopWords.contains(current) {
                     terms.insert(current)
                 }
                 current = ""
             }
         }
-        if !current.isEmpty, current.count >= 3, !stopWords.contains(current) {
+        if !current.isEmpty, current.count >= 2, !stopWords.contains(current) {
             terms.insert(current)
         }
         return terms
+    }
+
+    /// Lightweight lexical matching used by retrieval and evidence scoring.
+    /// It treats simple plural forms and long shared prefixes (for example
+    /// "specs" / "specifications") as matches without a topic lexicon.
+    static func tokenMatches(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        let left = Array(lhs.unicodeScalars)
+        let right = Array(rhs.unicodeScalars)
+        let minLength = min(left.count, right.count)
+        guard minLength >= 4 else { return false }
+        var common = 0
+        for index in 0..<minLength {
+            if left[index] == right[index] {
+                common += 1
+            } else {
+                break
+            }
+        }
+        if common >= max(4, minLength / 2) {
+            return true
+        }
+        let leftStem = lhs.hasSuffix("s") ? String(lhs.dropLast()) : lhs
+        let rightStem = rhs.hasSuffix("s") ? String(rhs.dropLast()) : rhs
+        return leftStem == rightStem && leftStem.count >= 4
+    }
+
+    static func matchedTerms(_ target: Set<String>, in tokens: Set<String>) -> Set<String> {
+        guard !target.isEmpty, !tokens.isEmpty else { return [] }
+        var matched = Set<String>()
+        for term in target {
+            if tokens.contains(term) || tokens.contains(where: { tokenMatches(term, $0) }) {
+                matched.insert(term)
+            }
+        }
+        return matched
     }
 
     static func keyTerms(for plan: Plan) -> Set<String> {
@@ -170,27 +210,19 @@ enum ResearchPlanner {
     }
 
     static func tokenCounts(_ text: String) -> [String: Int] {
-        let stopWords: Set<String> = [
-            "the", "and", "for", "with", "that", "this", "from", "are", "was",
-            "were", "have", "has", "had", "not", "but", "you", "your", "what",
-            "which", "how", "who", "when", "where", "why", "about", "into",
-            "over", "under", "than", "then", "its", "their", "they", "them",
-            "more", "most", "some", "any", "can", "will", "would", "should",
-            "could", "does", "did", "doing", "been", "being", "also", "just"
-        ]
         var counts: [String: Int] = [:]
         var current = ""
         for scalar in text.lowercased().unicodeScalars {
             if CharacterSet.alphanumerics.contains(scalar) {
                 current.append(contentsOf: String(scalar))
             } else if !current.isEmpty {
-                if current.count >= 3, !stopWords.contains(current) {
+                if current.count >= 2, !stopWords.contains(current) {
                     counts[current, default: 0] += 1
                 }
                 current = ""
             }
         }
-        if !current.isEmpty, current.count >= 3, !stopWords.contains(current) {
+        if !current.isEmpty, current.count >= 2, !stopWords.contains(current) {
             counts[current, default: 0] += 1
         }
         return counts
@@ -207,7 +239,7 @@ enum ResearchPlanner {
 // MARK: - Evidence extraction
 
 enum ResearchEvidence {
-    private static let minimumPassageLength = 30
+    private static let minimumPassageLength = 18
     private static let maximumPassageLength = 450
 
     private struct ScoredPassage {
@@ -233,16 +265,22 @@ enum ResearchEvidence {
 
         let scored: [ScoredPassage] = candidates.enumerated().map { index, passage in
             let tokens = ResearchPlanner.tokenize(passage)
-            let termHits = Double(tokens.intersection(terms).count)
-            let focusHits = Double(tokens.intersection(focusTerms).count)
-            let hasNumber = passage.range(of: "\\d", options: .regularExpression) != nil
+            let matched = ResearchPlanner.matchedTerms(terms, in: tokens)
+            let matchedFocus = ResearchPlanner.matchedTerms(focusTerms, in: tokens)
+            let termHits = Double(matched.count)
+            let focusHits = Double(matchedFocus.count)
+            let digitCount = passage.unicodeScalars.filter {
+                CharacterSet.decimalDigits.contains($0)
+            }.count
+            let pipeCount = passage.filter { $0 == "|" }.count
+            let structureBonus = min(2.0, Double(digitCount) * 0.12) + min(1.0, Double(pipeCount) * 0.2)
             let positionBonus = index == 0 ? 0.5 : max(0, 0.2 - Double(index) * 0.02)
-            let score = termHits * 1.2 + focusHits * 1.8 + (hasNumber ? 0.2 : 0) + positionBonus
+            let score = termHits * 1.2 + focusHits * 1.8 + structureBonus + positionBonus
             return ScoredPassage(
                 index: index,
                 text: passage,
                 score: score,
-                terms: tokens.intersection(combinedTerms)
+                terms: ResearchPlanner.matchedTerms(combinedTerms, in: tokens)
             )
         }
 
@@ -490,6 +528,8 @@ struct ResearchObservation: Sendable {
     let searches: [String]
     let sourceSummaries: [String]
     let resultSummaries: [String]
+    let evidenceCharacters: Int
+    let unreadResultCount: Int
 }
 
 struct ResearchResult: Codable, Hashable, Sendable {
@@ -542,6 +582,7 @@ struct ResearchRequest: Sendable {
     let now: Date
     let autoMode: Bool
     let maxRounds: Int
+    let timeBudgetSeconds: Double
 
     init(
         question: String,
@@ -553,7 +594,8 @@ struct ResearchRequest: Sendable {
         evidenceBudgetCharacters: Int = 9000,
         now: Date = Date(),
         autoMode: Bool = false,
-        maxRounds: Int? = nil
+        maxRounds: Int? = nil,
+        timeBudgetSeconds: Double = 45
     ) {
         self.question = question
         self.conversationContext = conversationContext
@@ -564,7 +606,8 @@ struct ResearchRequest: Sendable {
         self.evidenceBudgetCharacters = evidenceBudgetCharacters
         self.now = now
         self.autoMode = autoMode
-        self.maxRounds = maxRounds ?? (compact ? 3 : 4)
+        self.maxRounds = maxRounds ?? (compact ? 4 : 5)
+        self.timeBudgetSeconds = timeBudgetSeconds
     }
 }
 
@@ -631,12 +674,12 @@ struct ResearchService: Sendable {
         planner: (@Sendable (ResearchObservation) async -> ResearchPlanStep?)? = nil
     ) async throws -> ResearchResult {
         let startedAt = Date()
-        let deadline = startedAt.addingTimeInterval(24)
+        let deadline = startedAt.addingTimeInterval(max(5, request.timeBudgetSeconds))
         let safeBudget = max(1200, request.evidenceBudgetCharacters)
         let currentYear = Calendar(identifier: .gregorian).component(.year, from: request.now)
         let fallbackPlan = ResearchPlanner.plan(query: request.fallbackQuery, now: request.now)
-        let maxTotalSources = min(max(request.maxSources, 2), request.compact ? 3 : 6)
-        let newSourceLimit = maxTotalSources + (request.compact ? 1 : 2)
+        let maxTotalSources = min(max(request.maxSources, 2), 6)
+        let newSourceLimit = min(8, maxTotalSources + 3)
         let maxRounds = max(1, request.maxRounds)
         let question = request.question.trimmingCharacters(in: .whitespacesAndNewlines)
         var allSearches: [String] = request.previousResearch?.searches ?? []
@@ -671,15 +714,69 @@ struct ResearchService: Sendable {
         }
 
         let sourceBudget = max(600, Int(Double(safeBudget) * 0.7))
-        let perSourceBudget = max(180, sourceBudget / max(1, maxTotalSources))
-        let maxPassages = max(1, min(request.compact ? 2 : 3, perSourceBudget / 230))
-        let passageCharLimit = max(140, min(450, perSourceBudget / max(1, maxPassages)))
+        let perSourceBudget = max(160, sourceBudget / max(1, newSourceLimit))
+        let maxPassages = max(1, min(request.compact ? 4 : 5, perSourceBudget / 190))
+        let passageCharLimit = max(120, min(450, perSourceBudget / max(1, maxPassages)))
 
-        var latestSearchResults: [SearchResult] = []
+        var candidateResults: [(queryIndex: Int, result: SearchResult)] = []
+        var knownCandidateURLs = Set<String>()
+        var attemptedURLs = Set<String>()
         var sawSearchResults = false
         var attemptedFetch = false
         var sourcesAddedThisRun = 0
         var round = 0
+        let thinEvidenceThreshold = max(800, Int(Double(safeBudget) * 0.35))
+
+        func evidenceCharacterCount() -> Int {
+            sources.reduce(0) { total, source in
+                total + source.passages.reduce(0) { $0 + $1.count }
+            }
+        }
+
+        func unreadCandidateResults() -> [(queryIndex: Int, result: SearchResult)] {
+            let blocked = Set(sources.map { $0.url.lowercased() }).union(attemptedURLs)
+            var seen = Set<String>()
+            var result: [(queryIndex: Int, result: SearchResult)] = []
+            for item in candidateResults {
+                let key = item.result.url.lowercased()
+                guard !blocked.contains(key), seen.insert(key).inserted else { continue }
+                result.append(item)
+            }
+            return result
+        }
+
+        func informativeEvidenceCharacters() -> Int {
+            let terms = researchTerms(
+                question: question,
+                focus: focus,
+                entities: entities,
+                context: request.conversationContext
+            )
+            var total = 0
+            for source in sources {
+                for passage in source.passages {
+                    let tokens = ResearchPlanner.tokenize(passage)
+                    let matchesTerms = !ResearchPlanner.matchedTerms(terms, in: tokens).isEmpty
+                    let digitChars = passage.unicodeScalars.filter {
+                        CharacterSet.decimalDigits.contains($0)
+                    }.count
+                    let pipeChars = passage.filter { $0 == "|" }.count
+                    if matchesTerms || digitChars >= 2 || pipeChars >= 1 {
+                        total += passage.count
+                    }
+                }
+            }
+            return total
+        }
+
+        func canAutoExpand(round: Int) -> Bool {
+            guard round + 1 < maxRounds, Date() < deadline else { return false }
+            let informative = informativeEvidenceCharacters()
+            let informativeThreshold = max(600, Int(Double(safeBudget) * 0.2))
+            let tooThin = evidenceCharacterCount() < thinEvidenceThreshold || informative < informativeThreshold
+            guard tooThin else { return false }
+            return !unreadCandidateResults().isEmpty
+        }
 
         while round < maxRounds {
             if Task.isCancelled { throw CancellationError() }
@@ -688,6 +785,7 @@ struct ResearchService: Sendable {
                 break
             }
             let remainingSeconds = max(1, Int(deadline.timeIntervalSinceNow))
+            let unreadResults = unreadCandidateResults()
             let observation = makeObservation(
                 question: question,
                 conversationContext: request.conversationContext,
@@ -701,19 +799,26 @@ struct ResearchService: Sendable {
                 modelNotes: modelNotes,
                 searches: allSearches,
                 sources: sources,
-                searchResults: latestSearchResults
+                searchResults: unreadResults.map(\.result),
+                evidenceCharacters: evidenceCharacterCount(),
+                unreadResultCount: unreadResults.count
             )
 
             var queries: [String] = []
             var urls: [String] = []
             var finishNow = false
+            var expandMore = false
 
             if let planner {
                 onProgress(round == 0 ? "Planning research…" : "Planning next research step…")
                 if let step = await planner(observation) {
                     let thought = step.thought.trimmingCharacters(in: .whitespacesAndNewlines)
                     queries = Self.cleanedQueries(step.searchQueries, existing: allSearches, limit: round == 0 ? 4 : 3)
-                    urls = Self.cleanedURLs(step.fetchURLs, existing: sources.map(\.url), limit: 2)
+                    urls = Self.cleanedURLs(
+                        step.fetchURLs,
+                        existing: sources.map(\.url) + Array(attemptedURLs),
+                        limit: 2
+                    )
                     let stepFocus = Self.cleanedStrings(step.focus, limit: 6, maxLength: 72)
                     if !stepFocus.isEmpty {
                         focus = Self.mergedStrings(focus, stepFocus, limit: 6)
@@ -753,6 +858,12 @@ struct ResearchService: Sendable {
                                 if let directURL = fallbackPlan.directURL {
                                     urls = [directURL]
                                 }
+                            } else if canAutoExpand(round: round) {
+                                record(
+                                    "agent-expand",
+                                    "Evidence is still thin (\(evidenceCharacterCount()) chars); reading more unread search results."
+                                )
+                                expandMore = true
                             } else {
                                 record("agent-finish", "Planner decided the evidence is sufficient.")
                                 finishNow = true
@@ -772,10 +883,24 @@ struct ResearchService: Sendable {
                             let rescue = "\(question) \(missing.prefix(2).joined(separator: " "))"
                             queries = Self.cleanedQueries([rescue], existing: allSearches, limit: 1)
                             if queries.isEmpty {
-                                finishNow = true
+                                if canAutoExpand(round: round) {
+                                    record(
+                                        "agent-expand",
+                                        "Evidence is still thin (\(evidenceCharacterCount()) chars); reading more unread search results."
+                                    )
+                                    expandMore = true
+                                } else {
+                                    finishNow = true
+                                }
                             } else {
                                 record("agent-rescue", "Planner listed missing details without an action; searching for them.")
                             }
+                        } else if canAutoExpand(round: round) {
+                            record(
+                                "agent-expand",
+                                "Evidence is still thin (\(evidenceCharacterCount()) chars); reading more unread search results."
+                            )
+                            expandMore = true
                         } else {
                             finishNow = true
                         }
@@ -791,6 +916,12 @@ struct ResearchService: Sendable {
                     if let directURL = fallbackPlan.directURL {
                         urls = [directURL]
                     }
+                } else if canAutoExpand(round: round) {
+                    record(
+                        "agent-expand",
+                        "Planner unavailable and evidence is thin (\(evidenceCharacterCount()) chars); reading more unread search results."
+                    )
+                    expandMore = true
                 } else {
                     record("agent-finish", "Model planner unavailable for another round; keeping current evidence.")
                     finishNow = true
@@ -806,12 +937,18 @@ struct ResearchService: Sendable {
                 if let directURL = fallbackPlan.directURL {
                     urls = [directURL]
                 }
+            } else if canAutoExpand(round: round) {
+                record(
+                    "agent-expand",
+                    "No planner action and evidence is thin (\(evidenceCharacterCount()) chars); reading more unread search results."
+                )
+                expandMore = true
             } else {
                 finishNow = true
             }
 
             if finishNow { break }
-            if queries.isEmpty && urls.isEmpty { break }
+            if queries.isEmpty && urls.isEmpty && !expandMore { break }
 
             let tagged: [(queryIndex: Int, result: SearchResult)]
             if queries.isEmpty {
@@ -820,7 +957,9 @@ struct ResearchService: Sendable {
                 onProgress(queries.count == 1 ? "Searching…" : "Searching \(queries.count) queries…")
                 tagged = await searchAll(queries: queries)
                 allSearches.append(contentsOf: queries)
-                latestSearchResults = tagged.map(\.result)
+                for item in tagged where knownCandidateURLs.insert(item.result.url.lowercased()).inserted {
+                    candidateResults.append(item)
+                }
                 if !tagged.isEmpty { sawSearchResults = true }
                 record("search", "\(tagged.count) results for \(queries.count) queries")
             }
@@ -831,7 +970,7 @@ struct ResearchService: Sendable {
                 break
             }
             let fetchLimit = round == 0 ? min(maxTotalSources, remainingSourceBudget) : min(3, remainingSourceBudget)
-            let existingURLs = Set(sources.map { $0.url.lowercased() })
+            let existingURLs = Set(sources.map { $0.url.lowercased() }).union(attemptedURLs)
             let terms = researchTerms(
                 question: question,
                 focus: focus,
@@ -849,8 +988,8 @@ struct ResearchService: Sendable {
                     score: 100
                 ))
             }
+            var targetURLs = Set(targets.map { $0.result.url.lowercased() })
             if !tagged.isEmpty, targets.count < fetchLimit {
-                let targetURLs = Set(targets.map { $0.result.url.lowercased() })
                 let selected = selectSources(
                     from: tagged,
                     terms: terms,
@@ -861,10 +1000,34 @@ struct ResearchService: Sendable {
                         && !existingURLs.contains($0.result.url.lowercased())
                 }
                 targets.append(contentsOf: selected)
+                for item in selected {
+                    targetURLs.insert(item.result.url.lowercased())
+                }
+            }
+            if targets.count < fetchLimit {
+                let pool = unreadCandidateResults().filter {
+                    !targetURLs.contains($0.result.url.lowercased())
+                        && !existingURLs.contains($0.result.url.lowercased())
+                }
+                if !pool.isEmpty {
+                    let selected = selectSources(
+                        from: pool,
+                        terms: terms,
+                        limit: fetchLimit - targets.count,
+                        currentYear: currentYear
+                    ).filter {
+                        !targetURLs.contains($0.result.url.lowercased())
+                            && !existingURLs.contains($0.result.url.lowercased())
+                    }
+                    targets.append(contentsOf: selected)
+                }
             }
             if targets.isEmpty {
                 record("agent-finish", "No new pages to read for this step.")
                 break
+            }
+            for item in targets {
+                attemptedURLs.insert(item.result.url.lowercased())
             }
 
             attemptedFetch = true
@@ -964,9 +1127,7 @@ struct ResearchService: Sendable {
             throw ResearchError.noResults
         }
 
-        let evidenceCharacters = sources.reduce(0) { total, source in
-            total + source.passages.reduce(0) { $0 + $1.count }
-        }
+        let evidenceCharacters = evidenceCharacterCount()
         record("evidence", "Selected \(sources.count) sources, \(highlights.count) highlights, \(evidenceCharacters) chars")
         return ResearchResult(
             query: question,
@@ -1075,18 +1236,21 @@ struct ResearchService: Sendable {
         modelNotes: [String],
         searches: [String],
         sources: [ResearchSource],
-        searchResults: [SearchResult]
+        searchResults: [SearchResult],
+        evidenceCharacters: Int,
+        unreadResultCount: Int
     ) -> ResearchObservation {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "EEEE, MMMM d, yyyy"
-        let sourceSummaries = sources.prefix(6).map { source -> String in
+        let sourceSummaries = sources.prefix(8).map { source -> String in
             var line = "[\(source.number)] \(source.title) (\(source.domain)) — \(source.url)"
             if let published = source.published, !published.isEmpty {
                 line += " (published \(published))"
             }
-            for excerpt in source.passages.prefix(2) {
-                line += "\n  \(excerpt.truncated(to: 320))"
+            let excerptBudget = source.passages.prefix(3).joined(separator: " … ")
+            if !excerptBudget.isEmpty {
+                line += "\n  \(excerptBudget.truncated(to: 420))"
             }
             return line
         }
@@ -1095,7 +1259,7 @@ struct ResearchService: Sendable {
         var resultSummaries: [String] = []
         for result in searchResults where seenURLs.insert(result.url.lowercased()).inserted
             && !readURLs.contains(result.url.lowercased()) {
-            if resultSummaries.count >= 10 { break }
+            if resultSummaries.count >= 14 { break }
             resultSummaries.append("\(result.title) — \(result.url) — \(result.snippet.truncated(to: 180))")
         }
         return ResearchObservation(
@@ -1114,7 +1278,9 @@ struct ResearchService: Sendable {
             missingEntities: [],
             searches: searches,
             sourceSummaries: sourceSummaries,
-            resultSummaries: resultSummaries
+            resultSummaries: resultSummaries,
+            evidenceCharacters: evidenceCharacters,
+            unreadResultCount: unreadResultCount
         )
     }
 
@@ -1134,7 +1300,7 @@ struct ResearchService: Sendable {
             for source in sources {
                 for passage in source.passages {
                     let tokens = ResearchPlanner.tokenize(passage)
-                    let hits = tokens.intersection(terms).count
+                    let hits = ResearchPlanner.matchedTerms(terms, in: tokens).count
                     guard hits > 0 else { continue }
                     let phraseBonus = passage.lowercased().contains(item.lowercased()) ? 2.0 : 0.0
                     candidates.append((source, passage, Double(hits) * 2.0 + phraseBonus))
@@ -1191,14 +1357,14 @@ struct ResearchService: Sendable {
         await withTaskGroup(of: (Int, FetchedPage?).self) { group in
             for (index, url) in urls.enumerated() {
                 group.addTask {
-                    if let cached = await cache?.page(for: url, maxChars: 12_000) {
+                    if let cached = await cache?.page(for: url, maxChars: 20_000) {
                         return (index, cached)
                     }
                     let page = await Self.withTimeout(seconds: 10) {
-                        try await operation(url, 12_000)
+                        try await operation(url, 20_000)
                     }
                     if let page {
-                        await cache?.storePage(page, for: url, maxChars: 12_000)
+                        await cache?.storePage(page, for: url, maxChars: 20_000)
                     }
                     return (index, page)
                 }
@@ -1236,8 +1402,12 @@ struct ResearchService: Sendable {
     ) -> [RankedResult] {
         func weightedMatches(_ counts: [String: Int], weight: Double, against target: Set<String>) -> Double {
             var total = 0.0
-            for (term, count) in counts where target.contains(term) {
-                total += weight * (1.0 + log(Double(count)))
+            for (term, count) in counts {
+                let matches = target.contains(term)
+                    || target.contains(where: { ResearchPlanner.tokenMatches(term, $0) })
+                if matches {
+                    total += weight * (1.0 + log(Double(count)))
+                }
             }
             return total
         }

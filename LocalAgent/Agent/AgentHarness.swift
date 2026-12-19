@@ -180,7 +180,7 @@ enum AgentHarness {
     ) -> Int {
         let thinkingReserve = thinkingEnabled ? (thinkingBudget == -1 ? 1024 : max(512, thinkingBudget)) : 0
         let available = max(512, contextTokens - maxOutputTokens - thinkingReserve - 700)
-        return max(1200, min(compact ? 5500 : 9000, available * 3))
+        return max(1200, min(compact ? 7000 : 10000, available * 3))
     }
 
     static func evidenceText(for research: ResearchResult) -> String {

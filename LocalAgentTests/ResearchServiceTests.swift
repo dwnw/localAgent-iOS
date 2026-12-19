@@ -551,6 +551,104 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertTrue(result.searches.contains("iPhone 18 Pro battery capacity"))
     }
 
+    func testFuzzyTokenMatchingHandlesWordForms() {
+        XCTAssertTrue(ResearchPlanner.tokenMatches("specifications", "specs"))
+        XCTAssertTrue(ResearchPlanner.tokenMatches("phones", "phone"))
+        XCTAssertFalse(ResearchPlanner.tokenMatches("car", "card"))
+        let matched = ResearchPlanner.matchedTerms(
+            ["specifications"],
+            in: ResearchPlanner.tokenize("Apple iPhone 16 Specs")
+        )
+        XCTAssertEqual(matched, ["specifications"])
+    }
+
+    func testEvidenceSelectionPrefersNumberDenseTableRows() {
+        let text = """
+        Display | 6.1-inch Super Retina XDR display | 2556-by-1179 resolution
+        Chip | A18 chip | 6-core CPU
+        Battery | Up to 22 hours video playback
+        Messages via satellite7 | Find My via satellite7
+        """
+        let passages = ResearchEvidence.selectPassages(
+            from: text,
+            terms: ResearchPlanner.tokenize("iPhone 16 specifications"),
+            maxPassages: 2
+        )
+        let joined = passages.joined(separator: "\n")
+        XCTAssertTrue(joined.contains("Display"))
+        XCTAssertFalse(joined.contains("Messages via satellite"))
+    }
+
+    func testThinEvidenceTriggersReadingUnreadCandidates() async throws {
+        let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
+        let search: ResearchService.SearchOperation = { _, _ in
+            [
+                SearchResult(
+                    title: "iPhone 16 specifications comparison tool",
+                    url: "https://thin.example.com/tool",
+                    snippet: "Compare devices."
+                ),
+                SearchResult(
+                    title: "iPhone 16 specifications widget",
+                    url: "https://thin2.example.com/page",
+                    snippet: "Interactive widget."
+                ),
+                SearchResult(
+                    title: "Apple support page",
+                    url: "https://docs.example.com/iphone16",
+                    snippet: "Technical details."
+                )
+            ]
+        }
+        let fetch: ResearchService.FetchOperation = { url, _ in
+            guard let parsed = URL(string: url) else { throw PageFetchError.invalidURL }
+            if url.contains("docs.example.com") {
+                return FetchedPage(
+                    title: "Apple support page",
+                    url: parsed,
+                    text: """
+                    Display | 6.1-inch Super Retina XDR display | 2556-by-1179 resolution
+                    Chip | A18 chip | 6-core CPU
+                    Battery | Up to 22 hours video playback
+                    Camera | 48MP Fusion camera | 12MP ultra wide
+                    """,
+                    contentType: "text/html",
+                    truncated: false
+                )
+            }
+            return FetchedPage(
+                title: "Thin page",
+                url: parsed,
+                text: "Loading comparison widget. Please enable JavaScript to continue.",
+                contentType: "text/html",
+                truncated: false
+            )
+        }
+        let planner: @Sendable (ResearchObservation) async -> ResearchPlanStep? = { observation in
+            if observation.round == 0 {
+                return ResearchPlanStep(
+                    thought: "Search for specifications",
+                    searchQueries: ["iPhone 16 specifications"],
+                    done: false
+                )
+            }
+            return ResearchPlanStep(thought: "Done", done: true)
+        }
+        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
+        let result = try await service.run(
+            request: ResearchRequest(
+                question: "What are the iPhone 16 specifications?",
+                maxSources: 2,
+                evidenceBudgetCharacters: 4000,
+                now: fixedNow,
+                timeBudgetSeconds: 30
+            ),
+            planner: planner
+        )
+        XCTAssertTrue(result.sources.contains { $0.url == "https://docs.example.com/iphone16" })
+        XCTAssertTrue(result.trace.contains { $0.phase == "agent-expand" })
+    }
+
     func testResearchCacheRespectsTTL() async {
         let cache = ResearchCache()
         let start = Date(timeIntervalSince1970: 1_000)

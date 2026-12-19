@@ -815,7 +815,7 @@ final class AppModel {
             conversationContext: conversationContext,
             fallbackQuery: fallbackQuery,
             previousResearch: previousResearch,
-            maxSources: compact ? 3 : 4,
+            maxSources: compact ? 4 : 5,
             compact: compact,
             evidenceBudgetCharacters: evidenceBudget,
             now: Date(),
@@ -990,6 +990,11 @@ final class AppModel {
             }
         }
         issues = Self.deduplicatedIssues(issues)
+        let userIssues = issues
+        var repairIssues = issues
+        let fallbackUserIssues = userIssues.isEmpty
+            ? ["Some requested details may still be missing from the sources."]
+            : userIssues
 
         if let critique,
            critique.needsMoreResearch,
@@ -1012,8 +1017,8 @@ final class AppModel {
                 let missingNote = critique.issues.isEmpty
                     ? "Additional research was gathered after verification; rewrite the answer using the expanded evidence."
                     : "Additional research was gathered after verification; rewrite the answer using the expanded evidence and cover the missing details: \(critique.issues.joined(separator: "; "))"
-                issues.append(missingNote)
-                issues = Self.deduplicatedIssues(issues)
+                repairIssues.append(missingNote)
+                repairIssues = Self.deduplicatedIssues(repairIssues)
             } else {
                 outcome.traceEvents.append(ResearchTraceEvent(
                     timestamp: Date(),
@@ -1023,19 +1028,19 @@ final class AppModel {
             }
         }
 
-        guard !issues.isEmpty else { return outcome }
+        guard !repairIssues.isEmpty else { return outcome }
         guard !(isStopping || Task.isCancelled) else {
-            outcome.remainingIssues = issues
+            outcome.remainingIssues = fallbackUserIssues
             return outcome
         }
         guard let repaired = await engine.repairAnswer(
             question: question,
             draft: draft,
             research: currentResearch,
-            issues: issues,
+            issues: repairIssues,
             settings: settings
         ) else {
-            outcome.remainingIssues = issues
+            outcome.remainingIssues = fallbackUserIssues
             outcome.traceEvents.append(ResearchTraceEvent(
                 timestamp: Date(),
                 phase: "repair",
@@ -1044,12 +1049,12 @@ final class AppModel {
             return outcome
         }
         guard !(isStopping || Task.isCancelled) else {
-            outcome.remainingIssues = issues
+            outcome.remainingIssues = fallbackUserIssues
             return outcome
         }
         let cleaned = repaired.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
-            outcome.remainingIssues = issues
+            outcome.remainingIssues = fallbackUserIssues
             return outcome
         }
 
@@ -1065,7 +1070,7 @@ final class AppModel {
             }
         }
         afterIssues = Self.deduplicatedIssues(afterIssues)
-        let improved = afterIssues.isEmpty || afterIssues.count < issues.count
+        let improved = afterIssues.isEmpty || afterIssues.count < repairIssues.count
         if improved {
             chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
                 message.text = cleaned
@@ -1079,7 +1084,7 @@ final class AppModel {
             ))
             scrollTick &+= 1
         } else {
-            outcome.remainingIssues = issues
+            outcome.remainingIssues = userIssues.isEmpty ? afterIssues : userIssues
             outcome.traceEvents.append(ResearchTraceEvent(
                 timestamp: Date(),
                 phase: "repair",
@@ -1137,12 +1142,13 @@ final class AppModel {
             conversationContext: "Existing research question: \(research.query)\nExisting focus: \(research.aspects.joined(separator: ", "))\n\n\(guidance)",
             fallbackQuery: "\(question) \(critique.suggestedQueries.joined(separator: " "))",
             previousResearch: research,
-            maxSources: 2,
+            maxSources: 3,
             compact: compact,
             evidenceBudgetCharacters: evidenceBudget,
             now: Date(),
             autoMode: false,
-            maxRounds: 2
+            maxRounds: 3,
+            timeBudgetSeconds: 25
         )
         do {
             let result = try await service.run(
