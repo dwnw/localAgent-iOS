@@ -273,7 +273,7 @@ final class LLMEngine {
         } else {
             modelFileSize = 0
         }
-        let modelBytes = max(Int64(modelFileSize), model.sizeBytes)
+        let modelBytes = max(Int64(modelFileSize), options.model.sizeBytes)
         let requiredCacheBytes = modelBytes + 1_073_741_824
         var availableBytes = ModelStorage.availableStorageBytes()
         if modelBytes > 0, availableBytes < requiredCacheBytes {
