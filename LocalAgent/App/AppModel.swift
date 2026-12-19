@@ -525,32 +525,12 @@ final class AppModel {
         let researchStartedAt = Date()
         let history = engineChat.messages
         let chatResearchState = chatStore.chats.first(where: { $0.id == chatID })?.researchState
-        let previousEntities = chatResearchState?.entities
-        let deterministicQuery = AgentHarness.contextualizedQuery(
+        let deterministicFallbackQuery = AgentHarness.contextualizedQuery(
             prompt: prompt,
             history: history,
-            lastEntities: previousEntities
+            lastEntities: chatResearchState?.entities
         )
-        let shouldResearchNow = settings.agentModeEnabled && AgentHarness.shouldResearch(
-            prompt,
-            history: history,
-            lastEntities: previousEntities
-        )
-        let useModelRewrite = shouldResearchNow && AgentHarness.isFollowUp(prompt)
-        var modelRewrittenQuery: String?
         var researchTask: Task<PreResearchOutcome, Never>?
-
-        if shouldResearchNow && !useModelRewrite {
-            researchTask = startPreResearch(
-                prompt: prompt,
-                researchQuery: deterministicQuery,
-                chatID: chatID,
-                messageID: assistantID,
-                activityID: researchActivityID,
-                startedAt: researchStartedAt
-            )
-            activeResearchTask = researchTask
-        }
 
         defer {
             activeResearchTask?.cancel()
@@ -574,32 +554,37 @@ final class AppModel {
             await loadSelectedModel(allowWhileBusy: true)
         }
 
-        if shouldResearchNow && useModelRewrite && engine.isReady, !(isStopping || Task.isCancelled) {
-            isResearching = true
-            researchStatus = "Planning follow-up research…"
-            let rewritten = await engine.rewriteResearchQuery(
-                prompt: prompt,
-                history: history,
-                state: chatResearchState
-            )
+        guard engine.isReady, engine.readyModelID == expectedModelID else {
             if isStopping || Task.isCancelled {
-                isResearching = false
-                researchStatus = nil
+                finishTurnStopped(chatID: chatID, messageID: assistantID)
             } else {
-                let chosenQuery = rewritten ?? deterministicQuery
-                if let rewritten, rewritten != deterministicQuery {
-                    modelRewrittenQuery = rewritten
-                }
-                researchTask = startPreResearch(
-                    prompt: prompt,
-                    researchQuery: chosenQuery,
-                    chatID: chatID,
-                    messageID: assistantID,
-                    activityID: researchActivityID,
-                    startedAt: researchStartedAt
-                )
-                activeResearchTask = researchTask
+                let message = engine.errorMessage ?? "The model couldn't be loaded."
+                finishTurnWithError(chatID: chatID, messageID: assistantID, rawError: message)
             }
+            return
+        }
+        if isStopping || Task.isCancelled {
+            finishTurnStopped(chatID: chatID, messageID: assistantID)
+            return
+        }
+
+        // The model planner decides whether research is needed and what to do;
+        // there is no keyword-based routing in the primary path.
+        if settings.agentModeEnabled {
+            researchTask = startPreResearch(
+                prompt: prompt,
+                fallbackQuery: deterministicFallbackQuery,
+                conversationContext: Self.researchConversationContext(
+                    history: history,
+                    previousResearch: chatResearchState
+                ),
+                previousResearch: chatResearchState,
+                chatID: chatID,
+                messageID: assistantID,
+                activityID: researchActivityID,
+                startedAt: researchStartedAt
+            )
+            activeResearchTask = researchTask
         }
 
         var research: ResearchResult?
@@ -616,16 +601,7 @@ final class AppModel {
                     activityID: researchActivityID
                 )
             } else {
-                var finalResearch = stopped ? nil : outcome.result
-                if var result = finalResearch, let modelRewrittenQuery {
-                    result.trace.append(ResearchTraceEvent(
-                        timestamp: Date(),
-                        phase: "rewrite",
-                        detail: "Model-assisted query: \(modelRewrittenQuery)"
-                    ))
-                    finalResearch = result
-                }
-                let finalOutcome = PreResearchOutcome(result: finalResearch, error: outcome.error)
+                let finalOutcome = PreResearchOutcome(result: stopped ? nil : outcome.result, error: outcome.error)
                 completePreResearch(
                     outcome: finalOutcome,
                     prompt: prompt,
@@ -635,8 +611,8 @@ final class AppModel {
                     startedAt: researchStartedAt,
                     stopped: stopped
                 )
-                research = finalResearch
-                if let finalResearch {
+                research = finalOutcome.result
+                if let finalResearch = research {
                     chatStore.mutateChat(chatID) { chat in
                         chat.researchState = finalResearch
                     }
@@ -705,13 +681,16 @@ final class AppModel {
 
             if finishedNormally, let info = finishInfo {
                 var repairOutcome = AnswerRepairOutcome()
-                if let research {
+                if let currentResearch = research {
                     repairOutcome = await verifyAndRepairIfNeeded(
                         question: prompt,
                         chatID: chatID,
                         messageID: assistantID,
-                        research: research
+                        research: currentResearch
                     )
+                    if let updated = repairOutcome.updatedResearch {
+                        research = updated
+                    }
                 }
                 finishTurnSuccess(
                     chatID: chatID,
@@ -750,9 +729,43 @@ final class AppModel {
         }
     }
 
+    private static func researchConversationContext(
+        history: [ChatMessage],
+        previousResearch: ResearchResult?
+    ) -> String {
+        var lines: [String] = []
+        for message in history.suffix(6) where message.role == .user || message.role == .assistant {
+            let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let label = message.role == .user ? "User" : "Assistant"
+            lines.append("\(label): \(text.truncated(to: 420))")
+        }
+        if let previousResearch {
+            var stateLines: [String] = []
+            stateLines.append("Previous research question: \(previousResearch.query)")
+            if !previousResearch.entities.isEmpty {
+                stateLines.append("Entities: \(previousResearch.entities.joined(separator: ", "))")
+            }
+            if !previousResearch.aspects.isEmpty {
+                stateLines.append("Focus: \(previousResearch.aspects.joined(separator: ", "))")
+            }
+            if !previousResearch.searches.isEmpty {
+                stateLines.append("Searches already run: \(previousResearch.searches.prefix(6).joined(separator: "; "))")
+            }
+            if !previousResearch.sources.isEmpty {
+                let titles = previousResearch.sources.prefix(4).map { "[\($0.number)] \($0.title)" }.joined(separator: "; ")
+                stateLines.append("Sources already read: \(titles)")
+            }
+            lines.append("Previous research state:\n" + stateLines.joined(separator: "\n"))
+        }
+        return lines.joined(separator: "\n\n")
+    }
+
     private func startPreResearch(
         prompt: String,
-        researchQuery: String,
+        fallbackQuery: String,
+        conversationContext: String,
+        previousResearch: ResearchResult?,
         chatID: UUID,
         messageID: UUID,
         activityID: UUID,
@@ -797,14 +810,21 @@ final class AppModel {
         let planner: @Sendable (ResearchObservation) async -> ResearchPlanStep? = { observation in
             await engine.planResearchStep(observation: observation)
         }
+        let request = ResearchRequest(
+            question: prompt,
+            conversationContext: conversationContext,
+            fallbackQuery: fallbackQuery,
+            previousResearch: previousResearch,
+            maxSources: compact ? 3 : 4,
+            compact: compact,
+            evidenceBudgetCharacters: evidenceBudget,
+            now: Date(),
+            autoMode: true
+        )
         return Task {
             do {
                 let result = try await service.run(
-                    query: researchQuery,
-                    maxSources: compact ? 3 : 4,
-                    compact: compact,
-                    evidenceBudgetCharacters: evidenceBudget,
-                    now: Date(),
+                    request: request,
                     onProgress: { [weak self] status in
                         Task { @MainActor [weak self] in
                             guard let self, self.isResearching else { return }
@@ -831,6 +851,8 @@ final class AppModel {
                     return PreResearchOutcome(result: nil, error: nil, notNeeded: true)
                 }
                 return PreResearchOutcome(result: nil, error: error.localizedDescription)
+            } catch is CancellationError {
+                return PreResearchOutcome(result: nil, error: nil)
             } catch {
                 return PreResearchOutcome(result: nil, error: error.localizedDescription)
             }
@@ -931,6 +953,7 @@ final class AppModel {
         var repaired: Bool = false
         var traceEvents: [ResearchTraceEvent] = []
         var remainingIssues: [String] = []
+        var updatedResearch: ResearchResult?
     }
 
     private func verifyAndRepairIfNeeded(
@@ -949,29 +972,66 @@ final class AppModel {
         isVerifyingAnswer = true
         defer { isVerifyingAnswer = false }
 
-        let deterministic = AgentHarness.verifyAnswer(draft, research: research)
+        var currentResearch = research
+        let deterministic = AgentHarness.verifyAnswer(draft, research: currentResearch)
         var issues = deterministic.issues
-        if let critique = await engine.critiqueAnswer(question: question, draft: draft, research: research) {
+        var critique: AgentHarness.AnswerCritique?
+        if let result = await engine.critiqueAnswer(question: question, draft: draft, research: currentResearch) {
+            critique = result
             outcome.traceEvents.append(ResearchTraceEvent(
                 timestamp: Date(),
                 phase: "model-verify",
-                detail: critique.summary
+                detail: result.summary
             ))
-            if !critique.satisfied {
-                issues.append(contentsOf: critique.issues.isEmpty
+            if !result.satisfied {
+                issues.append(contentsOf: result.issues.isEmpty
                     ? ["The answer does not fully satisfy the user's question or evidence."]
-                    : critique.issues)
+                    : result.issues)
             }
         }
         issues = Self.deduplicatedIssues(issues)
+
+        if let critique,
+           critique.needsMoreResearch,
+           !critique.suggestedQueries.isEmpty,
+           !(isStopping || Task.isCancelled) {
+            outcome.traceEvents.append(ResearchTraceEvent(
+                timestamp: Date(),
+                phase: "gap-plan",
+                detail: "Verifier requested more research: \(critique.suggestedQueries.joined(separator: " | "))"
+            ))
+            if let expanded = await runFollowUpResearch(question: question, research: currentResearch, critique: critique) {
+                let added = expanded.sources.count - currentResearch.sources.count
+                currentResearch = expanded
+                outcome.updatedResearch = expanded
+                outcome.traceEvents.append(ResearchTraceEvent(
+                    timestamp: Date(),
+                    phase: "re-research",
+                    detail: "Expanded evidence with \(added) additional source(s) after verification."
+                ))
+                let missingNote = critique.issues.isEmpty
+                    ? "Additional research was gathered after verification; rewrite the answer using the expanded evidence."
+                    : "Additional research was gathered after verification; rewrite the answer using the expanded evidence and cover the missing details: \(critique.issues.joined(separator: "; "))"
+                issues.append(missingNote)
+                issues = Self.deduplicatedIssues(issues)
+            } else {
+                outcome.traceEvents.append(ResearchTraceEvent(
+                    timestamp: Date(),
+                    phase: "re-research",
+                    detail: "Follow-up research did not add new sources."
+                ))
+            }
+        }
+
         guard !issues.isEmpty else { return outcome }
         guard !(isStopping || Task.isCancelled) else {
             outcome.remainingIssues = issues
             return outcome
         }
         guard let repaired = await engine.repairAnswer(
+            question: question,
             draft: draft,
-            research: research,
+            research: currentResearch,
             issues: issues,
             settings: settings
         ) else {
@@ -993,8 +1053,8 @@ final class AppModel {
             return outcome
         }
 
-        var afterIssues = AgentHarness.verifyAnswer(cleaned, research: research).issues
-        if let critiqueAfter = await engine.critiqueAnswer(question: question, draft: cleaned, research: research) {
+        var afterIssues = AgentHarness.verifyAnswer(cleaned, research: currentResearch).issues
+        if let critiqueAfter = await engine.critiqueAnswer(question: question, draft: cleaned, research: currentResearch) {
             outcome.traceEvents.append(ResearchTraceEvent(
                 timestamp: Date(),
                 phase: "model-verify",
@@ -1027,6 +1087,81 @@ final class AppModel {
             ))
         }
         return outcome
+    }
+
+    private func runFollowUpResearch(
+        question: String,
+        research: ResearchResult,
+        critique: AgentHarness.AnswerCritique
+    ) async -> ResearchResult? {
+        defer { researchStatus = nil }
+        let compact = selectedModel.id == "gemma-4-e2b"
+        let runtime = settings.settings(for: selectedModel)
+        let contextLimit = engine.contextLimit > 0 ? engine.contextLimit : runtime.contextTokens
+        let evidenceBudget = AgentHarness.evidenceBudgetCharacters(
+            contextTokens: contextLimit,
+            compact: compact,
+            maxOutputTokens: runtime.maxOutputTokens,
+            thinkingBudget: runtime.thinkingBudget,
+            thinkingEnabled: runtime.thinkingEnabled
+        )
+        let config = ToolRuntimeConfig(
+            provider: settings.searchProvider,
+            braveAPIKey: settings.braveAPIKey,
+            tavilyAPIKey: settings.tavilyAPIKey,
+            compactModel: compact,
+            contextLimit: contextLimit,
+            maxOutputTokens: runtime.maxOutputTokens,
+            thinkingBudget: runtime.thinkingBudget,
+            thinkingEnabled: runtime.thinkingEnabled
+        )
+        let service = ResearchService(config: config)
+        let engine = self.engine
+        let planner: @Sendable (ResearchObservation) async -> ResearchPlanStep? = { observation in
+            await engine.planResearchStep(observation: observation)
+        }
+        let issueText = critique.issues.isEmpty
+            ? "The answer did not fully satisfy the question."
+            : critique.issues.joined(separator: "; ")
+        let guidance = """
+        The draft answer failed verification. Fill these gaps with additional web research:
+        \(issueText)
+
+        Suggested queries:
+        \(critique.suggestedQueries.map { "- \($0)" }.joined(separator: "\n"))
+
+        Do not repeat searches that were already run unless necessary. Focus on finding the missing details.
+        """
+        let request = ResearchRequest(
+            question: question,
+            conversationContext: "Existing research question: \(research.query)\nExisting focus: \(research.aspects.joined(separator: ", "))\n\n\(guidance)",
+            fallbackQuery: "\(question) \(critique.suggestedQueries.joined(separator: " "))",
+            previousResearch: research,
+            maxSources: 2,
+            compact: compact,
+            evidenceBudgetCharacters: evidenceBudget,
+            now: Date(),
+            autoMode: false,
+            maxRounds: 2
+        )
+        do {
+            let result = try await service.run(
+                request: request,
+                onProgress: { [weak self] status in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isVerifyingAnswer else { return }
+                        self.researchStatus = status
+                    }
+                },
+                planner: planner
+            )
+            guard result.sources.count > research.sources.count else { return nil }
+            var merged = result
+            merged.trace = research.trace + result.trace
+            return merged
+        } catch {
+            return nil
+        }
     }
 
     private static func deduplicatedIssues(_ issues: [String]) -> [String] {
@@ -1484,11 +1619,19 @@ final class AppModel {
             compactModel: compact
         )
         let service = ResearchService(config: config)
+        let engineRef = self.engine
+        let planner: (@Sendable (ResearchObservation) async -> ResearchPlanStep?)?
+        if engineRef.isReady {
+            planner = { observation in await engineRef.planResearchStep(observation: observation) }
+        } else {
+            planner = nil
+        }
         do {
             let result = try await service.run(
                 query: "iPhone vs Samsung latest flagship camera battery review",
                 maxSources: 3,
-                compact: compact
+                compact: compact,
+                planner: planner
             )
             let queries = result.searches.enumerated().map { index, query in
                 "\(index + 1). \(query)"

@@ -2,24 +2,6 @@ import XCTest
 @testable import LocalAgent
 
 final class AgentHarnessTests: XCTestCase {
-    func testRoutesFactualPromptsToResearch() {
-        XCTAssertTrue(AgentHarness.shouldResearch("what are the differences between the iphone and samsung's latest flagship"))
-        XCTAssertTrue(AgentHarness.shouldResearch("https://example.com/article"))
-        XCTAssertTrue(AgentHarness.shouldResearch("latest news on Mars"))
-        XCTAssertTrue(AgentHarness.shouldResearch("is the iPhone 17 Pro worth it?"))
-        XCTAssertTrue(AgentHarness.shouldResearch("who is the CEO of OpenAI?"))
-        XCTAssertTrue(AgentHarness.shouldResearch("iPhone vs Samsung camera review"))
-    }
-
-    func testSkipsCasualAndNonResearchPrompts() {
-        XCTAssertFalse(AgentHarness.shouldResearch("hello"))
-        XCTAssertFalse(AgentHarness.shouldResearch("thanks!"))
-        XCTAssertFalse(AgentHarness.shouldResearch("write a poem about the sea"))
-        XCTAssertFalse(AgentHarness.shouldResearch("fix this code"))
-        XCTAssertFalse(AgentHarness.shouldResearch("explain recursion"))
-        XCTAssertFalse(AgentHarness.shouldResearch("what is 2 + 2"))
-    }
-
     func testModelPromptIncludesEvidenceAndCitations() {
         let result = ResearchResult(
             query: "iPhone vs Samsung camera review",
@@ -56,15 +38,14 @@ final class AgentHarnessTests: XCTestCase {
     }
 
     func testContextualizesFollowUpWithPreviousEntities() {
-        let history = [
-            ChatMessage(role: .user, text: "Compare the latest iPhone Pro and Galaxy Ultra cameras using recent reviews.")
-        ]
         let query = AgentHarness.contextualizedQuery(
             prompt: "Compare both devices specifications",
-            history: history,
+            history: [],
             lastEntities: ["iPhone 18 Pro", "Samsung Galaxy S26 Ultra"]
         )
-        XCTAssertEqual(query, "iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications specs review")
+        XCTAssertTrue(query.contains("iPhone 18 Pro"))
+        XCTAssertTrue(query.contains("Samsung Galaxy S26 Ultra"))
+        XCTAssertTrue(query.lowercased().contains("specifications"))
     }
 
     func testContextualizesFollowUpFromHistoryEntities() {
@@ -82,25 +63,18 @@ final class AgentHarnessTests: XCTestCase {
         XCTAssertTrue(query.contains("battery"))
     }
 
-    func testFollowUpRouterUsesConversationContext() {
+    func testContextualizationLeavesUnrelatedPromptsAlone() {
         let history = [
-            ChatMessage(role: .user, text: "Compare iPhone and Samsung cameras")
+            ChatMessage(role: .user, text: "Compare the latest iPhone Pro and Galaxy Ultra cameras.")
         ]
-        XCTAssertTrue(AgentHarness.shouldResearch(
-            "Is it better?",
-            history: history,
-            lastEntities: ["iPhone 18 Pro", "Galaxy S26 Ultra"]
-        ))
-        XCTAssertTrue(AgentHarness.shouldResearch(
-            "What about the battery?",
-            history: history,
-            lastEntities: ["iPhone 18 Pro", "Galaxy S26 Ultra"]
-        ))
-        XCTAssertFalse(AgentHarness.shouldResearch(
-            "Tell me a joke",
-            history: history,
-            lastEntities: ["iPhone 18 Pro", "Galaxy S26 Ultra"]
-        ))
+        XCTAssertEqual(
+            AgentHarness.contextualizedQuery(
+                prompt: "Tell me a joke",
+                history: history,
+                lastEntities: ["iPhone 18 Pro", "Galaxy S26 Ultra"]
+            ),
+            "Tell me a joke"
+        )
     }
 
     func testCitationVerificationReportsValidInvalidAndMissingCitations() {
@@ -135,7 +109,7 @@ final class AgentHarnessTests: XCTestCase {
         XCTAssertTrue(noResearch.isValid)
     }
 
-    func testAnswerVerificationChecksAspectsNumbersAndCitations() {
+    func testAnswerVerificationChecksNumbersAndCitations() {
         let research = ResearchResult(
             query: "iPhone 18 Pro vs Galaxy S26 Ultra camera battery",
             entities: ["iPhone 18 Pro", "Galaxy S26 Ultra"],
@@ -175,36 +149,86 @@ final class AgentHarnessTests: XCTestCase {
         )
         XCTAssertTrue(badCitation.needsRepair)
         XCTAssertEqual(badCitation.citations.invalidNumbers, [2])
+
+        // Deterministic verification does not apply keyword/aspect checklists;
+        // semantic completeness is judged by the model verifier.
+        let qualitative = AgentHarness.verifyAnswer(
+            "The iPhone 18 Pro has the better camera and battery life [1].",
+            research: research
+        )
+        XCTAssertTrue(qualitative.isValid)
     }
 
     func testAnswerCritiqueParsing() {
         let raw = """
         ```json
-        {"satisfied": false, "issues": ["Missing battery capacity", "Comparison is vague"]}
+        {"satisfied": false, "issues": ["Missing battery capacity", "Comparison is vague"], "needs_more_research": true, "suggested_queries": ["iPhone 18 Pro battery capacity"]}
         ```
         """
         let critique = LLMEngine.parseAnswerCritique(raw)
         XCTAssertEqual(critique?.satisfied, false)
         XCTAssertEqual(critique?.issues, ["Missing battery capacity", "Comparison is vague"])
+        XCTAssertEqual(critique?.needsMoreResearch, true)
+        XCTAssertEqual(critique?.suggestedQueries, ["iPhone 18 Pro battery capacity"])
         XCTAssertNil(LLMEngine.parseAnswerCritique("not json"))
     }
 
-    func testSpecsQueryPlanningAndQuantitativeAspectDetection() {
-        let plan = ResearchPlanner.plan(
-            query: "Compare the latest iPhone and Samsung raw specs including battery mAh and display size",
-            now: Date(timeIntervalSince1970: 1_800_000_000)
+    func testResearchPlanParsing() {
+        let raw = """
+        ```json
+        {"thought": "Need official specs pages", "search_queries": ["iPhone 18 Pro specs GSMArena"], "fetch_urls": ["https://www.apple.com/iphone-18-pro/specs/"], "focus": ["battery capacity"], "entities": ["iPhone 18 Pro"], "done": false}
+        ```
+        """
+        let plan = LLMEngine.parseResearchPlan(raw)
+        XCTAssertEqual(plan?.thought, "Need official specs pages")
+        XCTAssertEqual(plan?.searchQueries, ["iPhone 18 Pro specs GSMArena"])
+        XCTAssertEqual(plan?.fetchURLs, ["https://www.apple.com/iphone-18-pro/specs/"])
+        XCTAssertEqual(plan?.focus, ["battery capacity"])
+        XCTAssertEqual(plan?.entities, ["iPhone 18 Pro"])
+        XCTAssertEqual(plan?.done, false)
+
+        XCTAssertNil(LLMEngine.parseResearchPlan("no json here"))
+    }
+
+    func testResearchPlanParsingHandlesTextAndToolActionFormats() {
+        let textPlan = LLMEngine.parseResearchPlan(
+            """
+            Thought: Search for the official page
+            Search: Pixel 10 specifications
+            Fetch: https://example.com/pixel
+            Focus: battery capacity, display size
+            Done: false
+            """
         )
+        XCTAssertEqual(textPlan?.searchQueries, ["Pixel 10 specifications"])
+        XCTAssertEqual(textPlan?.fetchURLs, ["https://example.com/pixel"])
+        XCTAssertEqual(textPlan?.focus, ["battery capacity", "display size"])
+        XCTAssertEqual(textPlan?.done, false)
+
+        let actionPlan = LLMEngine.parseResearchPlan(
+            """
+            [{"tool":"search","query":"Pixel 10 review"},{"tool":"fetch_url","url":"https://example.com/pixel"}]
+            """
+        )
+        XCTAssertEqual(actionPlan?.searchQueries, ["Pixel 10 review"])
+        XCTAssertEqual(actionPlan?.fetchURLs, ["https://example.com/pixel"])
+
+        let noResearch = LLMEngine.parseResearchPlan(#"{"needs_research": false, "thought": "Chat greeting"}"#)
+        XCTAssertEqual(noResearch?.done, true)
+    }
+
+    func testFallbackPlanningPreservesUserQueryAndComparisonEntities() {
+        let query = "what are the differences between the iphone and samsung's latest flagship"
+        let plan = ResearchPlanner.plan(query: query, now: Date(timeIntervalSince1970: 1_800_000_000))
         XCTAssertTrue(plan.isComparison)
-        XCTAssertTrue(plan.requestedAspects.contains("specs"))
-        XCTAssertTrue(plan.searches.contains { $0.contains("official specifications battery mAh display size chipset") })
-        XCTAssertTrue(ResearchPlanner.hasQuantitativeEvidence(
-            for: "battery",
-            in: "The Galaxy S26 Ultra has a 5000 mAh battery."
-        ))
-        XCTAssertFalse(ResearchPlanner.hasQuantitativeEvidence(
-            for: "battery",
-            in: "The iPhone has significantly better battery life."
-        ))
+        XCTAssertEqual(plan.entities, ["iphone", "samsung's latest flagship"])
+        XCTAssertEqual(plan.searches.first, query)
+        XCTAssertTrue(plan.searches.contains("iphone"))
+        XCTAssertTrue(plan.searches.contains("samsung's latest flagship"))
+
+        let direct = ResearchPlanner.plan(query: "https://example.com/article")
+        XCTAssertEqual(direct.directURL, "https://example.com/article")
+        XCTAssertTrue(direct.searches.isEmpty)
     }
 
     func testEvidenceBudgetScalesWithContext() {
@@ -227,21 +251,6 @@ final class AgentHarnessTests: XCTestCase {
         XCTAssertLessThanOrEqual(large, 5_500)
     }
 
-    func testResearchPlanParsing() {
-        let raw = """
-        ```json
-        {"thought": "Need official specs pages", "search_queries": ["iPhone 18 Pro specs GSMArena"], "fetch_urls": ["https://www.apple.com/iphone-18-pro/specs/"], "done": false}
-        ```
-        """
-        let plan = LLMEngine.parseResearchPlan(raw)
-        XCTAssertEqual(plan?.thought, "Need official specs pages")
-        XCTAssertEqual(plan?.searchQueries, ["iPhone 18 Pro specs GSMArena"])
-        XCTAssertEqual(plan?.fetchURLs, ["https://www.apple.com/iphone-18-pro/specs/"])
-        XCTAssertEqual(plan?.done, false)
-
-        XCTAssertNil(LLMEngine.parseResearchPlan("no json here"))
-    }
-
     func testCleanedRewrittenQueryStripsFormatting() {
         XCTAssertEqual(
             LLMEngine.cleanedRewrittenQuery("Query: **iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications**\nExplanation here"),
@@ -250,12 +259,12 @@ final class AgentHarnessTests: XCTestCase {
         XCTAssertNil(LLMEngine.cleanedRewrittenQuery("\n   \n"))
     }
 
-    func testCleanEntityDropsInstructionsAndTrailingAspects() {
+    func testCleanEntityDropsInstructionsAndTrailingPunctuation() {
         let plan = ResearchPlanner.plan(
             query: "Compare the latest iPhone Pro and Galaxy Ultra cameras using recent reviews. Give me a short verdict with sources.",
             now: Date(timeIntervalSince1970: 1_800_000_000)
         )
         XCTAssertTrue(plan.isComparison)
-        XCTAssertEqual(plan.entities, ["latest iPhone Pro", "Galaxy Ultra"])
+        XCTAssertEqual(plan.entities, ["latest iPhone Pro", "Galaxy Ultra cameras"])
     }
 }

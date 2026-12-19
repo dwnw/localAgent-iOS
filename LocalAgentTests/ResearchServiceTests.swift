@@ -1,6 +1,18 @@
 import XCTest
 @testable import LocalAgent
 
+private actor ObservationLog {
+    private var observations: [ResearchObservation] = []
+
+    func append(_ observation: ResearchObservation) {
+        observations.append(observation)
+    }
+
+    func snapshot() -> [ResearchObservation] {
+        observations
+    }
+}
+
 final class ResearchServiceTests: XCTestCase {
     private let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)
 
@@ -8,20 +20,17 @@ final class ResearchServiceTests: XCTestCase {
         String(Calendar(identifier: .gregorian).component(.year, from: fixedNow))
     }
 
-    func testPlansComparisonQueries() {
-        let plan = ResearchPlanner.plan(
-            query: "what are the differences between the iphone and samsung's latest flagship",
-            now: fixedNow
-        )
+    func testFallbackPlansComparisonQueries() {
+        let query = "what are the differences between the iphone and samsung's latest flagship"
+        let plan = ResearchPlanner.plan(query: query, now: fixedNow)
         XCTAssertTrue(plan.isComparison)
         XCTAssertEqual(plan.entities, ["iphone", "samsung's latest flagship"])
-        XCTAssertTrue(plan.searches.contains { $0.contains("iphone") && $0.contains("specs review") })
-        XCTAssertTrue(plan.searches.contains { $0.contains("samsung's latest flagship") && $0.contains("specs review") })
-        XCTAssertTrue(plan.searches.contains { $0.contains("vs") && $0.contains("comparison review") })
-        XCTAssertTrue(plan.searches.allSatisfy { $0.contains(fixedYear) || $0.contains("pros and cons") })
+        XCTAssertEqual(plan.searches.first, query)
+        XCTAssertTrue(plan.searches.contains("iphone"))
+        XCTAssertTrue(plan.searches.contains("samsung's latest flagship"))
     }
 
-    func testPlansCompareAndVsQueries() {
+    func testFallbackPlansCompareAndVsQueries() {
         let compare = ResearchPlanner.plan(query: "Compare the iPhone 17 Pro and Galaxy S26 Ultra", now: fixedNow)
         XCTAssertTrue(compare.isComparison)
         XCTAssertEqual(compare.entities, ["iPhone 17 Pro", "Galaxy S26 Ultra"])
@@ -31,11 +40,10 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertEqual(versus.entities, ["Pixel 10", "iPhone 17"])
     }
 
-    func testPlansRegularAndDirectURLQueries() {
+    func testFallbackPlansRegularAndDirectURLQueries() {
         let regular = ResearchPlanner.plan(query: "latest Mars rover news", now: fixedNow)
         XCTAssertFalse(regular.isComparison)
-        XCTAssertEqual(regular.searches.first, "latest Mars rover news")
-        XCTAssertTrue(regular.searches.contains("latest Mars rover news \(fixedYear)"))
+        XCTAssertEqual(regular.searches, ["latest Mars rover news"])
 
         let direct = ResearchPlanner.plan(query: "https://example.com/article", now: fixedNow)
         XCTAssertEqual(direct.directURL, "https://example.com/article")
@@ -55,6 +63,15 @@ final class ResearchServiceTests: XCTestCase {
         let joined = passages.joined(separator: "\n")
         XCTAssertTrue(joined.contains("camera"))
         XCTAssertFalse(joined.contains("Cookie policy"))
+
+        let focused = ResearchEvidence.selectPassages(
+            from: text,
+            terms: ResearchPlanner.tokenize("iPhone Samsung camera battery"),
+            focusTerms: ResearchPlanner.tokenize("battery capacity"),
+            maxPassages: 2
+        )
+        XCTAssertFalse(focused.isEmpty)
+        XCTAssertFalse(focused.joined(separator: "\n").contains("Cookie policy"))
     }
 
     func testResearchPipelineUsesMultipleSourcesAndSnippetFallback() async throws {
@@ -132,8 +149,6 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertTrue(result.sources.allSatisfy { !$0.passages.isEmpty })
         XCTAssertTrue(result.searches.count >= 3)
         XCTAssertGreaterThan(result.evidenceCharacters, 0)
-        XCTAssertFalse(result.highlights.isEmpty)
-        XCTAssertTrue(result.highlights.allSatisfy { result.sources.map(\.number).contains($0.sourceNumber) })
     }
 
     func testDirectURLResearchFetchesThatPage() async throws {
@@ -158,7 +173,7 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertFalse(result.sources.first?.passages.isEmpty ?? true)
     }
 
-    func testPlannerDetectsMorePatternsAndAspects() {
+    func testFallbackDetectsComparisonPatterns() {
         let better = ResearchPlanner.plan(query: "Is Pixel 10 better than iPhone 17?", now: fixedNow)
         XCTAssertTrue(better.isComparison)
         XCTAssertEqual(better.entities, ["Pixel 10", "iPhone 17"])
@@ -170,41 +185,143 @@ final class ResearchServiceTests: XCTestCase {
         let upgrade = ResearchPlanner.plan(query: "upgrade from iPhone 14 to iPhone 17", now: fixedNow)
         XCTAssertTrue(upgrade.isComparison)
         XCTAssertEqual(upgrade.entities, ["iPhone 14", "iPhone 17"])
-
-        let aspects = ResearchPlanner.plan(query: "best phone camera and battery under 800", now: fixedNow)
-        XCTAssertFalse(aspects.isComparison)
-        XCTAssertTrue(aspects.aspects.contains("camera"))
-        XCTAssertTrue(aspects.aspects.contains("battery"))
-        XCTAssertTrue(aspects.aspects.contains("price"))
-        XCTAssertTrue(aspects.searches.contains { $0.contains("camera battery") })
     }
 
-    func testRefinementQueriesResolveLatestModels() {
-        let plan = ResearchPlanner.plan(query: "iPhone vs Samsung latest flagship", now: fixedNow)
-        let tagged: [(queryIndex: Int, result: SearchResult)] = [
-            (
-                0,
+    func testModelPlannerDrivesRoundsUsingObservationFeedback() async throws {
+        let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
+        let search: ResearchService.SearchOperation = { query, _ in
+            if query.lowercased().contains("battery capacity") {
+                return [
+                    SearchResult(
+                        title: "iPhone 18 Pro battery details",
+                        url: "https://specs.example.com/battery",
+                        snippet: "Battery capacity is 4200 mAh."
+                    )
+                ]
+            }
+            return [
                 SearchResult(
-                    title: "iPhone 17 Pro review: hands-on",
-                    url: "https://example.com/iphone",
-                    snippet: "We tested the iPhone camera."
+                    title: "iPhone 18 Pro review",
+                    url: "https://review.example.com/iphone",
+                    snippet: "Review of iPhone 18 Pro display and camera."
                 )
-            ),
-            (
-                1,
-                SearchResult(
-                    title: "Samsung Galaxy S26 Ultra review - verdict",
-                    url: "https://example.org/samsung",
-                    snippet: "Samsung battery and camera results."
+            ]
+        }
+        let fetch: ResearchService.FetchOperation = { url, _ in
+            guard let parsed = URL(string: url) else { throw PageFetchError.invalidURL }
+            if url.contains("battery") {
+                return FetchedPage(
+                    title: "Battery specs",
+                    url: parsed,
+                    text: "The iPhone 18 Pro has a 4200 mAh battery and 6.3-inch display.",
+                    contentType: "text/html",
+                    truncated: false
                 )
+            }
+            return FetchedPage(
+                title: "iPhone 18 Pro review",
+                url: parsed,
+                text: "The iPhone 18 Pro has a bright display and a capable camera in our review.",
+                contentType: "text/html",
+                truncated: false
             )
-        ]
-        let queries = ResearchPlanner.refinementQueries(plan: plan, tagged: tagged, year: fixedYear)
-        XCTAssertTrue(queries.contains { $0.hasPrefix("iPhone 17 Pro specs review") })
-        XCTAssertTrue(queries.contains { $0.hasPrefix("Samsung Galaxy S26 Ultra specs review") })
-        XCTAssertTrue(queries.contains {
-            $0.contains("iPhone 17 Pro vs Samsung Galaxy S26 Ultra comparison review")
-        })
+        }
+        let log = ObservationLog()
+        let planner: @Sendable (ResearchObservation) async -> ResearchPlanStep? = { observation in
+            await log.append(observation)
+            if observation.round == 0 {
+                return ResearchPlanStep(
+                    thought: "Start with a review",
+                    searchQueries: ["iPhone 18 Pro review"],
+                    fetchURLs: [],
+                    done: false,
+                    focus: ["display", "battery capacity"],
+                    entities: ["iPhone 18 Pro"]
+                )
+            }
+            if observation.round == 1 {
+                return ResearchPlanStep(
+                    thought: "Battery detail is still missing",
+                    searchQueries: ["iPhone 18 Pro battery capacity"],
+                    fetchURLs: [],
+                    done: false,
+                    focus: ["display", "battery capacity"],
+                    missing: ["battery capacity"],
+                    notes: ["Review covered display and camera."]
+                )
+            }
+            return ResearchPlanStep(thought: "Enough evidence", done: true)
+        }
+        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
+        let result = try await service.run(
+            request: ResearchRequest(
+                question: "What is the iPhone 18 Pro display and battery capacity?",
+                conversationContext: "User: I am comparing the iPhone 18 Pro and Galaxy S26 Ultra.",
+                fallbackQuery: "iPhone 18 Pro display battery capacity",
+                maxSources: 3,
+                now: fixedNow
+            ),
+            planner: planner
+        )
+
+        let observations = await log.snapshot()
+        XCTAssertEqual(observations.count, 3)
+        XCTAssertEqual(observations[0].conversationContext, "User: I am comparing the iPhone 18 Pro and Galaxy S26 Ultra.")
+        XCTAssertTrue(observations[1].sourceSummaries.joined().contains("https://review.example.com/iphone"))
+        XCTAssertTrue(observations[1].searches.contains("iPhone 18 Pro review"))
+        XCTAssertTrue(observations[2].modelNotes.contains("Review covered display and camera."))
+        XCTAssertEqual(observations[2].missing, ["battery capacity"])
+        XCTAssertTrue(result.searches.contains("iPhone 18 Pro review"))
+        XCTAssertTrue(result.searches.contains("iPhone 18 Pro battery capacity"))
+        XCTAssertTrue(result.sources.contains { $0.url == "https://specs.example.com/battery" })
+        XCTAssertEqual(result.entities, ["iPhone 18 Pro"])
+        XCTAssertTrue(result.aspects.contains("display"))
+        XCTAssertTrue(result.aspects.contains("battery capacity"))
+        XCTAssertTrue(result.trace.contains { $0.phase == "model-plan" && $0.detail.contains("Start with a review") })
+        XCTAssertTrue(result.trace.contains { $0.phase == "model-plan" && $0.detail.contains("Battery detail is still missing") })
+        XCTAssertTrue(result.trace.contains { $0.phase == "agent-finish" && $0.detail.contains("sufficient") })
+        XCTAssertTrue(result.highlights.contains { $0.aspect == "battery capacity" })
+    }
+
+    func testAutoModePlannerCanDeclineResearch() async {
+        let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
+        let search: ResearchService.SearchOperation = { _, _ in [] }
+        let fetch: ResearchService.FetchOperation = { _, _ in throw PageFetchError.invalidURL }
+        let planner: @Sendable (ResearchObservation) async -> ResearchPlanStep? = { _ in
+            ResearchPlanStep(thought: "Simple conversation", done: true)
+        }
+        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
+        do {
+            _ = try await service.run(
+                request: ResearchRequest(question: "hello", maxSources: 2, now: fixedNow, autoMode: true),
+                planner: planner
+            )
+            XCTFail("Expected ResearchError.notNeeded")
+        } catch let error as ResearchError {
+            if case .notNeeded = error {
+                // Expected.
+            } else {
+                XCTFail("Unexpected research error: \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        // Without a model planner in auto mode, research is deferred to the chat agent's tools.
+        do {
+            _ = try await service.run(
+                request: ResearchRequest(question: "hello", maxSources: 2, now: fixedNow, autoMode: true)
+            )
+            XCTFail("Expected ResearchError.notNeeded")
+        } catch let error as ResearchError {
+            if case .notNeeded = error {
+                // Expected.
+            } else {
+                XCTFail("Unexpected research error: \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
     }
 
     func testRecencyBoostsNewerSources() async throws {
@@ -272,68 +389,6 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertTrue(urls.contains("https://gamma.example.net/phone"))
     }
 
-    func testGapRoundSearchesForMissingSpecifications() async throws {
-        let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
-        let search: ResearchService.SearchOperation = { query, _ in
-            let lower = query.lowercased()
-            if lower.contains("chipset ram") {
-                return [
-                    SearchResult(
-                        title: "iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications",
-                        url: "https://specs.example.com/compare",
-                        snippet: "Full specifications comparison including display, chip, RAM and storage."
-                    )
-                ]
-            }
-            return [
-                SearchResult(
-                    title: "iPhone 18 Pro review",
-                    url: "https://a.example.com/iphone",
-                    snippet: "iPhone 18 Pro camera and battery review."
-                ),
-                SearchResult(
-                    title: "Samsung Galaxy S26 Ultra review",
-                    url: "https://b.example.org/samsung",
-                    snippet: "Samsung Galaxy S26 Ultra camera and battery review."
-                )
-            ]
-        }
-        let fetch: ResearchService.FetchOperation = { url, _ in
-            guard let parsed = URL(string: url) else { throw PageFetchError.invalidURL }
-            if url.contains("specs.example.com") {
-                return FetchedPage(
-                    title: "Specifications comparison",
-                    url: parsed,
-                    text: "iPhone 18 Pro specifications include a 6.3-inch display and A19 Pro chip with 8GB RAM. Samsung Galaxy S26 Ultra specifications include a 6.9-inch display, 12GB RAM and 5000mAh battery.",
-                    contentType: "text/html",
-                    truncated: false
-                )
-            }
-            let text = url.contains("iphone")
-                ? "The iPhone 18 Pro has an excellent camera and good battery life in our review."
-                : "The Samsung Galaxy S26 Ultra has a strong zoom camera and bright display in our review."
-            return FetchedPage(
-                title: parsed.host ?? "Review",
-                url: parsed,
-                text: text,
-                contentType: "text/html",
-                truncated: false
-            )
-        }
-        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
-        let result = try await service.run(
-            query: "iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications specs review",
-            maxSources: 3,
-            now: fixedNow
-        )
-        XCTAssertGreaterThan(result.searches.count, 4)
-        XCTAssertTrue(result.searches.contains { $0.contains("full specifications battery mAh display size chipset ram") })
-        XCTAssertTrue(result.sources.contains { $0.url == "https://specs.example.com/compare" })
-        XCTAssertTrue(result.highlights.contains { $0.aspect == "specs" })
-        XCTAssertTrue(result.trace.contains { $0.phase == "gap-search" })
-        XCTAssertTrue(result.trace.contains { $0.phase == "coverage" && $0.detail.contains("specs") })
-    }
-
     func testModelPlannerDrivesFollowUpRoundAndDirectFetch() async throws {
         let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
         let search: ResearchService.SearchOperation = { query, _ in
@@ -398,7 +453,8 @@ final class ResearchServiceTests: XCTestCase {
                 thought: "Need official specs pages",
                 searchQueries: ["iPhone 18 Pro specs GSMArena"],
                 fetchURLs: ["https://official.example.com/iphone-18-pro/specs"],
-                done: false
+                done: false,
+                focus: ["battery"]
             )
         }
         let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
@@ -411,8 +467,88 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertTrue(result.searches.contains("iPhone 18 Pro specs GSMArena"))
         XCTAssertTrue(result.sources.contains { $0.url == "https://official.example.com/iphone-18-pro/specs" })
         XCTAssertTrue(result.trace.contains { $0.phase == "model-plan" && $0.detail.contains("Need official specs pages") })
-        XCTAssertTrue(result.trace.contains { $0.phase == "agent-step" })
-        XCTAssertTrue(result.highlights.contains { $0.aspect == "specs" })
+        XCTAssertTrue(result.trace.contains { $0.phase == "agent-finish" && $0.detail.contains("sufficient") })
+        XCTAssertTrue(result.highlights.contains { $0.aspect == "battery" })
+    }
+
+    func testFollowUpResearchContinuesFromPreviousSources() async throws {
+        let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
+        let previous = ResearchResult(
+            query: "iPhone 18 Pro vs Galaxy S26 Ultra",
+            entities: ["iPhone 18 Pro", "Galaxy S26 Ultra"],
+            searches: ["iPhone 18 Pro vs Galaxy S26 Ultra"],
+            aspects: ["display"],
+            requestedAspects: ["display"],
+            highlights: [],
+            sources: [
+                ResearchSource(
+                    number: 1,
+                    title: "Existing review",
+                    url: "https://existing.example.com/review",
+                    domain: "existing.example.com",
+                    published: nil,
+                    passages: ["The iPhone 18 Pro has a bright display and a capable camera."]
+                )
+            ],
+            evidenceCharacters: 65
+        )
+        let search: ResearchService.SearchOperation = { query, _ in
+            guard query.lowercased().contains("battery") else { return [] }
+            return [
+                SearchResult(
+                    title: "iPhone 18 Pro battery",
+                    url: "https://new.example.com/battery",
+                    snippet: "Battery capacity is 4200 mAh."
+                )
+            ]
+        }
+        let fetch: ResearchService.FetchOperation = { url, _ in
+            guard let parsed = URL(string: url) else { throw PageFetchError.invalidURL }
+            return FetchedPage(
+                title: "Battery page",
+                url: parsed,
+                text: "The iPhone 18 Pro battery capacity is 4200 mAh and supports fast charging.",
+                contentType: "text/html",
+                truncated: false
+            )
+        }
+        let log = ObservationLog()
+        let planner: @Sendable (ResearchObservation) async -> ResearchPlanStep? = { observation in
+            await log.append(observation)
+            if observation.round == 0 {
+                return ResearchPlanStep(
+                    thought: "Fill the battery gap",
+                    searchQueries: ["iPhone 18 Pro battery capacity"],
+                    fetchURLs: [],
+                    done: false,
+                    focus: ["display", "battery capacity"],
+                    entities: ["iPhone 18 Pro", "Galaxy S26 Ultra"]
+                )
+            }
+            return ResearchPlanStep(thought: "Battery found", done: true)
+        }
+        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
+        let result = try await service.run(
+            request: ResearchRequest(
+                question: "What about the battery?",
+                conversationContext: "Previous research covered the display.",
+                previousResearch: previous,
+                maxSources: 2,
+                now: fixedNow,
+                autoMode: false,
+                maxRounds: 2
+            ),
+            planner: planner
+        )
+        let observations = await log.snapshot()
+        XCTAssertEqual(observations.count, 2)
+        XCTAssertTrue(observations[0].sourceSummaries.joined().contains("https://existing.example.com/review"))
+        XCTAssertTrue(observations[0].searches.contains("iPhone 18 Pro vs Galaxy S26 Ultra"))
+        XCTAssertEqual(result.sources.count, 2)
+        XCTAssertEqual(result.sources.map(\.number), [1, 2])
+        XCTAssertEqual(result.sources[0].url, "https://existing.example.com/review")
+        XCTAssertEqual(result.sources[1].url, "https://new.example.com/battery")
+        XCTAssertTrue(result.searches.contains("iPhone 18 Pro battery capacity"))
     }
 
     func testResearchCacheRespectsTTL() async {

@@ -1,45 +1,10 @@
 import Foundation
 
-/// App-level orchestration for the on-device agent. Factual questions get a
-/// deterministic pre-research step (run concurrently with model loading) and
-/// the evidence is handed to the model directly. This removes the small model's
-/// weakest decision — whether and how to call web research — while keeping the
-/// same tool available for explicit follow-up research.
+/// App-level orchestration for the on-device agent. Research planning and
+/// routing are model-driven (see `ResearchService` and
+/// `LLMEngine.planResearchStep`); the helpers here build evidence packets,
+/// resolve fallback follow-up queries, and run generic integrity checks.
 enum AgentHarness {
-    private static let researchTerms: Set<String> = [
-        "latest", "news", "current", "currently", "today", "tonight", "recent",
-        "recently", "update", "updates", "updated", "price", "prices", "cost",
-        "buy", "review", "reviews", "rating", "ratings", "best", "top",
-        "recommend", "recommendation", "recommendations", "compare",
-        "comparison", "comparisons", "vs", "versus", "difference",
-        "differences", "specs", "specifications", "release", "released",
-        "launch", "launched", "weather", "forecast", "score", "scores",
-        "result", "results", "winner", "won", "stock", "stocks", "market",
-        "trending", "budget", "worth", "flagship", "newest", "newer",
-        "ranking", "rankings", "benchmark", "benchmarks", "camera",
-        "battery", "performance", "display", "software", "durability",
-        "deal", "deals", "discount", "sale", "available", "availability"
-    ]
-
-    private static let researchPhrases: [String] = [
-        "who is", "who won", "what happened", "where is", "when did",
-        "how much", "how many", "should i", "is it worth", "which is better",
-        "tell me about", "what is the latest", "what's the latest",
-        "what is the current", "what's the current", "who makes"
-    ]
-
-    private static let excludedPrefixes: [String] = [
-        "write code", "write a function", "write a swift", "write a program",
-        "fix this code", "fix the code", "debug ", "refactor ", "translate ",
-        "tell me a joke", "write a poem", "write a story", "write an essay",
-        "implement ", "explain the code"
-    ]
-
-    private static let smallTalk: Set<String> = [
-        "hi", "hello", "hey", "thanks", "thank you", "good morning",
-        "good afternoon", "good evening", "how are you", "yo", "sup"
-    ]
-
     static func researchPayload(for result: ResearchResult) -> AgentToolPayload {
         let rows: [[String: String]] = result.sources.map { source in
             var row = [
@@ -90,77 +55,9 @@ enum AgentHarness {
         }
     }
 
-    /// Heuristic router that decides whether a prompt needs live web research.
-    /// It deliberately favours recall for factual questions while leaving
-    /// casual conversation and coding/creative tasks fast and tool-free.
-    static func shouldResearch(_ raw: String) -> Bool {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.count >= 3 else { return false }
-        let lower = text.lowercased()
-        let normalizedSmallTalk = lower.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
-        if smallTalk.contains(normalizedSmallTalk), text.count < 40 { return false }
-
-        let plan = ResearchPlanner.plan(query: text)
-        if plan.isComparison || plan.directURL != nil { return true }
-
-        for prefix in excludedPrefixes where lower.hasPrefix(prefix) {
-            return false
-        }
-
-        if researchPhrases.contains(where: { lower.contains($0) }) {
-            return true
-        }
-        let tokens = ResearchPlanner.tokenize(text)
-        if !tokens.intersection(researchTerms).isEmpty {
-            return true
-        }
-        // Numeric facts, prices and dated questions are usually live lookups.
-        if lower.range(of: "(\\$|€|£|\\b20[12]\\d\\b)", options: .regularExpression) != nil,
-           text.contains("?") || lower.contains("price") || lower.contains("cost") || lower.contains("worth") {
-            return true
-        }
-        // Broad fallback: send longer questions and explicit research requests
-        // through the model planner, which can decide no web research is needed.
-        if text.contains("?") && text.count >= 12 { return true }
-        let researchRequests = [
-            "find ", "look up ", "search ", "check ", "research ",
-            "tell me ", "show me ", "give me "
-        ]
-        if researchRequests.contains(where: { lower.hasPrefix($0) }) {
-            return true
-        }
-        return false
-    }
-
-    /// Conversation-aware routing: short follow-ups like "is it better?" or
-    /// "what about the battery?" inherit the previous research topic.
-    static func shouldResearch(_ raw: String, history: [ChatMessage], lastEntities: [String]?) -> Bool {
-        if shouldResearch(raw) { return true }
-        let contextual = contextualizedQuery(prompt: raw, history: history, lastEntities: lastEntities)
-        return contextual != raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    static func isFollowUp(_ raw: String) -> Bool {
-        let lower = raw.lowercased()
-        let tokens = ResearchPlanner.tokenize(raw)
-        let referenceTokens: Set<String> = [
-            "both", "them", "they", "their", "those", "these", "it", "its",
-            "ones", "two", "same", "other", "device", "devices", "phone",
-            "phones", "model", "models", "specs", "specifications",
-            "features", "details", "compare", "comparison", "better", "worse",
-            "more", "about"
-        ]
-        if !tokens.intersection(referenceTokens).isEmpty { return true }
-        let phrases = [
-            "what about", "how about", "tell me more", "more details",
-            "which one", "is it", "does it", "and the", "specs", "specifications"
-        ]
-        return phrases.contains { lower.contains($0) }
-    }
-
-    /// Rewrites short follow-ups such as "Compare both devices specifications"
-    /// using the entities from the previous research turn so retrieval stays on
-    /// the same products.
+    /// Deterministic fallback query used only if the model planner cannot
+    /// produce a plan. It resolves references from prior research state/history
+    /// into the user's own intent words.
     static func contextualizedQuery(
         prompt: String,
         history: [ChatMessage],
@@ -174,28 +71,36 @@ enum AgentHarness {
         guard isFollowUp(trimmed) else { return trimmed }
         let entities = resolveEntities(history: history, lastEntities: lastEntities)
         guard !entities.isEmpty else { return trimmed }
-        let lower = trimmed.lowercased()
         let pair = entities.count >= 2 ? "\(entities[0]) vs \(entities[1])" : entities[0]
-
-        if lower.contains("spec") || lower.contains("feature") {
-            return "\(pair) specifications specs review"
-        }
-        let aspectWords = ResearchPlanner.extractAspects(from: trimmed).filter { $0 != "review" }
-        if !aspectWords.isEmpty {
-            return "\(pair) \(aspectWords.joined(separator: " ")) review"
-        }
         let ignore: Set<String> = [
             "compare", "comparison", "both", "devices", "device", "phones",
             "phone", "them", "they", "their", "what", "about", "tell", "more",
             "show", "give", "details", "the", "two", "these", "those", "this",
             "that", "one", "ones", "which", "better", "worse", "and", "for",
-            "with", "from", "they", "does", "did", "can", "you"
+            "with", "from", "does", "did", "can", "you", "please", "also"
         ]
         let intentTokens = ResearchPlanner.tokenize(trimmed).subtracting(ignore)
         if !intentTokens.isEmpty {
-            return "\(pair) \(intentTokens.sorted().joined(separator: " ")) review"
+            return "\(pair) \(intentTokens.sorted().joined(separator: " "))"
         }
-        return "\(pair) details review"
+        return pair
+    }
+
+    private static func isFollowUp(_ raw: String) -> Bool {
+        let lower = " " + raw.lowercased() + " "
+        let tokens = ResearchPlanner.tokenize(raw)
+        let referenceTokens: Set<String> = [
+            "both", "them", "they", "their", "those", "these", "ones", "two",
+            "same", "other", "device", "devices", "phone", "phones", "model",
+            "models", "features", "details", "compare", "comparison", "better",
+            "worse"
+        ]
+        if !tokens.intersection(referenceTokens).isEmpty { return true }
+        let markers = [
+            " what about ", " how about ", " tell me more ", " more details ",
+            " which one ", " does it ", " is it ", " and the ", " vs ", " versus "
+        ]
+        return markers.contains { lower.contains($0) }
     }
 
     static func resolveEntities(history: [ChatMessage], lastEntities: [String]?) -> [String] {
@@ -309,9 +214,32 @@ enum AgentHarness {
     struct AnswerCritique: Equatable, Sendable {
         let satisfied: Bool
         let issues: [String]
+        let needsMoreResearch: Bool
+        let suggestedQueries: [String]
+
+        init(
+            satisfied: Bool,
+            issues: [String],
+            needsMoreResearch: Bool = false,
+            suggestedQueries: [String] = []
+        ) {
+            self.satisfied = satisfied
+            self.issues = issues
+            self.needsMoreResearch = needsMoreResearch
+            self.suggestedQueries = suggestedQueries
+        }
 
         var summary: String {
-            satisfied ? "Model verifier: answer satisfies the question." : "Model verifier issues: \(issues.joined(separator: " "))"
+            if satisfied {
+                return "Model verifier: answer satisfies the question."
+            }
+            var parts = issues
+            if needsMoreResearch {
+                parts.append(suggestedQueries.isEmpty
+                    ? "More research suggested."
+                    : "More research suggested: \(suggestedQueries.joined(separator: " | ")).")
+            }
+            return "Model verifier issues: \(parts.joined(separator: " "))"
         }
     }
 
