@@ -202,9 +202,11 @@ final class StateTests: XCTestCase {
         settings.agentModeEnabled = false
         settings.braveAPIKey = "test-key"
         settings.searchProvider = .brave
+        settings.keepScreenOnWhileGenerating = true
 
         let restored = SettingsStore(defaults: defaults)
         XCTAssertEqual(restored.selectedModelID, "qwen3-0.6b")
+        XCTAssertTrue(restored.keepScreenOnWhileGenerating)
         XCTAssertEqual(restored.settings(for: qwen).contextTokens, 8_192)
         XCTAssertEqual(restored.settings(for: qwen).temperature, 0.35, accuracy: 0.0001)
         XCTAssertFalse(restored.settings(for: qwen).thinkingEnabled)
@@ -230,6 +232,131 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(restored.searchProvider, .duckDuckGo)
         XCTAssertEqual(restored.settings(for: e2b).temperature, 1.0, accuracy: 0.0001)
         XCTAssertEqual(restored.settings(for: e2b).topK, 64)
+        XCTAssertFalse(restored.keepScreenOnWhileGenerating)
+        XCTAssertTrue(restored.agentModeEnabled)
+    }
+
+    @MainActor
+    func testAssistantMessagePartsInterleaveReasoningAndTools() {
+        var message = ChatMessage.assistantPlaceholder()
+        message.appendThinkingDelta("First thought ")
+        message.appendThinkingDelta("continued.")
+        let activity = ToolActivity(
+            toolName: "websearch",
+            displayName: "Web search",
+            iconName: "magnifyingglass",
+            detail: "Kyoto weather",
+            status: .running
+        )
+        message.upsertToolActivity(activity)
+        var finished = activity
+        finished.status = .succeeded
+        finished.resultSummary = "5 results"
+        message.upsertToolActivity(finished)
+        message.appendThinkingDelta("Need to verify the dates.")
+        message.appendTextDelta("Kyoto ")
+        message.appendTextDelta("in December is cool.")
+
+        XCTAssertEqual(message.parts?.map(\.kind), [MessagePartKind.thinking, .tool, .thinking, .text])
+        XCTAssertEqual(message.parts?.first?.text, "First thought continued.")
+        XCTAssertEqual(message.parts?.last?.text, "Kyoto in December is cool.")
+        XCTAssertEqual(message.toolActivities.count, 1)
+        XCTAssertEqual(message.toolActivities.first?.status, .succeeded)
+        XCTAssertEqual(message.toolActivities.first?.resultSummary, "5 results")
+        XCTAssertEqual(message.thinking, "First thought continued.Need to verify the dates.")
+        XCTAssertEqual(message.text, "Kyoto in December is cool.")
+    }
+
+    @MainActor
+    func testMessagePartsPersistAndLegacyMessagesDecodeWithoutParts() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalAgentTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("chats.json")
+
+        let store = ChatStore(fileURL: fileURL)
+        let chatID = store.currentChat!.id
+        let messageID = UUID()
+        store.appendMessages([.user("Hello"), ChatMessage(id: messageID, role: .assistant, isStreaming: true)], to: chatID)
+        store.updateMessage(chatID: chatID, messageID: messageID) { message in
+            message.appendThinkingDelta("Plan")
+            message.upsertToolActivity(ToolActivity(
+                toolName: "websearch",
+                displayName: "Web search",
+                iconName: "magnifyingglass",
+                detail: "test",
+                status: .succeeded,
+                resultSummary: "1 result"
+            ))
+            message.appendTextDelta("Answer")
+            message.isStreaming = false
+        }
+        store.saveNow()
+
+        let reloaded = ChatStore(fileURL: fileURL)
+        let saved = reloaded.chats.first(where: { $0.id == chatID })?.messages.last
+        XCTAssertEqual(saved?.parts?.map(\.kind), [MessagePartKind.thinking, .tool, .text])
+        XCTAssertEqual(saved?.parts?.first?.text, "Plan")
+        XCTAssertEqual(saved?.parts?.last?.text, "Answer")
+
+        // Older chat files have no `parts` key and must keep rendering via the
+        // legacy thinking/toolActivities/text fallback.
+        let legacy = ChatMessage(
+            role: .assistant,
+            text: "Legacy answer",
+            thinking: "Legacy thought",
+            toolActivities: [
+                ToolActivity(
+                    toolName: "websearch",
+                    displayName: "Web search",
+                    iconName: "magnifyingglass",
+                    detail: "old",
+                    status: .succeeded
+                )
+            ]
+        )
+        let data = try JSONEncoder().encode(legacy)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNil(object["parts"])
+        object.removeValue(forKey: "parts")
+        let stripped = try JSONSerialization.data(withJSONObject: object)
+        let decoded = try JSONDecoder().decode(ChatMessage.self, from: stripped)
+        XCTAssertNil(decoded.parts)
+        XCTAssertEqual(decoded.text, "Legacy answer")
+        XCTAssertEqual(decoded.toolActivities.count, 1)
+    }
+
+    @MainActor
+    func testStreamingTokenEstimateExcludesPromptPrefill() {
+        // 1,500 tokens of prompt prefill plus 4 decoded tokens: the first
+        // streamed chunk anchors the baseline at the prefill boundary.
+        let first = LLMEngine.estimatedDecodedTokens(
+            rawTokenCount: 1504,
+            roundBaseline: nil,
+            conversationStartTokens: 1000,
+            streamedCharacters: 16
+        )
+        XCTAssertEqual(first.baseline, 1500)
+        XCTAssertEqual(first.tokens, 4)
+
+        let later = LLMEngine.estimatedDecodedTokens(
+            rawTokenCount: 1520,
+            roundBaseline: first.baseline,
+            conversationStartTokens: 1000,
+            streamedCharacters: 80
+        )
+        XCTAssertEqual(later.tokens, 20)
+
+        // A tool round re-prefills a larger prompt; the new round anchors at
+        // its own prefill boundary instead of charging it as decode tokens.
+        let nextRound = LLMEngine.estimatedDecodedTokens(
+            rawTokenCount: 1704,
+            roundBaseline: nil,
+            conversationStartTokens: 1520,
+            streamedCharacters: 16
+        )
+        XCTAssertEqual(nextRound.baseline, 1700)
+        XCTAssertEqual(nextRound.tokens, 4)
     }
 
     @MainActor

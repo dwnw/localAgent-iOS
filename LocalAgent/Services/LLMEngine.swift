@@ -39,6 +39,7 @@ struct LLMLiveMetrics: Sendable {
 }
 
 enum LLMStreamEvent: Sendable {
+    case phase(String)
     case tool(ToolActivity)
     case thinking(String)
     case text(String)
@@ -572,10 +573,11 @@ final class LLMEngine {
                     var pendingText = ""
                     var pendingThinking = ""
                     var lastFlush = Date()
-                    var streamedCharacters = 0
-                    var lastMetricsAt = Date()
-                    var lastMetricsCompletionTokens = 0
+                    var totalCompletionTokens = 0
+                    var totalDecodeSeconds: Double = 0
                     var smoothedTokensPerSecond: Double?
+                    var lastMetricsAt = Date()
+                    var lastMetricsTotalTokens = 0
 
                     func flushPending(at now: Date) {
                         if !pendingThinking.isEmpty {
@@ -591,31 +593,6 @@ final class LLMEngine {
                         lastFlush = now
                     }
 
-                    func emitMetricsIfNeeded(_ now: Date) {
-                        guard now.timeIntervalSince(lastMetricsAt) >= 0.3 else { return }
-                        let estimatedTokens = Int(Double(streamedCharacters) / 3.8)
-                        let rawTokens = (try? activeConversation.getTokenCount()) ?? (startTokens + estimatedTokens)
-                        let totalTokens = max(rawTokens, startTokens + estimatedTokens)
-                        let completionTokens = max(0, totalTokens - startTokens)
-                        let deltaTokens = max(0, completionTokens - lastMetricsCompletionTokens)
-                        let deltaTime = now.timeIntervalSince(lastMetricsAt)
-                        if deltaTokens > 0, deltaTime > 0.05 {
-                            let instant = Double(deltaTokens) / deltaTime
-                            smoothedTokensPerSecond = smoothedTokensPerSecond.map {
-                                $0 * 0.65 + instant * 0.35
-                            } ?? instant
-                        }
-                        lastMetricsAt = now
-                        lastMetricsCompletionTokens = completionTokens
-                        continuation.yield(.metrics(LLMLiveMetrics(
-                            tokensPerSecond: smoothedTokensPerSecond,
-                            contextTokens: totalTokens,
-                            completionTokens: completionTokens,
-                            timeToFirstToken: firstTokenAt.map { $0.timeIntervalSince(startedAt) },
-                            elapsed: now.timeIntervalSince(startedAt)
-                        )))
-                    }
-
                     let modelPrompt = AgentHarness.modelPrompt(prompt: prompt, research: research)
                     var nextMessage = Message(modelPrompt)
                     let maxSteps = 25
@@ -627,6 +604,8 @@ final class LLMEngine {
 
                     while step < maxSteps {
                         if Task.isCancelled { break }
+                        continuation.yield(.phase(step == 0 ? "Prefilling…" : "Prefilling tool results…"))
+                        smoothedTokensPerSecond = nil
                         let stream = activeConversation.sendMessageStream(
                             nextMessage,
                             maxOutputTokens: self.effectiveMaxOutputTokens(settings: settings),
@@ -634,6 +613,49 @@ final class LLMEngine {
                         )
                         var stepToolCalls: [ToolCall] = []
                         var stepFinishReason: String?
+                        var roundStreamedCharacters = 0
+                        var roundBaselineTokens: Int?
+                        var roundLastTokenCount = 0
+                        var roundCompletionTokens = 0
+                        var roundFirstTokenAt: Date?
+
+                        /// `getTokenCount()` includes the KV-cache prompt prefill.
+                        /// Anchor the baseline on the first streamed token so prompt
+                        /// tokens never leak into the decode rate. Fall back to a
+                        /// character estimate if the runtime count lags behind.
+                        func updateRoundMetrics(now: Date) {
+                            guard let first = roundFirstTokenAt else { return }
+                            let raw = (try? activeConversation.getTokenCount()) ?? roundLastTokenCount
+                            let estimate = Self.estimatedDecodedTokens(
+                                rawTokenCount: raw,
+                                roundBaseline: roundBaselineTokens,
+                                conversationStartTokens: startTokens,
+                                streamedCharacters: roundStreamedCharacters
+                            )
+                            roundBaselineTokens = estimate.baseline
+                            roundLastTokenCount = raw
+                            roundCompletionTokens = estimate.tokens
+                            guard now.timeIntervalSince(lastMetricsAt) >= 0.25 else { return }
+                            let totalTokensSoFar = totalCompletionTokens + roundCompletionTokens
+                            let deltaTokens = max(0, totalTokensSoFar - lastMetricsTotalTokens)
+                            let deltaTime = now.timeIntervalSince(lastMetricsAt)
+                            if deltaTokens > 0, deltaTime > 0.05 {
+                                let instant = Double(deltaTokens) / deltaTime
+                                smoothedTokensPerSecond = smoothedTokensPerSecond.map {
+                                    $0 * 0.7 + instant * 0.3
+                                } ?? instant
+                            }
+                            lastMetricsAt = now
+                            lastMetricsTotalTokens = totalTokensSoFar
+                            let contextTokens = max(raw, startTokens)
+                            continuation.yield(.metrics(LLMLiveMetrics(
+                                tokensPerSecond: smoothedTokensPerSecond,
+                                contextTokens: contextTokens,
+                                completionTokens: totalTokensSoFar,
+                                timeToFirstToken: firstTokenAt.map { $0.timeIntervalSince(startedAt) },
+                                elapsed: now.timeIntervalSince(startedAt)
+                            )))
+                        }
 
                         for try await chunk in stream {
                             if Task.isCancelled { break }
@@ -645,22 +667,28 @@ final class LLMEngine {
                             }
                             for (channel, value) in chunk.channels where channel != "tool_call" && !value.isEmpty {
                                 pendingThinking += value
-                                streamedCharacters += value.count
+                                roundStreamedCharacters += value.count
                             }
                             for content in chunk.contents {
                                 if case .text(let text) = content, !text.isEmpty {
                                     pendingText += text
-                                    streamedCharacters += text.count
+                                    roundStreamedCharacters += text.count
                                 }
                             }
                             let now = Date()
                             if !pendingText.isEmpty || !pendingThinking.isEmpty {
-                                if now.timeIntervalSince(lastFlush) >= 0.05
-                                    || pendingText.count + pendingThinking.count >= 72 {
+                                if roundFirstTokenAt == nil {
+                                    roundFirstTokenAt = now
+                                    if firstTokenAt == nil { firstTokenAt = now }
+                                    lastMetricsAt = now
+                                    lastMetricsTotalTokens = totalCompletionTokens
+                                }
+                                if now.timeIntervalSince(lastFlush) >= 0.04
+                                    || pendingText.count + pendingThinking.count >= 24 {
                                     flushPending(at: now)
                                 }
+                                updateRoundMetrics(now: now)
                             }
-                            emitMetricsIfNeeded(now)
                         }
 
                         if Task.isCancelled { break }
@@ -668,6 +696,14 @@ final class LLMEngine {
                         guard activeConversation.isAlive else {
                             throw CancellationError()
                         }
+                        if roundFirstTokenAt == nil, !stepToolCalls.isEmpty {
+                            roundCompletionTokens = max(roundCompletionTokens, stepToolCalls.count * 12)
+                            roundFirstTokenAt = Date()
+                        }
+                        if let first = roundFirstTokenAt {
+                            totalDecodeSeconds += max(0, Date().timeIntervalSince(first))
+                        }
+                        totalCompletionTokens += roundCompletionTokens
 
                         guard !stepToolCalls.isEmpty else {
                             finishReason = stepFinishReason ?? "stop"
@@ -755,16 +791,20 @@ final class LLMEngine {
                     let finishedAt = Date()
                     let totalDuration = finishedAt.timeIntervalSince(startedAt)
                     let timeToFirstToken = firstTokenAt.map { $0.timeIntervalSince(startedAt) }
-                    let delta = max(0, endTokens - startTokens)
-                    let decodeSeconds = max(0.001, totalDuration - (timeToFirstToken ?? 0))
-                    let tokensPerSecond = delta > 0 ? Double(delta) / decodeSeconds : nil
+                    let completionTokens = totalCompletionTokens > 0 ? totalCompletionTokens : nil
+                    let tokensPerSecond: Double?
+                    if totalCompletionTokens > 0, totalDecodeSeconds > 0.05 {
+                        tokensPerSecond = Double(totalCompletionTokens) / totalDecodeSeconds
+                    } else {
+                        tokensPerSecond = nil
+                    }
 
                     continuation.yield(.finished(LLMFinishInfo(
                         finishReason: finishReason,
                         totalDuration: totalDuration,
                         timeToFirstToken: timeToFirstToken,
                         contextTokens: endTokens,
-                        completionTokens: delta > 0 ? delta : nil,
+                        completionTokens: completionTokens,
                         tokensPerSecond: tokensPerSecond
                     )))
                     continuation.finish()
@@ -778,6 +818,25 @@ final class LLMEngine {
                 task.cancel()
             }
         }
+    }
+
+    /// Decode-token estimate for one streamed model round. LiteRT-LM's
+    /// `getTokenCount()` counts the KV cache including the prompt prefill, so
+    /// the first streamed chunk anchors a per-round baseline to keep prefill
+    /// tokens out of the live tokens/s rate.
+    static func estimatedDecodedTokens(
+        rawTokenCount: Int,
+        roundBaseline: Int?,
+        conversationStartTokens: Int,
+        streamedCharacters: Int
+    ) -> (baseline: Int, tokens: Int) {
+        let estimatedFromChars = max(1, streamedCharacters / 4)
+        let baseline = roundBaseline
+            ?? (rawTokenCount > 0 ? max(0, rawTokenCount - estimatedFromChars) : conversationStartTokens)
+        let rawDecoded = max(0, rawTokenCount - baseline)
+        // Once the runtime reports token progress, trust its KV-cache delta;
+        // only use the character estimate when token counts are unavailable.
+        return (baseline, rawDecoded > 0 ? rawDecoded : estimatedFromChars)
     }
 
     private static func toolCallSignature(_ call: ToolCall) -> String {

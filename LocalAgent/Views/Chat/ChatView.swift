@@ -2,31 +2,126 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// Owns auto-follow and direct UIScrollView scrolling. Scrolling the underlying
+/// scroll view only when its content size grows avoids the per-token
+/// `ScrollViewReader` churn that made scrolling feel frozen and swallowed taps.
+final class ChatScrollController {
+    weak var scrollView: UIScrollView?
+    var onNearBottomChange: ((Bool) -> Void)?
+    private(set) var isNearBottom = true
+    private(set) var isUserInteracting = false
+    private(set) var autoFollow = true
+    private var lastContentSize: CGSize = .zero
+
+    func attach(_ scrollView: UIScrollView) {
+        self.scrollView = scrollView
+        lastContentSize = scrollView.contentSize
+        if autoFollow {
+            scrollToBottom(animated: false, force: true)
+        }
+    }
+
+    func detach(_ scrollView: UIScrollView) {
+        if self.scrollView === scrollView {
+            self.scrollView = nil
+        }
+    }
+
+    func startFollowing(animated: Bool = false) {
+        isUserInteracting = false
+        autoFollow = true
+        setNearBottom(true)
+        scrollToBottom(animated: animated, force: true)
+    }
+
+    func scrollToBottomIfFollowing() {
+        guard autoFollow, !isUserInteracting else { return }
+        scrollToBottom(animated: false, force: false)
+    }
+
+    private func scrollToBottom(animated: Bool, force: Bool) {
+        guard let scrollView else { return }
+        let insetTop = scrollView.adjustedContentInset.top
+        let insetBottom = scrollView.adjustedContentInset.bottom
+        let targetY = max(
+            -insetTop,
+            scrollView.contentSize.height - scrollView.bounds.height + insetBottom
+        )
+        guard force || abs(scrollView.contentOffset.y - targetY) > 1 else { return }
+        scrollView.setContentOffset(
+            CGPoint(x: scrollView.contentOffset.x, y: targetY),
+            animated: animated
+        )
+    }
+
+    func userInteractionChanged(_ active: Bool) {
+        isUserInteracting = active
+        if active {
+            autoFollow = false
+        } else if isNearBottom {
+            autoFollow = true
+            scrollToBottom(animated: false, force: false)
+        }
+    }
+
+    func updateNearBottom(_ near: Bool) {
+        setNearBottom(near)
+        if near, !isUserInteracting {
+            autoFollow = true
+        } else if !near, isUserInteracting {
+            autoFollow = false
+        }
+    }
+
+    private func setNearBottom(_ near: Bool) {
+        guard isNearBottom != near else { return }
+        isNearBottom = near
+        onNearBottomChange?(near)
+    }
+
+    func contentGeometryChanged() {
+        guard let scrollView else { return }
+        let contentChanged = scrollView.contentSize != lastContentSize
+        lastContentSize = scrollView.contentSize
+        guard autoFollow, !isUserInteracting else { return }
+        let insetTop = scrollView.adjustedContentInset.top
+        let insetBottom = scrollView.adjustedContentInset.bottom
+        let targetY = max(
+            -insetTop,
+            scrollView.contentSize.height - scrollView.bounds.height + insetBottom
+        )
+        if contentChanged || abs(scrollView.contentOffset.y - targetY) > 1 {
+            scrollView.setContentOffset(
+                CGPoint(x: scrollView.contentOffset.x, y: targetY),
+                animated: false
+            )
+        }
+    }
+}
+
 /// Observes the underlying `UIScrollView` pan gesture and scroll geometry so
 /// streaming auto-follow stops immediately when the user drags (including
 /// during deceleration) and resumes only when they return to the bottom.
 private struct ScrollInteractionObserver: UIViewRepresentable {
-    var onInteractionChange: (Bool) -> Void
+    let controller: ChatScrollController
     var onNearBottomChange: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(
-            onInteractionChange: onInteractionChange,
-            onNearBottomChange: onNearBottomChange
-        )
+        Coordinator(controller: controller)
     }
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView(frame: .zero)
         view.isUserInteractionEnabled = false
         view.backgroundColor = .clear
+        controller.onNearBottomChange = onNearBottomChange
         context.coordinator.attach(from: view)
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.onInteractionChange = onInteractionChange
-        context.coordinator.onNearBottomChange = onNearBottomChange
+        controller.onNearBottomChange = onNearBottomChange
+        context.coordinator.controller = controller
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
@@ -34,21 +129,15 @@ private struct ScrollInteractionObserver: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject {
-        var onInteractionChange: (Bool) -> Void
-        var onNearBottomChange: (Bool) -> Void
+        var controller: ChatScrollController
         private weak var scrollView: UIScrollView?
         private var observations: [NSKeyValueObservation] = []
-        private var isInteracting = false
-        private var lastNearBottom = true
         private var attempts = 0
         private var isWaitingForDeceleration = false
+        private var checkScheduled = false
 
-        init(
-            onInteractionChange: @escaping (Bool) -> Void,
-            onNearBottomChange: @escaping (Bool) -> Void
-        ) {
-            self.onInteractionChange = onInteractionChange
-            self.onNearBottomChange = onNearBottomChange
+        init(controller: ChatScrollController) {
+            self.controller = controller
         }
 
         func attach(from view: UIView) {
@@ -99,11 +188,15 @@ private struct ScrollInteractionObserver: UIViewRepresentable {
             scrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
             observations.forEach { $0.invalidate() }
             observations.removeAll()
+            if let scrollView {
+                controller.detach(scrollView)
+            }
             scrollView = nil
         }
 
         private func observe(_ scrollView: UIScrollView) {
             self.scrollView = scrollView
+            controller.attach(scrollView)
             scrollView.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
             let offset = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
                 self?.scheduleScrollCheck()
@@ -119,43 +212,43 @@ private struct ScrollInteractionObserver: UIViewRepresentable {
         }
 
         private func scheduleScrollCheck() {
+            guard !checkScheduled else { return }
+            checkScheduled = true
             DispatchQueue.main.async { [weak self] in
-                self?.checkScrollState()
+                guard let self else { return }
+                self.checkScheduled = false
+                self.checkScrollState()
             }
         }
 
         private func checkScrollState() {
             guard let scrollView else { return }
             let interacting = scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
+            if interacting != controller.isUserInteracting {
+                controller.userInteractionChanged(interacting)
+            }
             if interacting {
-                setInteracting(true)
-                pollDeceleration()
-            } else if isInteracting {
                 pollDeceleration()
             }
+            controller.contentGeometryChanged()
             let visibleBottom = scrollView.contentOffset.y
                 + scrollView.bounds.height
                 - scrollView.adjustedContentInset.bottom
             let distance = scrollView.contentSize.height - visibleBottom
-            let near = distance <= 110
-            if near != lastNearBottom {
-                lastNearBottom = near
-                if Thread.isMainThread {
-                    onNearBottomChange(near)
-                } else {
-                    let callback = onNearBottomChange
-                    DispatchQueue.main.async { callback(near) }
-                }
-            }
+            controller.updateNearBottom(distance <= 110)
         }
 
         @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
             switch gesture.state {
             case .began, .changed:
-                setInteracting(true)
+                if !controller.isUserInteracting {
+                    controller.userInteractionChanged(true)
+                }
                 pollDeceleration()
+                scheduleScrollCheck()
             case .ended, .cancelled, .failed:
                 pollDeceleration()
+                scheduleScrollCheck()
             default:
                 break
             }
@@ -172,26 +265,16 @@ private struct ScrollInteractionObserver: UIViewRepresentable {
                 guard let self else { return }
                 guard let scrollView = self.scrollView else {
                     self.isWaitingForDeceleration = false
-                    self.setInteracting(false)
+                    self.controller.userInteractionChanged(false)
                     return
                 }
                 if scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking {
                     self.scheduleDecelerationCheck()
                 } else {
                     self.isWaitingForDeceleration = false
-                    self.setInteracting(false)
+                    self.controller.userInteractionChanged(false)
+                    self.checkScrollState()
                 }
-            }
-        }
-
-        private func setInteracting(_ active: Bool) {
-            guard isInteracting != active else { return }
-            isInteracting = active
-            if Thread.isMainThread {
-                onInteractionChange(active)
-            } else {
-                let callback = onInteractionChange
-                DispatchQueue.main.async { callback(active) }
             }
         }
     }
@@ -209,13 +292,10 @@ struct ChatView: View {
     @State private var composerText = ""
     @State private var activeSheet: ChatSheet?
     @State private var isNearBottom = true
-    @State private var autoFollow = true
-    @State private var forceScroll = false
-    @State private var isUserScrolling = false
-    @State private var scrollNudge = 0
+    @State private var scrollController = ChatScrollController()
+    @State private var expandedReasoningIDs: Set<UUID> = []
+    @State private var expandedToolIDs: Set<UUID> = []
     @FocusState private var composerFocused: Bool
-
-    private let bottomID = "chat-bottom-anchor"
 
     var body: some View {
         GeometryReader { geometry in
@@ -286,28 +366,22 @@ struct ChatView: View {
         }
         .onChange(of: app.chatStore.currentChatID) { _, _ in
             isNearBottom = true
-            autoFollow = true
-            forceScroll = true
-            isUserScrolling = false
+            expandedReasoningIDs.removeAll()
+            expandedToolIDs.removeAll()
+            scrollController.startFollowing()
             composerText = ""
             composerFocused = false
         }
         .onChange(of: app.isGenerating) { _, generating in
             if generating {
-                forceScroll = true
-                autoFollow = true
                 isNearBottom = true
-                isUserScrolling = false
-                scrollNudge &+= 1
+                scrollController.startFollowing()
             }
         }
         .onChange(of: app.isCompacting) { _, compacting in
             if compacting {
-                forceScroll = true
-                autoFollow = true
                 isNearBottom = true
-                isUserScrolling = false
-                scrollNudge &+= 1
+                scrollController.startFollowing()
             }
         }
     }
@@ -422,131 +496,74 @@ struct ChatView: View {
     }
 
     private func messageScroll(chat: ChatSession) -> some View {
-        GeometryReader { geometry in
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ScrollInteractionObserver(
-                            onInteractionChange: { interacting in
-                                handleScrollInteraction(interacting)
-                            },
-                            onNearBottomChange: { near in
-                                handleNearBottomChange(near)
-                            }
+        ScrollView {
+            VStack(spacing: 0) {
+                ScrollInteractionObserver(
+                    controller: scrollController,
+                    onNearBottomChange: { near in
+                        if isNearBottom != near {
+                            isNearBottom = near
+                        }
+                    }
+                )
+                .frame(height: 0)
+
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    ForEach(chat.messages) { message in
+                        MessageRow(
+                            message: message,
+                            expandedReasoningIDs: $expandedReasoningIDs,
+                            expandedToolIDs: $expandedToolIDs
                         )
-                        .frame(height: 0)
+                        .id(message.id)
+                    }
 
-                        LazyVStack(alignment: .leading, spacing: 22) {
-                            ForEach(chat.messages) { message in
-                                MessageRow(message: message)
-                                    .id(message.id)
-                            }
+                    if app.isCompacting {
+                        CompactionProgressRow(status: app.compactionStatus ?? "Compacting conversation…")
+                    }
 
-                            if app.isCompacting {
-                                CompactionProgressRow(status: app.compactionStatus ?? "Compacting conversation…")
-                            }
-
-                            Color.clear
-                                .frame(height: 1)
-                                .id(bottomID)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 14)
-                        .padding(.bottom, 20)
-                    }
+                    Color.clear
+                        .frame(height: 1)
                 }
-                .coordinateSpace(name: "chatScroll")
-                .scrollDismissesKeyboard(.interactively)
-                .onAppear {
-                    isNearBottom = true
-                    autoFollow = true
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(bottomID, anchor: .bottom)
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                        guard self.autoFollow, !self.isUserScrolling else { return }
-                        proxy.scrollTo(bottomID, anchor: .bottom)
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        guard self.autoFollow, !self.isUserScrolling else { return }
-                        proxy.scrollTo(bottomID, anchor: .bottom)
-                    }
-                }
-                .onChange(of: geometry.size.height) { _, _ in
-                    guard autoFollow, !isUserScrolling else { return }
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(bottomID, anchor: .bottom)
-                    }
-                }
-                .onChange(of: app.scrollTick) { _, _ in
-                    scrollToBottom(proxy)
-                }
-                .onChange(of: scrollNudge) { _, _ in
-                    scrollToBottom(proxy)
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    if !isNearBottom {
-                        Button {
-                            isNearBottom = true
-                            autoFollow = true
-                            forceScroll = false
-                            isUserScrolling = false
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo(bottomID, anchor: .bottom)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(Theme.label)
-                                .frame(width: 36, height: 36)
-                                .background(Circle().fill(Theme.secondaryBackground))
-                                .overlay(Circle().stroke(Theme.separator.opacity(0.35), lineWidth: 0.5))
-                                .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 14)
-                        .padding(.bottom, 10)
-                        .accessibilityLabel("Scroll to latest")
-                    }
-                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 20)
             }
         }
-    }
-
-    private func handleScrollInteraction(_ interacting: Bool) {
-        if interacting {
-            if !isUserScrolling {
-                isUserScrolling = true
-                autoFollow = false
-                forceScroll = false
-            }
-        } else {
-            isUserScrolling = false
-            if isNearBottom {
-                autoFollow = true
-            }
-        }
-    }
-
-    private func handleNearBottomChange(_ near: Bool) {
-        if near {
+        .scrollDismissesKeyboard(.interactively)
+        .onAppear {
             isNearBottom = true
-            if !isUserScrolling {
-                autoFollow = true
+            scrollController.startFollowing()
+            DispatchQueue.main.async {
+                scrollController.scrollToBottomIfFollowing()
             }
-        } else if isUserScrolling || !app.isBusy {
-            // While generating at the bottom, growing content can momentarily
-            // look far from the anchor; only a real scroll pauses follow.
-            isNearBottom = false
-            autoFollow = false
-            forceScroll = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                scrollController.scrollToBottomIfFollowing()
+            }
         }
-    }
-
-    private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        guard !isUserScrolling, autoFollow || forceScroll else { return }
-        proxy.scrollTo(bottomID, anchor: .bottom)
-        forceScroll = false
+        .onChange(of: app.scrollTick) { _, _ in
+            scrollController.contentGeometryChanged()
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if !isNearBottom {
+                Button {
+                    isNearBottom = true
+                    scrollController.startFollowing(animated: true)
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Theme.label)
+                        .frame(width: 36, height: 36)
+                        .background(Circle().fill(Theme.secondaryBackground))
+                        .overlay(Circle().stroke(Theme.separator.opacity(0.35), lineWidth: 0.5))
+                        .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 2)
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 14)
+                .padding(.bottom, 10)
+                .accessibilityLabel("Scroll to latest")
+            }
+        }
     }
 
     // MARK: Composer
@@ -667,6 +684,16 @@ struct ChatView: View {
                     .foregroundStyle(Theme.secondaryLabel)
                     .lineLimit(1)
                 Spacer(minLength: 0)
+            } else if app.isGenerating {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Theme.secondaryLabel)
+                Text(app.generationPhase ?? "Working…")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
             } else {
                 Button {
                     app.settings.agentModeEnabled.toggle()
@@ -773,15 +800,12 @@ struct ChatView: View {
     private func submit(_ prompt: String, clearComposer: Bool) -> Bool {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !app.isBusy else { return false }
-        forceScroll = true
-        autoFollow = true
         isNearBottom = true
-        isUserScrolling = false
+        scrollController.startFollowing()
         let sent = app.sendMessage(text)
         if sent {
             if clearComposer { composerText = "" }
-        } else {
-            forceScroll = false
+            scrollController.startFollowing()
         }
         return sent
     }

@@ -134,10 +134,15 @@ struct GeneralSettingsSection: View {
             }
 
             Toggle("Haptics", isOn: $settings.hapticsEnabled)
+
+            Toggle("Keep screen on while generating", isOn: $settings.keepScreenOnWhileGenerating)
         } header: {
             Text("General")
         } footer: {
             Text("Context window, compute backend, MTP, thinking, sampling and response length are configured per model. Open Models and tap a model or its gear to change them.")
+        }
+        .onChange(of: settings.keepScreenOnWhileGenerating) { _, _ in
+            app.updateScreenIdleTimer()
         }
     }
 }

@@ -106,6 +106,33 @@ struct MessageStats: Codable, Hashable, Sendable {
     var completionTokens: Int?
 }
 
+enum MessagePartKind: String, Codable, Hashable, Sendable {
+    case text
+    case thinking
+    case tool
+}
+
+/// Ordered render part within an assistant message, mirroring opencode's
+/// message parts so reasoning, tool calls and text stay interleaved as emitted.
+struct MessagePart: Codable, Hashable, Identifiable, Sendable {
+    let id: UUID
+    var kind: MessagePartKind
+    var text: String
+    var toolActivityID: UUID?
+
+    init(
+        id: UUID = UUID(),
+        kind: MessagePartKind,
+        text: String = "",
+        toolActivityID: UUID? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+        self.toolActivityID = toolActivityID
+    }
+}
+
 struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
     let id: UUID
     let role: ChatRole
@@ -114,6 +141,7 @@ struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
     /// for a compaction notice.
     var thinking: String
     var toolActivities: [ToolActivity]
+    var parts: [MessagePart]?
     var sources: [SourceReference]
     let createdAt: Date
     var isStreaming: Bool
@@ -129,6 +157,7 @@ struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
         text: String = "",
         thinking: String = "",
         toolActivities: [ToolActivity] = [],
+        parts: [MessagePart]? = nil,
         sources: [SourceReference] = [],
         createdAt: Date = Date(),
         isStreaming: Bool = false,
@@ -143,6 +172,7 @@ struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
         self.text = text
         self.thinking = thinking
         self.toolActivities = toolActivities
+        self.parts = parts
         self.sources = sources
         self.createdAt = createdAt
         self.isStreaming = isStreaming
@@ -178,6 +208,40 @@ struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
             sources.append(source)
             seen.insert(source.url.absoluteString)
         }
+    }
+
+    mutating func appendThinkingDelta(_ delta: String) {
+        thinking += delta
+        var current = parts ?? []
+        if let lastIndex = current.indices.last, current[lastIndex].kind == .thinking {
+            current[lastIndex].text += delta
+        } else {
+            current.append(MessagePart(kind: .thinking, text: delta))
+        }
+        parts = current
+    }
+
+    mutating func appendTextDelta(_ delta: String) {
+        text += delta
+        var current = parts ?? []
+        if let lastIndex = current.indices.last, current[lastIndex].kind == .text {
+            current[lastIndex].text += delta
+        } else {
+            current.append(MessagePart(kind: .text, text: delta))
+        }
+        parts = current
+    }
+
+    mutating func upsertToolActivity(_ activity: ToolActivity) {
+        if let index = toolActivities.firstIndex(where: { $0.id == activity.id }) {
+            toolActivities[index] = activity
+        } else {
+            toolActivities.append(activity)
+            var current = parts ?? []
+            current.append(MessagePart(kind: .tool, toolActivityID: activity.id))
+            parts = current
+        }
+        mergeSources(activity.sources)
     }
 }
 

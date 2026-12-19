@@ -33,6 +33,8 @@ targets:
         LSRequiresIPhoneOS: true
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        UIBackgroundModes:
+          - fetch
         UILaunchScreen:
           UIColorName: LaunchBackground
         UIApplicationSceneManifest:

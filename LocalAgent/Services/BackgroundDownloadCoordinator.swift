@@ -37,12 +37,24 @@ final class BackgroundSessionCompletionStore: @unchecked Sendable {
     }
 }
 
+@MainActor
 final class LocalAgentAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Warm up the background download session early so URLSession events
+        // are delivered even when the app is relaunched in the background.
+        _ = ModelManager.shared
+        return true
+    }
+
     func application(
         _ application: UIApplication,
         handleEventsForBackgroundURLSession identifier: String,
         completionHandler: @escaping () -> Void
     ) {
+        _ = ModelManager.shared
         BackgroundSessionCompletionStore.shared.store(completionHandler, for: identifier)
     }
 }

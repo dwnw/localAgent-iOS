@@ -37,8 +37,13 @@ struct RootView: View {
             await app.bootstrap()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
+            if phase == .active {
+                app.appScenePhaseChanged(active: true)
+            } else {
                 app.persistNow()
+                if phase == .background {
+                    app.appScenePhaseChanged(active: false)
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in

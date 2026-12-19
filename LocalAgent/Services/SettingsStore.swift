@@ -186,6 +186,7 @@ final class SettingsStore {
     // MARK: Appearance
     var appearance: AppearanceSetting = .system { didSet { save() } }
     var hapticsEnabled: Bool = true { didSet { save() } }
+    var keepScreenOnWhileGenerating: Bool = false { didSet { save() } }
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let storageKey = "localagent.settings.v1"
@@ -229,6 +230,7 @@ final class SettingsStore {
         var customSystemPrompt: String
         var appearance: AppearanceSetting
         var hapticsEnabled: Bool
+        var keepScreenOnWhileGenerating: Bool?
         var modelSettings: [String: PerModelSettings]?
         var settingsVersion: Int?
 
@@ -247,6 +249,7 @@ final class SettingsStore {
         enum CodingKeys: String, CodingKey {
             case selectedModelID, autoLoadModel, agentModeEnabled, searchProvider
             case braveAPIKey, tavilyAPIKey, customSystemPrompt, appearance, hapticsEnabled
+            case keepScreenOnWhileGenerating
             case modelSettings, settingsVersion
             case legacyBackendPreference = "backendPreference"
             case legacyContextTokens = "contextTokens"
@@ -277,6 +280,7 @@ final class SettingsStore {
         customSystemPrompt = stored.customSystemPrompt
         appearance = stored.appearance
         hapticsEnabled = stored.hapticsEnabled
+        keepScreenOnWhileGenerating = stored.keepScreenOnWhileGenerating ?? false
 
         if let savedModels = stored.modelSettings {
             modelSettings = savedModels
@@ -333,6 +337,7 @@ final class SettingsStore {
             customSystemPrompt: customSystemPrompt,
             appearance: appearance,
             hapticsEnabled: hapticsEnabled,
+            keepScreenOnWhileGenerating: keepScreenOnWhileGenerating,
             modelSettings: modelSettings,
             settingsVersion: 2,
             legacyBackendPreference: nil,
@@ -363,6 +368,7 @@ final class SettingsStore {
         customSystemPrompt = ""
         appearance = .system
         hapticsEnabled = true
+        keepScreenOnWhileGenerating = false
     }
 
     // MARK: Prompt construction

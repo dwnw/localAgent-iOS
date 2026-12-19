@@ -100,10 +100,11 @@ final class AppModel {
     var liveFirstTokenSeconds: Double?
     var liveElapsedSeconds: Double = 0
     var liveMemoryBytes: UInt64 = 0
+    var generationPhase: String?
 
     // MARK: Services
     let settings = SettingsStore()
-    let modelManager = ModelManager()
+    let modelManager = ModelManager.shared
     let engine = LLMEngine()
     let chatStore = ChatStore()
 
@@ -115,6 +116,7 @@ final class AppModel {
     @ObservationIgnored private var needsReloadAfterBusy = false
     @ObservationIgnored private var metricsMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var turnStartedAt: Date?
+    @ObservationIgnored private var downloadBackgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     init() {
         normalizeModelSelection()
@@ -122,17 +124,54 @@ final class AppModel {
     }
 
     private func startMetricsMonitor() {
-        liveMemoryBytes = ProcessMetrics.memoryFootprintBytes()
+        liveMemoryBytes = ProcessMetrics.memoryUsageBytes()
         metricsMonitorTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                self.liveMemoryBytes = ProcessMetrics.memoryFootprintBytes()
+                self.liveMemoryBytes = ProcessMetrics.memoryUsageBytes()
                 if self.isGenerating, let started = self.turnStartedAt {
                     self.liveElapsedSeconds = Date().timeIntervalSince(started)
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
+    }
+
+    /// Keeps the screen awake during an active turn when the user enabled it.
+    func updateScreenIdleTimer() {
+        let active = isGenerating || isCompacting
+        let shouldDisable = active && settings.keepScreenOnWhileGenerating
+        if UIApplication.shared.isIdleTimerDisabled != shouldDisable {
+            UIApplication.shared.isIdleTimerDisabled = shouldDisable
+        }
+    }
+
+    /// Gives active background downloads a short execution grace period when
+    /// the app leaves the foreground. The background `URLSession` keeps the
+    /// transfer alive after the app is suspended; this just avoids suspending
+    /// in the middle of delivering progress/finishing writes.
+    func appScenePhaseChanged(active: Bool) {
+        if active {
+            endDownloadBackgroundTask()
+            updateScreenIdleTimer()
+        } else if modelManager.activeDownloadCount > 0 {
+            beginDownloadBackgroundTask()
+        }
+    }
+
+    private func beginDownloadBackgroundTask() {
+        guard downloadBackgroundTask == .invalid else { return }
+        downloadBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "LocalAgentModelDownload") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endDownloadBackgroundTask()
+            }
+        }
+    }
+
+    private func endDownloadBackgroundTask() {
+        guard downloadBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(downloadBackgroundTask)
+        downloadBackgroundTask = .invalid
     }
 
     // MARK: Computed state
@@ -529,6 +568,8 @@ final class AppModel {
 
         isGenerating = true
         isStopping = false
+        generationPhase = "Loading model…"
+        updateScreenIdleTimer()
         scrollTick &+= 1
         if settings.hapticsEnabled { Haptics.impact(.light) }
 
@@ -552,6 +593,7 @@ final class AppModel {
         liveCompletionTokens = 0
         liveFirstTokenSeconds = nil
         liveElapsedSeconds = 0
+        generationPhase = "Loading model…"
 
         defer {
             activeResearchTask?.cancel()
@@ -559,9 +601,11 @@ final class AppModel {
             isResearching = false
             isVerifyingAnswer = false
             researchStatus = nil
+            generationPhase = nil
             isGenerating = false
             isStopping = false
             generationTask = nil
+            updateScreenIdleTimer()
             chatStore.saveNow()
             if needsReloadAfterBusy {
                 needsReloadAfterBusy = false
@@ -603,12 +647,12 @@ final class AppModel {
                 switch event {
                 case .tool(let activity):
                     chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
-                        if let index = message.toolActivities.firstIndex(where: { $0.id == activity.id }) {
-                            message.toolActivities[index] = activity
-                        } else {
-                            message.toolActivities.append(activity)
-                        }
-                        message.mergeSources(activity.sources)
+                        message.upsertToolActivity(activity)
+                    }
+                    if activity.status == .running {
+                        generationPhase = "Running \(activity.displayName)…"
+                    } else {
+                        generationPhase = "Prefilling tool results…"
                     }
                     scrollTick &+= 1
                     if settings.hapticsEnabled, activity.status != .running {
@@ -617,15 +661,27 @@ final class AppModel {
 
                 case .thinking(let delta):
                     chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
-                        message.thinking += delta
+                        message.appendThinkingDelta(delta)
+                    }
+                    if generationPhase != "Thinking…" {
+                        generationPhase = "Thinking…"
                     }
                     scrollTick &+= 1
 
                 case .text(let delta):
                     chatStore.updateMessage(chatID: chatID, messageID: assistantID) { message in
-                        message.text += delta
+                        message.appendTextDelta(delta)
+                    }
+                    if generationPhase != "Generating…" {
+                        generationPhase = "Generating…"
                     }
                     scrollTick &+= 1
+
+                case .phase(let phase):
+                    generationPhase = phase
+                    if phase.hasPrefix("Prefilling") {
+                        liveTokensPerSecond = nil
+                    }
 
                 case .metrics(let metrics):
                     liveTokensPerSecond = metrics.tokensPerSecond
@@ -642,6 +698,7 @@ final class AppModel {
                     liveCompletionTokens = info.completionTokens ?? liveCompletionTokens
                     liveFirstTokenSeconds = info.timeToFirstToken ?? liveFirstTokenSeconds
                     liveElapsedSeconds = info.totalDuration
+                    generationPhase = nil
                 }
             }
 
@@ -1522,6 +1579,7 @@ final class AppModel {
         isCompacting = true
         isStopping = false
         compactionStatus = "Reading conversation…"
+        updateScreenIdleTimer()
         scrollTick &+= 1
         if settings.hapticsEnabled { Haptics.impact(.light) }
         compactionTask = Task { @MainActor [weak self] in
@@ -1537,6 +1595,7 @@ final class AppModel {
             isStopping = false
             compactionStatus = nil
             compactionTask = nil
+            updateScreenIdleTimer()
             chatStore.saveNow()
             if needsReloadAfterBusy {
                 needsReloadAfterBusy = false

@@ -4,13 +4,19 @@ import UIKit
 
 struct MessageRow: View {
     let message: ChatMessage
+    @Binding var expandedReasoningIDs: Set<UUID>
+    @Binding var expandedToolIDs: Set<UUID>
 
     var body: some View {
         switch message.role {
         case .user:
             UserMessageRow(message: message)
         case .assistant:
-            AssistantMessageRow(message: message)
+            AssistantMessageRow(
+                message: message,
+                expandedReasoningIDs: $expandedReasoningIDs,
+                expandedToolIDs: $expandedToolIDs
+            )
         case .notice:
             CompactionNoticeRow(message: message)
         }
@@ -54,6 +60,8 @@ struct UserMessageRow: View {
 struct AssistantMessageRow: View {
     @Environment(AppModel.self) private var app
     let message: ChatMessage
+    @Binding var expandedReasoningIDs: Set<UUID>
+    @Binding var expandedToolIDs: Set<UUID>
 
     @State private var copied = false
 
@@ -61,12 +69,24 @@ struct AssistantMessageRow: View {
         message.toolActivities.contains { $0.status == .running }
     }
 
-    private var isThinking: Bool {
-        message.isStreaming && !message.thinking.isEmpty && message.text.isEmpty && !hasRunningTool
+    private var hasVisibleContent: Bool {
+        if let parts = message.parts, !parts.isEmpty {
+            return parts.contains { part in
+                switch part.kind {
+                case .thinking:
+                    return !part.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                case .text:
+                    return !part.text.isEmpty
+                case .tool:
+                    return true
+                }
+            }
+        }
+        return !message.thinking.isEmpty || !message.text.isEmpty || !message.toolActivities.isEmpty
     }
 
     private var showWaiting: Bool {
-        message.isStreaming && message.text.isEmpty && !isThinking && !hasRunningTool
+        message.isStreaming && !hasVisibleContent
     }
 
     private var isModelLoading: Bool {
@@ -77,6 +97,9 @@ struct AssistantMessageRow: View {
     }
 
     private var waitingText: String {
+        if let phase = app.generationPhase, !phase.isEmpty {
+            return phase
+        }
         if isModelLoading && message.toolActivities.isEmpty && message.thinking.isEmpty {
             return "Loading model…"
         }
@@ -88,16 +111,52 @@ struct AssistantMessageRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if !message.thinking.isEmpty {
-                ThinkingSection(text: message.thinking, isActive: isThinking)
-            }
+            if let parts = message.parts, !parts.isEmpty {
+                ForEach(parts) { part in
+                    switch part.kind {
+                    case .thinking:
+                        if !part.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            ThinkingSection(
+                                id: part.id,
+                                text: part.text,
+                                isActive: message.isStreaming && part.id == parts.last?.id,
+                                expandedIDs: $expandedReasoningIDs
+                            )
+                        }
+                    case .text:
+                        if !part.text.isEmpty {
+                            MarkdownContentView(markdown: part.text)
+                        }
+                    case .tool:
+                        if let activityID = part.toolActivityID,
+                           let activity = message.toolActivities.first(where: { $0.id == activityID }) {
+                            ToolActivitySection(
+                                activities: [activity],
+                                expandedIDs: $expandedToolIDs
+                            )
+                        }
+                    }
+                }
+            } else {
+                if !message.thinking.isEmpty {
+                    ThinkingSection(
+                        id: message.id,
+                        text: message.thinking,
+                        isActive: message.isStreaming && message.text.isEmpty && !hasRunningTool,
+                        expandedIDs: $expandedReasoningIDs
+                    )
+                }
 
-            if !message.toolActivities.isEmpty {
-                ToolActivitySection(activities: message.toolActivities)
-            }
+                if !message.toolActivities.isEmpty {
+                    ToolActivitySection(
+                        activities: message.toolActivities,
+                        expandedIDs: $expandedToolIDs
+                    )
+                }
 
-            if !message.text.isEmpty {
-                MarkdownContentView(markdown: message.text)
+                if !message.text.isEmpty {
+                    MarkdownContentView(markdown: message.text)
+                }
             }
 
             if showWaiting {
@@ -159,15 +218,25 @@ struct AssistantMessageRow: View {
 // MARK: - Thinking
 
 struct ThinkingSection: View {
+    let id: UUID
     let text: String
     let isActive: Bool
+    @Binding var expandedIDs: Set<UUID>
 
-    @State private var expanded = false
+    private var expanded: Bool {
+        expandedIDs.contains(id)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             Button {
-                withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    if expandedIDs.contains(id) {
+                        expandedIDs.remove(id)
+                    } else {
+                        expandedIDs.insert(id)
+                    }
+                }
             } label: {
                 HStack(spacing: 6) {
                     if isActive {
@@ -188,6 +257,7 @@ struct ThinkingSection: View {
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                     Spacer(minLength: 0)
                 }
+                .padding(.vertical, 2)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -215,8 +285,7 @@ struct ThinkingSection: View {
 
 struct ToolActivitySection: View {
     let activities: [ToolActivity]
-
-    @State private var expandedIDs: Set<UUID> = []
+    @Binding var expandedIDs: Set<UUID>
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {

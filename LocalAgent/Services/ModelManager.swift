@@ -99,6 +99,8 @@ private final class DownloadTaskBox: @unchecked Sendable {
 @MainActor
 @Observable
 final class ModelManager {
+    static let shared = ModelManager()
+
     var progress: [String: DownloadProgress] = [:]
     var importedModels: [LocalModel] = []
     var isImporting: Bool = false
@@ -121,7 +123,36 @@ final class ModelManager {
         ModelStorage.prepare()
         migrateLegacyDownloads()
         loadImportedModels()
+        configureDelegate()
         configureSession()
+    }
+
+    /// Wire delegate callbacks before creating the background session so an
+    /// immediately-delivered relaunch callback cannot be dropped.
+    private func configureDelegate() {
+        downloadDelegate.onProgress = { [weak self] description, taskID, written, expected in
+            Task { @MainActor [weak self] in
+                self?.handleProgress(description: description, taskID: taskID, written: written, expected: expected)
+            }
+        }
+        downloadDelegate.onFinish = { description, taskID, location in
+            guard let parsed = ModelStorage.parseTaskDescription(description) else { return }
+            let result = ModelStorage.installDownloadedFile(location: location, modelID: parsed.modelID, fileName: parsed.fileName)
+            Task { @MainActor [weak self] in
+                self?.handleInstall(modelID: parsed.modelID, fileName: parsed.fileName, taskID: taskID, result: result)
+            }
+        }
+        downloadDelegate.onComplete = { [weak self] description, taskID, errorMessage, errorCode, resumeData in
+            Task { @MainActor [weak self] in
+                self?.handleComplete(
+                    description: description,
+                    taskID: taskID,
+                    errorMessage: errorMessage,
+                    errorCode: errorCode,
+                    resumeData: resumeData
+                )
+            }
+        }
     }
 
     /// 1.3 and earlier shipped separate "128K" Gemma entries and 32K standard
@@ -167,37 +198,17 @@ final class ModelManager {
         let configuration = URLSessionConfiguration.background(withIdentifier: ModelDownloadSession.identifier)
         configuration.sessionSendsLaunchEvents = true
         configuration.isDiscretionary = false
-        configuration.timeoutIntervalForRequest = 60
+        configuration.shouldUseExtendedBackgroundIdleMode = true
+        configuration.allowsCellularAccess = true
+        configuration.allowsExpensiveNetworkAccess = true
+        configuration.allowsConstrainedNetworkAccess = true
+        configuration.timeoutIntervalForRequest = 7 * 24 * 3600
         configuration.timeoutIntervalForResource = 7 * 24 * 3600
         configuration.waitsForConnectivity = true
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpMaximumConnectionsPerHost = 3
         let created = URLSession(configuration: configuration, delegate: downloadDelegate, delegateQueue: nil)
         session = created
-
-        downloadDelegate.onProgress = { [weak self] description, taskID, written, expected in
-            Task { @MainActor [weak self] in
-                self?.handleProgress(description: description, taskID: taskID, written: written, expected: expected)
-            }
-        }
-        downloadDelegate.onFinish = { description, taskID, location in
-            guard let parsed = ModelStorage.parseTaskDescription(description) else { return }
-            let result = ModelStorage.installDownloadedFile(location: location, modelID: parsed.modelID, fileName: parsed.fileName)
-            Task { @MainActor [weak self] in
-                self?.handleInstall(modelID: parsed.modelID, fileName: parsed.fileName, taskID: taskID, result: result)
-            }
-        }
-        downloadDelegate.onComplete = { [weak self] description, taskID, errorMessage, errorCode, resumeData in
-            Task { @MainActor [weak self] in
-                self?.handleComplete(
-                    description: description,
-                    taskID: taskID,
-                    errorMessage: errorMessage,
-                    errorCode: errorCode,
-                    resumeData: resumeData
-                )
-            }
-        }
 
         // Reattach to downloads that survived a background suspension or relaunch.
         created.getAllTasks { [weak self] tasks in
@@ -217,9 +228,14 @@ final class ModelManager {
             guard let parsed = ModelStorage.parseTaskDescription(item.description) else { continue }
             let id = parsed.modelID
             guard activeTaskIDs[id] == nil else { continue }
+            let model = catalogModel(withID: id)
+            // The completion callback may already have installed this file
+            // before `getAllTasks` finishes during a background relaunch.
+            if preparingModelIDs.contains(id) || (model.map { isDownloaded($0) } ?? false) {
+                continue
+            }
             activeTaskIDs[id] = item.taskID
             tasks[id] = item.task.task
-            let model = catalogModel(withID: id)
             let expected = model?.sizeBytes ?? expectedSizes[id] ?? 0
             expectedSizes[id] = expected
             if progress[id] == nil {
@@ -298,7 +314,9 @@ final class ModelManager {
             attemptResumed[model.id] = false
             attemptStartBytes[model.id] = 0
             var request = URLRequest(url: url)
-            request.timeoutInterval = 60
+            // Keep the request timeout aligned with the background session so
+            // slow transfers are not cancelled by the URLRequest default.
+            request.timeoutInterval = 7 * 24 * 3600
             request.setValue("LocalAgent/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
             request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
             task = session.downloadTask(with: request)
