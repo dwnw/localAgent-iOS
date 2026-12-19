@@ -758,6 +758,27 @@ struct ResearchTraceEvent: Codable, Hashable, Sendable {
     let detail: String
 }
 
+struct ResearchPlanStep: Equatable, Sendable {
+    let thought: String
+    let searchQueries: [String]
+    let fetchURLs: [String]
+    let done: Bool
+}
+
+/// Compact, model-readable view of the agent state after each research round.
+struct ResearchObservation: Sendable {
+    let question: String
+    let round: Int
+    let today: String
+    let entities: [String]
+    let requestedAspects: [String]
+    let missingAspects: [String]
+    let missingEntities: [String]
+    let searches: [String]
+    let sourceSummaries: [String]
+    let resultSummaries: [String]
+}
+
 struct ResearchResult: Codable, Hashable, Sendable {
     let query: String
     let entities: [String]
@@ -834,7 +855,8 @@ struct ResearchService: Sendable {
         compact: Bool = false,
         evidenceBudgetCharacters: Int = 9000,
         now: Date = Date(),
-        onProgress: @escaping @Sendable (String) -> Void = { _ in }
+        onProgress: @escaping @Sendable (String) -> Void = { _ in },
+        planner: (@Sendable (ResearchObservation) async -> ResearchPlanStep?)? = nil
     ) async throws -> ResearchResult {
         let startedAt = Date()
         let deadline = startedAt.addingTimeInterval(24)
@@ -856,6 +878,7 @@ struct ResearchService: Sendable {
             : "Planned \(plan.searches.count) queries: \(plan.searches.joined(separator: " | "))")
 
         var roundSelected: [RankedResult]
+        var latestSearchResults: [SearchResult] = []
         if let directURL = plan.directURL {
             onProgress("Reading page…")
             let host = URL(string: directURL)?.host ?? directURL
@@ -890,6 +913,7 @@ struct ResearchService: Sendable {
             } else if !extraQueries.isEmpty {
                 record("budget", "Skipped entity-refinement searches due to time budget")
             }
+            latestSearchResults = tagged.map(\.result)
             roundSelected = selectSources(
                 from: tagged,
                 plan: plan,
@@ -988,57 +1012,126 @@ struct ResearchService: Sendable {
             )
             record("round", "Round \(round + 1): \(sources.count) sources, \(highlights.count) highlights")
 
-            if round >= 2 || plan.directURL != nil {
-                break
-            }
-
             let missingAspects = ResearchPlanner.missingRequestedAspects(
                 plan: plan,
                 highlights: highlights,
                 sources: sources
             )
             let missingEntities = ResearchPlanner.missingEntities(plan: plan, sources: sources)
-            if missingAspects.isEmpty && missingEntities.isEmpty {
-                if !plan.requestedAspects.isEmpty {
-                    onProgress("Coverage check passed")
-                    record("coverage", "All requested aspects covered: \(plan.requestedAspects.joined(separator: ", "))")
-                } else {
-                    record("coverage", "No explicit aspect gaps detected")
-                }
+            let hasGaps = !missingAspects.isEmpty || !missingEntities.isEmpty
+
+            if hasGaps {
+                record(
+                    "coverage",
+                    "Missing aspects: \(missingAspects.isEmpty ? "none" : missingAspects.joined(separator: ", ")); missing entities: \(missingEntities.isEmpty ? "none" : missingEntities.joined(separator: ", "))"
+                )
+            } else if !plan.requestedAspects.isEmpty {
+                onProgress("Coverage check passed")
+                record("coverage", "All requested aspects covered: \(plan.requestedAspects.joined(separator: ", "))")
+            } else {
+                record("coverage", "No explicit aspect gaps detected")
+            }
+
+            if round >= 2 || plan.directURL != nil {
+                break
+            }
+            guard Date() < deadline else {
+                record("budget", "Time budget reached before next research step")
                 break
             }
 
-            record(
-                "coverage",
-                "Missing aspects: \(missingAspects.isEmpty ? "none" : missingAspects.joined(separator: ", ")); missing entities: \(missingEntities.isEmpty ? "none" : missingEntities.joined(separator: ", "))"
-            )
-            guard Date() < deadline else {
-                record("budget", "Time budget reached before filling missing evidence")
-                break
+            var plannerQueries: [String] = []
+            var plannerURLs: [String] = []
+            if let planner {
+                let observation = makeObservation(
+                    question: plan.originalQuery,
+                    round: round + 1,
+                    today: now,
+                    entities: resolvedEntities,
+                    plan: plan,
+                    missingAspects: missingAspects,
+                    missingEntities: missingEntities,
+                    searches: allSearches,
+                    sources: sources,
+                    searchResults: latestSearchResults
+                )
+                onProgress("Planning next research step…")
+                if let step = await planner(observation) {
+                    let thought = step.thought.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let actionQueries = step.searchQueries.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    let actionURLs = step.fetchURLs.compactMap { URLSafety.normalizedPublicURL(from: $0)?.absoluteString }
+                    record(
+                        "model-plan",
+                        "Thought: \(thought.isEmpty ? "(none)" : thought) | searches: \(actionQueries.isEmpty ? "none" : actionQueries.joined(separator: " | ")) | fetch: \(actionURLs.isEmpty ? "none" : actionURLs.joined(separator: " | ")) | done: \(step.done)"
+                    )
+                    var seenQueries = Set(allSearches.map { $0.lowercased() })
+                    plannerQueries = actionQueries.filter { seenQueries.insert($0.lowercased()).inserted }
+                    let knownURLs = Set(sources.map { $0.url.lowercased() })
+                    plannerURLs = actionURLs.filter { !knownURLs.contains($0.lowercased()) }
+                    plannerQueries = Array(plannerQueries.prefix(3))
+                    plannerURLs = Array(plannerURLs.prefix(2))
+                    if step.done && plannerQueries.isEmpty && plannerURLs.isEmpty && !hasGaps {
+                        record("agent-finish", "Planner decided the evidence is sufficient.")
+                        break
+                    }
+                }
             }
-            let gapQueries = ResearchPlanner.gapQueries(
+
+            let gapQueries = hasGaps ? ResearchPlanner.gapQueries(
                 plan: plan,
                 entities: resolvedEntities,
                 missingAspects: missingAspects,
                 missingEntities: missingEntities,
                 year: yearString,
                 existingSearches: allSearches
-            )
-            guard !gapQueries.isEmpty else { break }
-            onProgress("Filling evidence gaps…")
-            let gapTagged = await searchAll(queries: gapQueries)
-            allSearches.append(contentsOf: gapQueries)
+            ) : []
+            var nextQueries = plannerQueries
+            if nextQueries.isEmpty {
+                nextQueries = gapQueries
+            } else if let firstGap = gapQueries.first,
+                      !nextQueries.contains(where: { $0.lowercased() == firstGap.lowercased() }) {
+                nextQueries.append(firstGap)
+            }
+            nextQueries = Array(nextQueries.prefix(4))
+
+            if nextQueries.isEmpty && plannerURLs.isEmpty {
+                if hasGaps {
+                    record("agent-finish", "No further follow-up queries available for remaining gaps.")
+                }
+                break
+            }
+            onProgress(plannerQueries.isEmpty && plannerURLs.isEmpty ? "Filling evidence gaps…" : "Running planned follow-up research…")
+            let nextTagged = nextQueries.isEmpty ? [] : await searchAll(queries: nextQueries)
+            if !nextQueries.isEmpty { allSearches.append(contentsOf: nextQueries) }
+            if !nextTagged.isEmpty {
+                latestSearchResults = nextTagged.map(\.result)
+            }
+
             let remainingBudget = max(0, maxTotalSources + 2 - sources.count)
-            let gapLimit = min(2, remainingBudget)
-            guard gapLimit > 0 else { break }
+            let nextLimit = min(3, remainingBudget)
+            guard nextLimit > 0 else { break }
             let knownURLs = Set(sources.map { $0.url.lowercased() })
-            let extraSelected = selectSources(
-                from: gapTagged,
+            var extraSelected = selectSources(
+                from: nextTagged,
                 plan: plan,
-                limit: gapLimit,
+                limit: nextLimit,
                 currentYear: currentYear
             ).filter { !knownURLs.contains($0.result.url.lowercased()) }
-            record("gap-search", "\(gapQueries.count) gap queries produced \(extraSelected.count) new sources")
+            for (index, urlString) in plannerURLs.enumerated() where extraSelected.count < nextLimit {
+                guard let url = URL(string: urlString) else { continue }
+                let host = url.host?.replacingOccurrences(of: "www.", with: "") ?? urlString
+                extraSelected.append(RankedResult(
+                    result: SearchResult(title: host, url: urlString, snippet: "Direct URL selected by planner"),
+                    queryIndex: 10_000 + index,
+                    score: 100
+                ))
+            }
+
+            let stepLabel = plannerQueries.isEmpty && plannerURLs.isEmpty ? "gap-search" : "agent-step"
+            record(
+                stepLabel,
+                "\(nextQueries.count) queries, \(plannerURLs.count) direct URLs produced \(extraSelected.count) new sources"
+            )
             guard !extraSelected.isEmpty else { break }
             roundSelected = extraSelected
             round += 1
@@ -1058,6 +1151,51 @@ struct ResearchService: Sendable {
             sources: sources,
             evidenceCharacters: evidenceCharacters,
             trace: trace
+        )
+    }
+
+    private func makeObservation(
+        question: String,
+        round: Int,
+        today: Date,
+        entities: [String],
+        plan: ResearchPlanner.Plan,
+        missingAspects: [String],
+        missingEntities: [String],
+        searches: [String],
+        sources: [ResearchSource],
+        searchResults: [SearchResult]
+    ) -> ResearchObservation {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "EEEE, MMMM d, yyyy"
+        let sourceSummaries = sources.prefix(6).map { source -> String in
+            var line = "[\(source.number)] \(source.title) (\(source.domain)) — \(source.url)"
+            if let published = source.published, !published.isEmpty {
+                line += " (published \(published))"
+            }
+            if let excerpt = source.passages.first, !excerpt.isEmpty {
+                line += "\n  \(excerpt.truncated(to: 240))"
+            }
+            return line
+        }
+        var seenURLs = Set<String>()
+        var resultSummaries: [String] = []
+        for result in searchResults where seenURLs.insert(result.url.lowercased()).inserted {
+            if resultSummaries.count >= 10 { break }
+            resultSummaries.append("\(result.title) — \(result.url) — \(result.snippet.truncated(to: 220))")
+        }
+        return ResearchObservation(
+            question: question,
+            round: round,
+            today: formatter.string(from: today),
+            entities: entities,
+            requestedAspects: plan.requestedAspects,
+            missingAspects: missingAspects,
+            missingEntities: missingEntities,
+            searches: searches,
+            sourceSummaries: sourceSummaries,
+            resultSummaries: resultSummaries
         )
     }
 

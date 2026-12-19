@@ -334,6 +334,78 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertTrue(result.trace.contains { $0.phase == "coverage" && $0.detail.contains("specs") })
     }
 
+    func testModelPlannerDrivesFollowUpRoundAndDirectFetch() async throws {
+        let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
+        let search: ResearchService.SearchOperation = { query, _ in
+            if query.lowercased().contains("gsmarena") {
+                return [
+                    SearchResult(
+                        title: "iPhone 18 Pro specs GSMArena",
+                        url: "https://gsmarena.example.com/iphone",
+                        snippet: "Full specifications with 6.3-inch display and battery capacity."
+                    )
+                ]
+            }
+            return [
+                SearchResult(
+                    title: "iPhone 18 Pro review",
+                    url: "https://a.example.com/iphone",
+                    snippet: "iPhone 18 Pro camera and battery review."
+                ),
+                SearchResult(
+                    title: "Galaxy S26 Ultra review",
+                    url: "https://b.example.org/samsung",
+                    snippet: "Galaxy S26 Ultra camera and battery review."
+                )
+            ]
+        }
+        let fetch: ResearchService.FetchOperation = { url, _ in
+            guard let parsed = URL(string: url) else { throw PageFetchError.invalidURL }
+            if url.contains("official.example.com") || url.contains("gsmarena.example.com") {
+                return FetchedPage(
+                    title: "Official specifications",
+                    url: parsed,
+                    text: "iPhone 18 Pro specifications: 6.3-inch display and 4000 mAh battery. Samsung Galaxy S26 Ultra specifications: 6.9-inch display and 5000 mAh battery.",
+                    contentType: "text/html",
+                    truncated: false
+                )
+            }
+            let text = url.contains("iphone")
+                ? "The iPhone 18 Pro has a good camera and battery in our review."
+                : "The Samsung Galaxy S26 Ultra has a good camera and battery in our review."
+            return FetchedPage(
+                title: parsed.host ?? "Review",
+                url: parsed,
+                text: text,
+                contentType: "text/html",
+                truncated: false
+            )
+        }
+        let planner: @Sendable (ResearchObservation) async -> ResearchPlanStep? = { observation in
+            if observation.sourceSummaries.contains(where: { $0.contains("Official specifications") }) {
+                return ResearchPlanStep(thought: "Specs found", searchQueries: [], fetchURLs: [], done: true)
+            }
+            return ResearchPlanStep(
+                thought: "Need official specs pages",
+                searchQueries: ["iPhone 18 Pro specs GSMArena"],
+                fetchURLs: ["https://official.example.com/iphone-18-pro/specs"],
+                done: false
+            )
+        }
+        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
+        let result = try await service.run(
+            query: "Compare iPhone 18 Pro and Galaxy S26 Ultra specifications",
+            maxSources: 3,
+            now: fixedNow,
+            planner: planner
+        )
+        XCTAssertTrue(result.searches.contains("iPhone 18 Pro specs GSMArena"))
+        XCTAssertTrue(result.sources.contains { $0.url == "https://official.example.com/iphone-18-pro/specs" })
+        XCTAssertTrue(result.trace.contains { $0.phase == "model-plan" && $0.detail.contains("Need official specs pages") })
+        XCTAssertTrue(result.trace.contains { $0.phase == "agent-step" })
+        XCTAssertTrue(result.highlights.contains { $0.aspect == "specs" })
+    }
+
     func testResearchCacheRespectsTTL() async {
         let cache = ResearchCache()
         let start = Date(timeIntervalSince1970: 1_000)

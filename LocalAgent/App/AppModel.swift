@@ -780,6 +780,10 @@ final class AppModel {
             thinkingEnabled: runtime.thinkingEnabled
         )
         let service = ResearchService(config: config)
+        let engine = self.engine
+        let planner: @Sendable (ResearchObservation) async -> ResearchPlanStep? = { observation in
+            await engine.planResearchStep(observation: observation)
+        }
         return Task {
             do {
                 let result = try await service.run(
@@ -805,7 +809,8 @@ final class AppModel {
                                 finishedAt: nil
                             )
                         }
-                    }
+                    },
+                    planner: planner
                 )
                 return PreResearchOutcome(result: result, error: nil)
             } catch {

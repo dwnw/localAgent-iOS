@@ -230,6 +230,21 @@ final class AgentHarnessTests: XCTestCase {
         XCTAssertLessThanOrEqual(large, 5_500)
     }
 
+    func testResearchPlanParsing() {
+        let raw = """
+        ```json
+        {"thought": "Need official specs pages", "search_queries": ["iPhone 18 Pro specs GSMArena"], "fetch_urls": ["https://www.apple.com/iphone-18-pro/specs/"], "done": false}
+        ```
+        """
+        let plan = LLMEngine.parseResearchPlan(raw)
+        XCTAssertEqual(plan?.thought, "Need official specs pages")
+        XCTAssertEqual(plan?.searchQueries, ["iPhone 18 Pro specs GSMArena"])
+        XCTAssertEqual(plan?.fetchURLs, ["https://www.apple.com/iphone-18-pro/specs/"])
+        XCTAssertEqual(plan?.done, false)
+
+        XCTAssertNil(LLMEngine.parseResearchPlan("no json here"))
+    }
+
     func testCleanedRewrittenQueryStripsFormatting() {
         XCTAssertEqual(
             LLMEngine.cleanedRewrittenQuery("Query: **iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications**\nExplanation here"),

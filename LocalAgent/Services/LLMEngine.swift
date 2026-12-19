@@ -731,6 +731,119 @@ final class LLMEngine {
         }
     }
 
+    /// Model-in-the-loop research planning. Sees a compact observation bundle
+    /// and proposes the next searches / URL fetches, or says it is done.
+    func planResearchStep(observation: ResearchObservation) async -> ResearchPlanStep? {
+        guard let engine, isReady else { return nil }
+        let system = """
+        You are the planning module of a web research agent. Given the user's question, today's date, current evidence, missing fields and recent search results, decide the next best research action. Return ONLY a JSON object with keys: "thought" (brief reasoning), "search_queries" (array of 0-2 targeted search queries), "fetch_urls" (array of 0-2 public http(s) URLs worth reading directly, such as official specs pages or promising results), and "done" (boolean, true only when evidence is sufficient). Resolve vague device names to concrete current model names. Prefer official specifications pages and reputable review/comparison sources. Do not repeat previous searches. If specs are requested, look for exact numbers (mAh, display size, chipset, RAM, storage, megapixels, weight, price).
+        """
+        let searchesText = observation.searches.isEmpty
+            ? "(none)"
+            : observation.searches.map { "- \($0)" }.joined(separator: "\n")
+        let sourcesText = observation.sourceSummaries.isEmpty
+            ? "(none)"
+            : observation.sourceSummaries.joined(separator: "\n")
+        let resultsText = observation.resultSummaries.isEmpty
+            ? "(none)"
+            : observation.resultSummaries.map { "- \($0)" }.joined(separator: "\n")
+        let userPrompt = """
+        Today: \(observation.today)
+        User question: \(observation.question)
+        Round: \(observation.round)
+        Known entities: \(observation.entities.isEmpty ? "(none)" : observation.entities.joined(separator: ", "))
+        Requested aspects: \(observation.requestedAspects.isEmpty ? "(none)" : observation.requestedAspects.joined(separator: ", "))
+        Missing aspects: \(observation.missingAspects.isEmpty ? "none" : observation.missingAspects.joined(separator: ", "))
+        Missing entities: \(observation.missingEntities.isEmpty ? "none" : observation.missingEntities.joined(separator: ", "))
+
+        Previous searches:
+        \(searchesText)
+
+        Evidence sources already read:
+        \(sourcesText)
+
+        Recent search results (title — URL — snippet):
+        \(resultsText)
+
+        Next action JSON:
+        """
+        do {
+            let sampler = try SamplerConfig(topK: 20, topP: 0.9, temperature: 0.15)
+            let noThinking = ThinkingConfig(enableThinking: false, thinkingTokenBudget: 0)
+            let config = ConversationConfig(
+                systemMessage: Message(system, role: .system),
+                initialMessages: [],
+                tools: [],
+                samplerConfig: sampler,
+                enableToolCallStreaming: false,
+                thinkingConfig: noThinking,
+                automaticToolCalling: false,
+                enableResponseFormat: false
+            )
+            let temporary = try await engine.createConversation(with: config)
+            let responseText: String
+            do {
+                let response = try await temporary.sendMessage(
+                    Message(userPrompt),
+                    maxOutputTokens: 260,
+                    thinkingConfig: noThinking
+                )
+                responseText = response.toString
+            } catch {
+                await Task.detached(priority: .userInitiated) {
+                    temporary.close()
+                }.value
+                return nil
+            }
+            await Task.detached(priority: .userInitiated) {
+                temporary.close()
+            }.value
+            return Self.parseResearchPlan(responseText)
+        } catch {
+            return nil
+        }
+    }
+
+    nonisolated static func parseResearchPlan(_ raw: String) -> ResearchPlanStep? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let start = trimmed.firstIndex(of: "{"),
+              let end = trimmed.lastIndex(of: "}"),
+              start < end else { return nil }
+        let json = String(trimmed[start...end])
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let thought = (object["thought"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var queries: [String] = []
+        if let list = object["search_queries"] as? [String] {
+            queries = list
+        } else if let list = object["queries"] as? [String] {
+            queries = list
+        } else if let single = object["search_query"] as? String {
+            queries = [single]
+        }
+        var urls: [String] = []
+        if let list = object["fetch_urls"] as? [String] {
+            urls = list
+        } else if let list = object["urls"] as? [String] {
+            urls = list
+        } else if let single = object["fetch_url"] as? String {
+            urls = [single]
+        }
+        queries = queries
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        urls = urls
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let done = (object["done"] as? Bool) ?? (queries.isEmpty && urls.isEmpty)
+        guard !thought.isEmpty || !queries.isEmpty || !urls.isEmpty || object["done"] != nil else {
+            return nil
+        }
+        return ResearchPlanStep(thought: thought, searchQueries: queries, fetchURLs: urls, done: done)
+    }
+
     /// Repairs a draft answer that failed deterministic verification (bad or
     /// missing citations, missing aspects, or numbers unsupported by evidence).
     /// Returns `nil` on failure so the original draft is kept with a warning.
