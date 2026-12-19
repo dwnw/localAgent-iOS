@@ -80,9 +80,21 @@ final class ModelDownloadDelegate: NSObject, URLSessionDownloadDelegate {
         let resumeData = nsError?.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         onComplete?(description, task.taskIdentifier, error?.localizedDescription, nsError?.code, resumeData)
     }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        BackgroundSessionCompletionStore.shared.finish(for: ModelDownloadSession.identifier)
+    }
 }
 
 // MARK: - Model manager
+
+private final class DownloadTaskBox: @unchecked Sendable {
+    let task: URLSessionDownloadTask
+
+    init(_ task: URLSessionDownloadTask) {
+        self.task = task
+    }
+}
 
 @MainActor
 @Observable
@@ -103,6 +115,7 @@ final class ModelManager {
     @ObservationIgnored private var attemptResumed: [String: Bool] = [:]
     @ObservationIgnored private var attemptStartBytes: [String: Int64] = [:]
     @ObservationIgnored private var attemptStartedAt: [String: Date] = [:]
+    @ObservationIgnored private var cancelledTaskIDs: Set<Int> = []
 
     init() {
         ModelStorage.prepare()
@@ -151,9 +164,11 @@ final class ModelManager {
     }
 
     private func configureSession() {
-        let configuration = URLSessionConfiguration.default
+        let configuration = URLSessionConfiguration.background(withIdentifier: ModelDownloadSession.identifier)
+        configuration.sessionSendsLaunchEvents = true
+        configuration.isDiscretionary = false
         configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 3600
+        configuration.timeoutIntervalForResource = 7 * 24 * 3600
         configuration.waitsForConnectivity = true
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpMaximumConnectionsPerHost = 3
@@ -182,6 +197,40 @@ final class ModelManager {
                     resumeData: resumeData
                 )
             }
+        }
+
+        // Reattach to downloads that survived a background suspension or relaunch.
+        created.getAllTasks { [weak self] tasks in
+            let active: [(taskID: Int, description: String, task: DownloadTaskBox)] = tasks.compactMap { task in
+                guard let download = task as? URLSessionDownloadTask,
+                      let description = download.taskDescription else { return nil }
+                return (download.taskIdentifier, description, DownloadTaskBox(download))
+            }
+            Task { @MainActor [weak self] in
+                self?.adoptBackgroundTasks(active)
+            }
+        }
+    }
+
+    private func adoptBackgroundTasks(_ active: [(taskID: Int, description: String, task: DownloadTaskBox)]) {
+        for item in active {
+            guard let parsed = ModelStorage.parseTaskDescription(item.description) else { continue }
+            let id = parsed.modelID
+            guard activeTaskIDs[id] == nil else { continue }
+            activeTaskIDs[id] = item.taskID
+            tasks[id] = item.task.task
+            let model = catalogModel(withID: id)
+            let expected = model?.sizeBytes ?? expectedSizes[id] ?? 0
+            expectedSizes[id] = expected
+            if progress[id] == nil {
+                progress[id] = DownloadProgress(
+                    phase: .downloading,
+                    bytesDownloaded: 0,
+                    totalBytes: max(expected, 1),
+                    bytesPerSecond: 0
+                )
+            }
+            attemptStartedAt[id] = Date()
         }
     }
 
@@ -312,7 +361,10 @@ final class ModelManager {
         let id = model.id
         activeTaskIDs[id] = nil
         let task = tasks.removeValue(forKey: id)
-        task?.cancel()
+        if let task {
+            cancelledTaskIDs.insert(task.taskIdentifier)
+            task.cancel()
+        }
         progress[id] = nil
         resumeData[id] = nil
         lastSampleTime[id] = nil
@@ -354,7 +406,13 @@ final class ModelManager {
     private func handleProgress(description: String, taskID: Int, written: Int64, expected: Int64) {
         guard let parsed = ModelStorage.parseTaskDescription(description) else { return }
         let id = parsed.modelID
-        guard activeTaskIDs[id] == taskID else { return }
+        if let active = activeTaskIDs[id], active != taskID { return }
+        if activeTaskIDs[id] == nil {
+            activeTaskIDs[id] = taskID
+            if expectedSizes[id] == nil {
+                expectedSizes[id] = catalogModel(withID: id)?.sizeBytes ?? 0
+            }
+        }
 
         let fallbackTotal = expectedSizes[id] ?? 1
         let total = expected > 0 ? expected : fallbackTotal
@@ -379,27 +437,56 @@ final class ModelManager {
 
     private func handleInstall(modelID: String, fileName: String, taskID: Int, result: ModelStorage.InstallResult) {
         let isImportedDownload = modelID.hasPrefix("imported-")
-        guard activeTaskIDs[modelID] == taskID else {
-            // The download was paused or cancelled while the final file was being
-            // moved. If it was only paused and the bytes are complete, keep them;
-            // otherwise remove the file (a cancel must not leave a stray model).
-            if case .success(let url) = result {
-                let expected = expectedSizes[modelID] ?? 0
-                let actual = ModelStorage.fileSize(at: url) ?? 0
-                if let current = progress[modelID], case .paused = current.phase, expected > 0, actual == expected {
-                    if isImportedDownload {
-                        beginFinalizingImportedDownload(modelID: modelID, actualBytes: actual, expectedBytes: expected)
-                    } else {
-                        progress[modelID] = nil
-                    }
-                    resumeData[modelID] = nil
-                    ModelStorage.clearResumeData(for: modelID)
-                } else {
-                    ModelStorage.deleteFile(at: url)
-                }
-            }
+
+        // A newer task replaced this one: discard the stale file.
+        if let active = activeTaskIDs[modelID], active != taskID {
+            if case .success(let url) = result { ModelStorage.deleteFile(at: url) }
             return
         }
+
+        // The user cancelled this download while it was finishing.
+        if cancelledTaskIDs.remove(taskID) != nil {
+            if case .success(let url) = result { ModelStorage.deleteFile(at: url) }
+            return
+        }
+
+        // The app can be relaunched in the background to deliver this completion,
+        // before `getAllTasks` has adopted the task into `activeTaskIDs`.
+        if activeTaskIDs[modelID] == nil {
+            // The download was paused while the final file was being moved. If
+            // it was only paused and the bytes are complete, keep them.
+            if let current = progress[modelID], case .paused = current.phase {
+                if case .success(let url) = result {
+                    let expected = expectedSizes[modelID] ?? 0
+                    let actual = ModelStorage.fileSize(at: url) ?? 0
+                    if expected > 0, actual == expected {
+                        if isImportedDownload {
+                            beginFinalizingImportedDownload(modelID: modelID, actualBytes: actual, expectedBytes: expected)
+                        } else {
+                            progress[modelID] = nil
+                        }
+                        resumeData[modelID] = nil
+                        ModelStorage.clearResumeData(for: modelID)
+                    } else {
+                        ModelStorage.deleteFile(at: url)
+                    }
+                }
+                return
+            }
+            activeTaskIDs[modelID] = taskID
+            if expectedSizes[modelID] == nil {
+                expectedSizes[modelID] = catalogModel(withID: modelID)?.sizeBytes ?? 0
+            }
+            if progress[modelID] == nil {
+                progress[modelID] = DownloadProgress(
+                    phase: .downloading,
+                    bytesDownloaded: 0,
+                    totalBytes: max(expectedSizes[modelID] ?? 0, 1),
+                    bytesPerSecond: 0
+                )
+            }
+        }
+
         activeTaskIDs[modelID] = nil
         tasks[modelID] = nil
         lastSampleTime[modelID] = nil
@@ -446,7 +533,26 @@ final class ModelManager {
     private func handleComplete(description: String, taskID: Int, errorMessage: String?, errorCode: Int?, resumeData newResumeData: Data?) {
         guard let parsed = ModelStorage.parseTaskDescription(description) else { return }
         let modelID = parsed.modelID
-        guard activeTaskIDs[modelID] == taskID else { return }
+        if let active = activeTaskIDs[modelID], active != taskID { return }
+
+        if activeTaskIDs[modelID] == nil {
+            if cancelledTaskIDs.remove(taskID) != nil { return }
+            if errorMessage == nil { return }
+            if errorCode == NSURLErrorCancelled { return }
+            // Background relaunch failure before the task was adopted.
+            activeTaskIDs[modelID] = taskID
+            if expectedSizes[modelID] == nil {
+                expectedSizes[modelID] = catalogModel(withID: modelID)?.sizeBytes ?? 0
+            }
+            if progress[modelID] == nil {
+                progress[modelID] = DownloadProgress(
+                    phase: .downloading,
+                    bytesDownloaded: 0,
+                    totalBytes: max(expectedSizes[modelID] ?? 0, 1),
+                    bytesPerSecond: 0
+                )
+            }
+        }
 
         // A nil error means didFinishDownloadingTo ran (or is about to run) and
         // handleInstall owns the result. Ignore completion here so the two
@@ -743,11 +849,9 @@ final class ModelManager {
             importedModels = []
             return
         }
-        importedModels = decoded.filter { model in
-            // Only keep imports whose bundle file is still on disk. In-flight
-            // Hugging Face downloads are started from the Models screen.
-            FileManager.default.fileExists(atPath: localFileURL(for: model).path)
-        }
+        // Keep placeholders for in-flight background downloads too. Completed
+        // downloads have their file installed before their metadata is finalized.
+        importedModels = decoded
     }
 
     private func saveImportedModels() {

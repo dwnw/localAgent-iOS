@@ -2,22 +2,18 @@ import Foundation
 import SwiftUI
 import UIKit
 
-private struct BottomAnchorKey: PreferenceKey {
-    static var defaultValue: CGFloat { 0 }
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
-/// Observes the underlying `UIScrollView` pan gesture so streaming auto-follow
-/// stops immediately when the user drags, even during deceleration. SwiftUI's
-/// own drag gestures can miss scroll-view pans and cause the transcript to snap
-/// back to the bottom while tokens stream.
+/// Observes the underlying `UIScrollView` pan gesture and scroll geometry so
+/// streaming auto-follow stops immediately when the user drags (including
+/// during deceleration) and resumes only when they return to the bottom.
 private struct ScrollInteractionObserver: UIViewRepresentable {
     var onInteractionChange: (Bool) -> Void
+    var onNearBottomChange: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onInteractionChange: onInteractionChange)
+        Coordinator(
+            onInteractionChange: onInteractionChange,
+            onNearBottomChange: onNearBottomChange
+        )
     }
 
     func makeUIView(context: Context) -> UIView {
@@ -30,6 +26,7 @@ private struct ScrollInteractionObserver: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.onInteractionChange = onInteractionChange
+        context.coordinator.onNearBottomChange = onNearBottomChange
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
@@ -38,28 +35,31 @@ private struct ScrollInteractionObserver: UIViewRepresentable {
 
     final class Coordinator: NSObject {
         var onInteractionChange: (Bool) -> Void
+        var onNearBottomChange: (Bool) -> Void
         private weak var scrollView: UIScrollView?
+        private var observations: [NSKeyValueObservation] = []
         private var isInteracting = false
+        private var lastNearBottom = true
         private var attempts = 0
         private var isWaitingForDeceleration = false
 
-        init(onInteractionChange: @escaping (Bool) -> Void) {
+        init(
+            onInteractionChange: @escaping (Bool) -> Void,
+            onNearBottomChange: @escaping (Bool) -> Void
+        ) {
             self.onInteractionChange = onInteractionChange
+            self.onNearBottomChange = onNearBottomChange
         }
 
         func attach(from view: UIView) {
             DispatchQueue.main.async { [weak self, weak view] in
                 guard let self, let view else { return }
-                var candidate = view.superview
-                while let current = candidate {
-                    if let scrollView = current as? UIScrollView {
-                        self.observe(scrollView)
-                        return
-                    }
-                    candidate = current.superview
+                if let found = self.locateScrollView(from: view) {
+                    self.observe(found)
+                    return
                 }
                 self.attempts += 1
-                if self.attempts < 12 {
+                if self.attempts < 16 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self, weak view] in
                         guard let self, let view else { return }
                         self.attach(from: view)
@@ -68,20 +68,92 @@ private struct ScrollInteractionObserver: UIViewRepresentable {
             }
         }
 
+        private func locateScrollView(from view: UIView) -> UIScrollView? {
+            var ancestor: UIView? = view.superview
+            while let current = ancestor {
+                if let scrollView = current as? UIScrollView {
+                    return scrollView
+                }
+                if let nested = findScrollView(in: current, excluding: view, depth: 0) {
+                    return nested
+                }
+                ancestor = current.superview
+            }
+            return nil
+        }
+
+        private func findScrollView(in root: UIView, excluding view: UIView, depth: Int) -> UIScrollView? {
+            guard depth < 6 else { return nil }
+            for subview in root.subviews where subview !== view {
+                if let scrollView = subview as? UIScrollView, scrollView.bounds.height > 80 {
+                    return scrollView
+                }
+                if let found = findScrollView(in: subview, excluding: view, depth: depth + 1) {
+                    return found
+                }
+            }
+            return nil
+        }
+
         func detach() {
             scrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
+            observations.forEach { $0.invalidate() }
+            observations.removeAll()
             scrollView = nil
         }
 
         private func observe(_ scrollView: UIScrollView) {
             self.scrollView = scrollView
             scrollView.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
+            let offset = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+                self?.scheduleScrollCheck()
+            }
+            let size = scrollView.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
+                self?.scheduleScrollCheck()
+            }
+            let bounds = scrollView.observe(\.bounds, options: [.new]) { [weak self] _, _ in
+                self?.scheduleScrollCheck()
+            }
+            observations = [offset, size, bounds]
+            scheduleScrollCheck()
+        }
+
+        private func scheduleScrollCheck() {
+            DispatchQueue.main.async { [weak self] in
+                self?.checkScrollState()
+            }
+        }
+
+        private func checkScrollState() {
+            guard let scrollView else { return }
+            let interacting = scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
+            if interacting {
+                setInteracting(true)
+                pollDeceleration()
+            } else if isInteracting {
+                pollDeceleration()
+            }
+            let visibleBottom = scrollView.contentOffset.y
+                + scrollView.bounds.height
+                - scrollView.adjustedContentInset.bottom
+            let distance = scrollView.contentSize.height - visibleBottom
+            let near = distance <= 110
+            if near != lastNearBottom {
+                lastNearBottom = near
+                if Thread.isMainThread {
+                    onNearBottomChange(near)
+                } else {
+                    let callback = onNearBottomChange
+                    DispatchQueue.main.async { callback(near) }
+                }
+            }
         }
 
         @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
             switch gesture.state {
             case .began, .changed:
                 setInteracting(true)
+                pollDeceleration()
             case .ended, .cancelled, .failed:
                 pollDeceleration()
             default:
@@ -98,7 +170,12 @@ private struct ScrollInteractionObserver: UIViewRepresentable {
         private func scheduleDecelerationCheck() {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                 guard let self else { return }
-                if let scrollView = self.scrollView, scrollView.isDragging || scrollView.isDecelerating {
+                guard let scrollView = self.scrollView else {
+                    self.isWaitingForDeceleration = false
+                    self.setInteracting(false)
+                    return
+                }
+                if scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking {
                     self.scheduleDecelerationCheck()
                 } else {
                     self.isWaitingForDeceleration = false
@@ -349,9 +426,14 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
-                        ScrollInteractionObserver { interacting in
-                            handleScrollInteraction(interacting)
-                        }
+                        ScrollInteractionObserver(
+                            onInteractionChange: { interacting in
+                                handleScrollInteraction(interacting)
+                            },
+                            onNearBottomChange: { near in
+                                handleNearBottomChange(near)
+                            }
+                        )
                         .frame(height: 0)
 
                         LazyVStack(alignment: .leading, spacing: 22) {
@@ -367,14 +449,6 @@ struct ChatView: View {
                             Color.clear
                                 .frame(height: 1)
                                 .id(bottomID)
-                                .background(
-                                    GeometryReader { marker in
-                                        Color.clear.preference(
-                                            key: BottomAnchorKey.self,
-                                            value: marker.frame(in: .named("chatScroll")).maxY
-                                        )
-                                    }
-                                )
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 14)
@@ -383,19 +457,6 @@ struct ChatView: View {
                 }
                 .coordinateSpace(name: "chatScroll")
                 .scrollDismissesKeyboard(.interactively)
-                .onPreferenceChange(BottomAnchorKey.self) { bottomY in
-                    let near = bottomY <= geometry.size.height + 110
-                    if near {
-                        if !isNearBottom { isNearBottom = true }
-                        if !isUserScrolling { autoFollow = true }
-                    } else if !app.isBusy || isUserScrolling {
-                        // While generating at the bottom, growing content moves
-                        // this anchor; only an actual user scroll pauses follow.
-                        if isNearBottom { isNearBottom = false }
-                        autoFollow = false
-                        forceScroll = false
-                    }
-                }
                 .onAppear {
                     isNearBottom = true
                     autoFollow = true
@@ -467,6 +528,21 @@ struct ChatView: View {
         }
     }
 
+    private func handleNearBottomChange(_ near: Bool) {
+        if near {
+            isNearBottom = true
+            if !isUserScrolling {
+                autoFollow = true
+            }
+        } else if isUserScrolling || !app.isBusy {
+            // While generating at the bottom, growing content can momentarily
+            // look far from the anchor; only a real scroll pauses follow.
+            isNearBottom = false
+            autoFollow = false
+            forceScroll = false
+        }
+    }
+
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
         guard !isUserScrolling, autoFollow || forceScroll else { return }
         proxy.scrollTo(bottomID, anchor: .bottom)
@@ -500,8 +576,9 @@ struct ChatView: View {
     }
 
     private var composer: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 5) {
             statusLine
+            metricsBar
 
             HStack(alignment: .bottom, spacing: 4) {
                 TextField("Message", text: $composerText, axis: .vertical)
@@ -610,13 +687,6 @@ struct ChatView: View {
 
                 Spacer(minLength: 4)
 
-                if app.currentContextTokens > 0 {
-                    Text("Context \(ModelFormat.tokens(app.currentContextTokens)) / \(ModelFormat.context(app.contextLimit))")
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(app.contextFraction >= 0.85 ? Theme.orange : Theme.tertiaryLabel)
-                        .lineLimit(1)
-                }
-
                 if app.currentContextTokens > 0 && app.contextFraction >= 0.5 {
                     Button("Compact") {
                         app.compactCurrentChat()
@@ -630,6 +700,57 @@ struct ChatView: View {
         }
         .frame(height: 18)
         .padding(.horizontal, 4)
+    }
+
+    private var metricsBar: some View {
+        HStack(spacing: 10) {
+            metricChip(icon: "speedometer", text: tokensPerSecondText)
+            metricChip(icon: "doc.text", text: contextText)
+            metricChip(icon: "memorychip", text: memoryText)
+            if app.isGenerating || app.liveElapsedSeconds > 0 {
+                metricChip(icon: "timer", text: elapsedText)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 4)
+        .frame(height: 16)
+    }
+
+    private func metricChip(icon: String, text: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 9, weight: .semibold))
+            Text(text)
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .lineLimit(1)
+        }
+        .foregroundStyle(Theme.secondaryLabel)
+    }
+
+    private var tokensPerSecondText: String {
+        if let speed = app.liveTokensPerSecond, speed > 0 {
+            return String(format: "%.1f tok/s", speed)
+        }
+        return app.isGenerating ? "… tok/s" : "— tok/s"
+    }
+
+    private var contextText: String {
+        let tokens = app.isGenerating
+            ? (app.liveContextTokens ?? app.currentContextTokens)
+            : app.currentContextTokens
+        return "ctx \(ModelFormat.tokens(tokens))/\(ModelFormat.context(app.contextLimit))"
+    }
+
+    private var memoryText: String {
+        let bytes = app.liveMemoryBytes
+        return bytes > 0 ? "RAM \(ModelFormat.bytes(Int64(bytes)))" : "RAM —"
+    }
+
+    private var elapsedText: String {
+        if let first = app.liveFirstTokenSeconds, first > 0 {
+            return String(format: "%.1fs · ttft %.2fs", app.liveElapsedSeconds, first)
+        }
+        return String(format: "%.1fs", app.liveElapsedSeconds)
     }
 
     private func primaryAction() {

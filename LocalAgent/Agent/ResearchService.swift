@@ -498,19 +498,31 @@ struct ResearchTraceEvent: Codable, Hashable, Sendable {
     let detail: String
     let url: String?
     let title: String?
+    let tool: String?
+    let arguments: String?
+    let output: String?
+    let isError: Bool?
 
     init(
         timestamp: Date = Date(),
         phase: String,
         detail: String,
         url: String? = nil,
-        title: String? = nil
+        title: String? = nil,
+        tool: String? = nil,
+        arguments: String? = nil,
+        output: String? = nil,
+        isError: Bool? = nil
     ) {
         self.timestamp = timestamp
         self.phase = phase
         self.detail = detail
         self.url = url
         self.title = title
+        self.tool = tool
+        self.arguments = arguments
+        self.output = output
+        self.isError = isError
     }
 }
 
@@ -746,16 +758,49 @@ struct ResearchService: Sendable {
         var missing: [String] = []
         var trace: [ResearchTraceEvent] = []
 
-        func record(_ phase: String, _ detail: String, url: String? = nil, title: String? = nil) {
+        func record(
+            _ phase: String,
+            _ detail: String,
+            url: String? = nil,
+            title: String? = nil,
+            tool: String? = nil,
+            arguments: String? = nil,
+            output: String? = nil,
+            isError: Bool? = nil
+        ) {
             let event = ResearchTraceEvent(
                 timestamp: Date(),
                 phase: phase,
                 detail: detail,
                 url: url,
-                title: title
+                title: title,
+                tool: tool,
+                arguments: arguments,
+                output: output,
+                isError: isError
             )
             trace.append(event)
             onEvent?(event)
+        }
+
+        func recordTool(
+            _ tool: String,
+            arguments: String,
+            output: String,
+            url: String? = nil,
+            title: String? = nil,
+            isError: Bool? = nil
+        ) {
+            record(
+                "tool",
+                tool,
+                url: url,
+                title: title,
+                tool: tool,
+                arguments: arguments,
+                output: output,
+                isError: isError
+            )
         }
 
         record("start", "Question: \(question.truncated(to: 240))")
@@ -923,9 +968,17 @@ struct ResearchService: Sendable {
                     if !thought.isEmpty {
                         record("thought", thought)
                     }
-                    record(
-                        "model-plan",
-                        "searches: \(querySummary) | fetch: \(urlSummary) | focus: \(focusSummary) | missing: \(missingSummary) | done: \(step.done)"
+                    let planOutput = """
+                    searches: \(querySummary)
+                    fetch: \(urlSummary)
+                    focus: \(focusSummary)
+                    missing: \(missingSummary)
+                    done: \(step.done)
+                    """
+                    recordTool(
+                        "plan_research",
+                        arguments: thought.isEmpty ? "(no thought provided)" : thought,
+                        output: planOutput
                     )
                     if queries.isEmpty && urls.isEmpty {
                         if step.done {
@@ -1050,23 +1103,37 @@ struct ResearchService: Sendable {
                     candidateResults.append(item)
                 }
                 if !tagged.isEmpty { sawSearchResults = true }
-                var searchLines: [String] = []
                 for (queryIndex, query) in queries.enumerated() {
                     let matches = tagged
                         .filter { $0.queryIndex == queryIndex }
                         .map(\.result)
                     if matches.isEmpty {
-                        searchLines.append("\(query) → no results")
+                        recordTool(
+                            "web_search",
+                            arguments: query,
+                            output: "No results.",
+                            isError: true
+                        )
                     } else {
-                        let topTitles = matches.prefix(3).map { result -> String in
+                        let lines = matches.prefix(5).enumerated().map { index, result -> String in
                             let host = URL(string: result.url)?.host?
                                 .replacingOccurrences(of: "www.", with: "") ?? ""
-                            return host.isEmpty ? result.title : "\(result.title) (\(host))"
-                        }.joined(separator: "; ")
-                        searchLines.append("\(query) → \(matches.count) results: \(topTitles)")
+                            var line = "\(index + 1). \(result.title)"
+                            if !host.isEmpty { line += " — \(host)" }
+                            line += "\n   \(result.url)"
+                            let snippet = result.snippet.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !snippet.isEmpty {
+                                line += "\n   \(snippet.truncated(to: 180))"
+                            }
+                            return line
+                        }.joined(separator: "\n")
+                        recordTool(
+                            "web_search",
+                            arguments: query,
+                            output: "\(matches.count) result(s)\n\(lines)"
+                        )
                     }
                 }
-                record("search", searchLines.joined(separator: "\n"))
             }
 
             let remainingSourceBudget = max(0, newSourceLimit - sourcesAddedThisRun)
@@ -1159,7 +1226,14 @@ struct ResearchService: Sendable {
                     let signature = ResearchEvidence.contentSignature(from: page.text)
                     if !contentSignatures.isEmpty, !signature.isEmpty,
                        contentSignatures.contains(where: { ResearchPlanner.jaccard($0, signature) > 0.68 }) {
-                        record("skip", "Skipped near-duplicate page \(page.url.absoluteString)", url: page.url.absoluteString)
+                        recordTool(
+                            "fetch_url",
+                            arguments: page.url.absoluteString,
+                            output: "Skipped: page content is nearly identical to a source already read.",
+                            url: page.url.absoluteString,
+                            title: page.title,
+                            isError: true
+                        )
                         continue
                     }
                     if !signature.isEmpty { contentSignatures.append(signature) }
@@ -1171,7 +1245,14 @@ struct ResearchService: Sendable {
                     candidates = ResearchEvidence.passages(from: page.text)
                 } else {
                     guard item.queryIndex >= 0 else {
-                        record("fetch-failed", "Could not read \(item.result.url)", url: item.result.url, title: item.result.title)
+                        recordTool(
+                            "fetch_url",
+                            arguments: item.result.url,
+                            output: "Could not read page.",
+                            url: item.result.url,
+                            title: item.result.title,
+                            isError: true
+                        )
                         continue
                     }
                     title = item.result.title
@@ -1201,10 +1282,19 @@ struct ResearchService: Sendable {
                     published: published,
                     candidates: candidates
                 ))
-                let sourceDetail = usedSnippetFallback
-                    ? "[\(drafts.count)] \(resolvedTitle) — \(urlString) · snippet fallback"
-                    : "[\(drafts.count)] \(resolvedTitle) — \(urlString) · \(candidates.count) passages"
-                record("source", sourceDetail, url: urlString, title: resolvedTitle)
+                let output: String
+                if usedSnippetFallback {
+                    output = "\(resolvedTitle)\nSnippet fallback — \(candidates.first?.count ?? 0) chars"
+                } else {
+                    output = "\(resolvedTitle)\n\(candidates.count) passages extracted"
+                }
+                recordTool(
+                    "fetch_url",
+                    arguments: urlString,
+                    output: output,
+                    url: urlString,
+                    title: resolvedTitle
+                )
                 sourcesAddedThisRun += 1
                 addedThisRound += 1
             }

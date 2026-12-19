@@ -279,7 +279,7 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertTrue(result.aspects.contains("battery capacity"))
         XCTAssertTrue(result.trace.contains { $0.phase == "thought" && $0.detail.contains("Start with a review") })
         XCTAssertTrue(result.trace.contains { $0.phase == "thought" && $0.detail.contains("Battery detail is still missing") })
-        XCTAssertTrue(result.trace.contains { $0.phase == "source" && $0.url == "https://review.example.com/iphone" })
+        XCTAssertTrue(result.trace.contains { $0.tool == "fetch_url" && $0.url == "https://review.example.com/iphone" })
         XCTAssertTrue(result.trace.contains { $0.phase == "agent-finish" && $0.detail.contains("sufficient") })
         XCTAssertTrue(result.highlights.contains { $0.aspect == "battery capacity" })
     }
@@ -468,7 +468,7 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertTrue(result.searches.contains("iPhone 18 Pro specs GSMArena"))
         XCTAssertTrue(result.sources.contains { $0.url == "https://official.example.com/iphone-18-pro/specs" })
         XCTAssertTrue(result.trace.contains { $0.phase == "thought" && $0.detail.contains("Need official specs pages") })
-        XCTAssertTrue(result.trace.contains { $0.phase == "source" && $0.url == "https://official.example.com/iphone-18-pro/specs" })
+        XCTAssertTrue(result.trace.contains { $0.tool == "fetch_url" && $0.url == "https://official.example.com/iphone-18-pro/specs" })
         XCTAssertTrue(result.trace.contains { $0.phase == "agent-finish" && $0.detail.contains("sufficient") })
         XCTAssertTrue(result.highlights.contains { $0.aspect == "battery" })
     }

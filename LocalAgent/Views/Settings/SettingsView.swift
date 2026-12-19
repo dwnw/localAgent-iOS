@@ -241,9 +241,16 @@ struct ResearchTraceView: View {
                         LabeledContent("Evidence", value: "\(state.evidenceCharacters) chars")
                     }
 
-                    if !state.trace.isEmpty {
+                    if !state.trace.filter({ $0.tool != nil }).isEmpty {
+                        Section("Research tool calls") {
+                            ResearchToolCallList(events: state.trace.filter { $0.tool != nil })
+                                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+                        }
+                    }
+
+                    if !state.trace.filter({ $0.tool == nil }).isEmpty {
                         Section("Trace") {
-                            ForEach(Array(state.trace.enumerated()), id: \.offset) { _, event in
+                            ForEach(Array(state.trace.filter { $0.tool == nil }.enumerated()), id: \.offset) { _, event in
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(event.phase.uppercased())
                                         .font(.caption2.weight(.semibold))

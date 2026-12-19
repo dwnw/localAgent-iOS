@@ -243,48 +243,45 @@ struct ToolActivitySection: View {
                     .buttonStyle(.plain)
 
                     if expandedIDs.contains(activity.id) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            if !activity.detail.isEmpty {
-                                Text(activity.detail)
-                                    .font(.footnote)
-                                    .foregroundStyle(Theme.secondaryLabel)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-
+                        VStack(alignment: .leading, spacing: 8) {
                             if activity.toolName == "deep_research" {
-                                if let trace = activity.researchTrace, !trace.isEmpty {
+                                if !(activity.researchTrace ?? []).filter({ $0.tool != nil }).isEmpty {
+                                    ResearchToolCallList(
+                                        events: (activity.researchTrace ?? []).filter { $0.tool != nil }
+                                    )
+                                } else if let trace = activity.researchTrace, !trace.isEmpty {
                                     ResearchTraceTimeline(events: trace)
                                 } else if activity.status == .running {
                                     HStack(spacing: 7) {
                                         ProgressView()
                                             .controlSize(.small)
                                             .tint(Theme.secondaryLabel)
-                                        Text("Waiting for the first research step…")
+                                        Text("Waiting for the first research tool call…")
                                             .font(.footnote)
                                             .foregroundStyle(Theme.secondaryLabel)
                                     }
                                     .padding(.vertical, 3)
+                                } else if let preview = activity.resultPreview, !preview.isEmpty {
+                                    Text(preview)
+                                        .font(.footnote)
+                                        .foregroundStyle(Theme.secondaryLabel)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
                                 }
-
-                                if !activity.sources.isEmpty {
-                                    ResearchVisitedSources(sources: activity.sources)
+                            } else {
+                                if !activity.detail.isEmpty {
+                                    Text(activity.detail)
+                                        .font(.footnote)
+                                        .foregroundStyle(Theme.secondaryLabel)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                            }
-
-                            if let preview = activity.resultPreview, !preview.isEmpty {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    if activity.toolName == "deep_research" {
-                                        Text("Evidence preview")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(Theme.tertiaryLabel)
-                                    }
+                                if let preview = activity.resultPreview, !preview.isEmpty {
                                     Text(preview)
                                         .font(.system(size: 12, design: .monospaced))
                                         .foregroundStyle(Theme.secondaryLabel)
                                         .lineSpacing(2)
-                                        .lineLimit(activity.toolName == "deep_research" ? nil : 10)
+                                        .lineLimit(10)
                                         .textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .padding(10)
                                         .background(
@@ -347,6 +344,122 @@ struct ToolActivitySection: View {
             return "\(activity.displayName) · \(summary)"
         }
         return activity.displayName
+    }
+}
+
+// MARK: - Research tool calls
+
+struct ResearchToolCallList: View {
+    let events: [ResearchTraceEvent]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(events.enumerated()), id: \.offset) { _, event in
+                ResearchToolCallRow(event: event)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct ResearchToolCallRow: View {
+    let event: ResearchTraceEvent
+
+    private var toolName: String {
+        event.tool ?? event.phase
+    }
+
+    private var iconName: String {
+        switch toolName {
+        case "plan_research": return "sparkles"
+        case "web_search": return "magnifyingglass"
+        case "fetch_url": return "doc.text.magnifyingglass"
+        case "read_more": return "plus.magnifyingglass"
+        case "verify_answer": return "checkmark.seal"
+        case "plan_followup": return "scope"
+        case "followup_research": return "arrow.clockwise.circle"
+        case "repair_answer": return "wand.and.rays"
+        default: return "wrench.and.screwdriver"
+        }
+    }
+
+    private var tint: Color {
+        if event.isError == true { return Theme.orange }
+        switch toolName {
+        case "fetch_url", "verify_answer": return Theme.green
+        case "plan_research", "web_search", "followup_research": return Theme.accent
+        default: return Theme.secondaryLabel
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: iconName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 15, height: 15)
+                Text(toolName)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(tint)
+                if let urlString = event.url, let url = URL(string: urlString) {
+                    Link(destination: url) {
+                        HStack(spacing: 2) {
+                            Text(url.host?.replacingOccurrences(of: "www.", with: "") ?? urlString)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.accent)
+                    }
+                }
+                Spacer(minLength: 0)
+                if event.isError == true {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Theme.orange)
+                }
+            }
+            if let arguments = event.arguments, !arguments.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("input")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Theme.tertiaryLabel)
+                    Text(arguments)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(Theme.label)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Theme.fill.opacity(0.55))
+                        )
+                }
+            }
+            if let output = event.output, !output.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("output")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Theme.tertiaryLabel)
+                    Text(output)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.secondaryLabel)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Theme.secondaryBackground)
+        )
     }
 }
 
@@ -455,50 +568,7 @@ struct ResearchTraceEventRow: View {
     }
 }
 
-struct ResearchVisitedSources: View {
-    let sources: [SourceReference]
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Sites read")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(Theme.tertiaryLabel)
-            ForEach(sources) { source in
-                Link(destination: source.url) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Theme.secondaryLabel)
-                            .padding(.top, 1)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(source.title)
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(Theme.label)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                            Text(source.domain)
-                                .font(.caption2)
-                                .foregroundStyle(Theme.secondaryLabel)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(Theme.tertiaryLabel)
-                            .padding(.top, 2)
-                    }
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Theme.secondaryBackground.opacity(0.65))
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-}
 
 // MARK: - Sources
 

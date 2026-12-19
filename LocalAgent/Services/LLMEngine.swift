@@ -30,10 +30,19 @@ struct LLMFinishInfo: Sendable {
     let tokensPerSecond: Double?
 }
 
+struct LLMLiveMetrics: Sendable {
+    let tokensPerSecond: Double?
+    let contextTokens: Int
+    let completionTokens: Int
+    let timeToFirstToken: Double?
+    let elapsed: Double
+}
+
 enum LLMStreamEvent: Sendable {
     case tool(ToolActivity)
     case thinking(String)
     case text(String)
+    case metrics(LLMLiveMetrics)
     case finished(LLMFinishInfo)
 }
 
@@ -564,6 +573,35 @@ final class LLMEngine {
                     var pendingText = ""
                     var pendingThinking = ""
                     var lastFlush = Date()
+                    var streamedCharacters = 0
+                    var lastMetricsAt = Date()
+                    var lastMetricsCompletionTokens = 0
+                    var smoothedTokensPerSecond: Double?
+
+                    func emitMetricsIfNeeded(_ now: Date) {
+                        guard now.timeIntervalSince(lastMetricsAt) >= 0.3 else { return }
+                        let estimatedTokens = Int(Double(streamedCharacters) / 3.8)
+                        let rawTokens = (try? activeConversation.getTokenCount()) ?? (startTokens + estimatedTokens)
+                        let totalTokens = max(rawTokens, startTokens + estimatedTokens)
+                        let completionTokens = max(0, totalTokens - startTokens)
+                        let deltaTokens = max(0, completionTokens - lastMetricsCompletionTokens)
+                        let deltaTime = now.timeIntervalSince(lastMetricsAt)
+                        if deltaTokens > 0, deltaTime > 0.05 {
+                            let instant = Double(deltaTokens) / deltaTime
+                            smoothedTokensPerSecond = smoothedTokensPerSecond.map {
+                                $0 * 0.65 + instant * 0.35
+                            } ?? instant
+                        }
+                        lastMetricsAt = now
+                        lastMetricsCompletionTokens = completionTokens
+                        continuation.yield(.metrics(LLMLiveMetrics(
+                            tokensPerSecond: smoothedTokensPerSecond,
+                            contextTokens: totalTokens,
+                            completionTokens: completionTokens,
+                            timeToFirstToken: firstTokenAt.map { $0.timeIntervalSince(startedAt) },
+                            elapsed: now.timeIntervalSince(startedAt)
+                        )))
+                    }
 
                     for try await chunk in stream {
                         if Task.isCancelled { break }
@@ -573,14 +611,16 @@ final class LLMEngine {
                         }
                         for (channel, value) in chunk.channels where channel != "tool_call" && !value.isEmpty {
                             pendingThinking += value
+                            streamedCharacters += value.count
                         }
                         for content in chunk.contents {
                             if case .text(let text) = content, !text.isEmpty {
                                 pendingText += text
+                                streamedCharacters += text.count
                             }
                         }
+                        let now = Date()
                         if !pendingText.isEmpty || !pendingThinking.isEmpty {
-                            let now = Date()
                             if now.timeIntervalSince(lastFlush) >= 0.05 || pendingText.count + pendingThinking.count >= 72 {
                                 if !pendingThinking.isEmpty {
                                     if firstTokenAt == nil { firstTokenAt = now }
@@ -595,6 +635,7 @@ final class LLMEngine {
                                 lastFlush = now
                             }
                         }
+                        emitMetricsIfNeeded(now)
                     }
 
                     if !Task.isCancelled {
