@@ -1,5 +1,11 @@
 import Foundation
 
+enum MarkdownColumnAlignment: Equatable {
+    case left
+    case center
+    case right
+}
+
 enum MarkdownBlock: Equatable {
     case heading(level: Int, text: String)
     case paragraph(String)
@@ -7,12 +13,14 @@ enum MarkdownBlock: Equatable {
     case numberedList([String])
     case codeBlock(language: String?, code: String)
     case quote(String)
+    case table(headers: [String], rows: [[String]], alignments: [MarkdownColumnAlignment])
     case divider
 }
 
 /// A small, dependency-free Markdown block parser tuned for model output:
-/// headings, paragraphs, lists, blockquotes, fenced code and horizontal rules.
-/// Inline emphasis, links and code are handled by Foundation's AttributedString.
+/// headings, paragraphs, lists, blockquotes, fenced code, GFM tables and
+/// horizontal rules. Inline emphasis, links and code are handled by
+/// Foundation's AttributedString.
 enum MarkdownParser {
     static func parse(_ markdown: String) -> [MarkdownBlock] {
         let normalized = markdown
@@ -85,6 +93,17 @@ enum MarkdownParser {
                 continue
             }
 
+            // GitHub-flavoured Markdown table
+            if let table = tableInfo(in: lines, at: index) {
+                blocks.append(.table(
+                    headers: table.headers,
+                    rows: table.rows,
+                    alignments: table.alignments
+                ))
+                index = table.nextIndex
+                continue
+            }
+
             // Unordered list
             if bulletContent(trimmed) != nil {
                 var items: [String] = []
@@ -131,6 +150,7 @@ enum MarkdownParser {
                 let candidate = candidateRaw.trimmingCharacters(in: .whitespaces)
                 if candidate.isEmpty { break }
                 if !paragraphLines.isEmpty && startsBlock(candidate) { break }
+                if !paragraphLines.isEmpty && tableInfo(in: lines, at: index) != nil { break }
                 paragraphLines.append(candidate)
                 index += 1
             }
@@ -196,6 +216,106 @@ enum MarkdownParser {
             }
         }
         return nil
+    }
+
+    // MARK: Tables
+
+    private struct ParsedTable {
+        let headers: [String]
+        let rows: [[String]]
+        let alignments: [MarkdownColumnAlignment]
+        let nextIndex: Int
+    }
+
+    private static func tableInfo(in lines: [String], at index: Int) -> ParsedTable? {
+        guard index + 1 < lines.count else { return nil }
+        guard let headers = tableCells(lines[index]), !headers.isEmpty else { return nil }
+        guard let alignments = tableDelimiterAlignments(lines[index + 1]) else { return nil }
+
+        var normalizedAlignments = alignments
+        while normalizedAlignments.count < headers.count {
+            normalizedAlignments.append(.left)
+        }
+        if normalizedAlignments.count > headers.count {
+            normalizedAlignments = Array(normalizedAlignments.prefix(headers.count))
+        }
+
+        var rows: [[String]] = []
+        var cursor = index + 2
+        while cursor < lines.count {
+            let raw = lines[cursor].trimmingCharacters(in: .whitespaces)
+            if raw.isEmpty { break }
+            guard let cells = tableCells(raw) else { break }
+            var row = cells
+            if row.count < headers.count {
+                row.append(contentsOf: repeatElement("", count: headers.count - row.count))
+            } else if row.count > headers.count {
+                row = Array(row.prefix(headers.count))
+            }
+            rows.append(row)
+            cursor += 1
+        }
+        return ParsedTable(
+            headers: headers,
+            rows: rows,
+            alignments: normalizedAlignments,
+            nextIndex: cursor
+        )
+    }
+
+    private static func tableDelimiterAlignments(_ line: String) -> [MarkdownColumnAlignment]? {
+        guard let cells = tableCells(line), !cells.isEmpty else { return nil }
+        var alignments: [MarkdownColumnAlignment] = []
+        for cell in cells {
+            let trimmed = cell.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return nil }
+            let left = trimmed.hasPrefix(":")
+            let right = trimmed.hasSuffix(":")
+            var dashes = trimmed
+            if left { dashes.removeFirst() }
+            if right, !dashes.isEmpty { dashes.removeLast() }
+            guard !dashes.isEmpty, dashes.allSatisfy({ $0 == "-" }) else { return nil }
+            if left && right {
+                alignments.append(.center)
+            } else if right {
+                alignments.append(.right)
+            } else {
+                alignments.append(.left)
+            }
+        }
+        return alignments
+    }
+
+    private static func tableCells(_ line: String) -> [String]? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("|") else { return nil }
+        var body = trimmed
+        if body.hasPrefix("|") { body.removeFirst() }
+        if body.hasSuffix("|"), !body.hasSuffix("\\|") { body.removeLast() }
+
+        var cells: [String] = []
+        var current = ""
+        var escaped = false
+        var inCode = false
+        for character in body {
+            if escaped {
+                current.append(character)
+                escaped = false
+            } else if character == "`" {
+                inCode.toggle()
+                current.append(character)
+            } else if !inCode && character == "\\" {
+                escaped = true
+            } else if !inCode && character == "|" {
+                cells.append(current.trimmingCharacters(in: .whitespaces))
+                current = ""
+            } else {
+                current.append(character)
+            }
+        }
+        if escaped { current.append("\\") }
+        cells.append(current.trimmingCharacters(in: .whitespaces))
+        return cells
     }
 
     private static func numberedContent(_ trimmed: String) -> String? {

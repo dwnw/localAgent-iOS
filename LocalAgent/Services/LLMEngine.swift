@@ -88,6 +88,7 @@ final class LLMEngine {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var loadToken: Int = 0
     @ObservationIgnored private var conversationCloseTask: Task<Void, Never>?
+    @ObservationIgnored private var activeToolSpecs: [String: AgentToolSpec] = [:]
     @ObservationIgnored private let toolBus = ToolEventBus()
     @ObservationIgnored private let configBox = ToolConfigBox(
         config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
@@ -421,6 +422,8 @@ final class LLMEngine {
         ))
         let agentMode = settings.agentModeEnabled
         let runtime = runtimeSettings(settings)
+        let specs = agentMode ? AgentToolbox.makeSpecs(configBox: configBox) : []
+        activeToolSpecs = Dictionary(uniqueKeysWithValues: specs.map { ($0.name, $0) })
         let signature = "\(agentMode)|\(runtime.topK)|\(runtime.topP)|\(runtime.temperature)|\(runtime.thinkingEnabled)|\(runtime.thinkingBudget)|\(settings.customSystemPrompt.hashValue)"
         if let existing = conversation,
            conversationChatID == chat.id,
@@ -430,7 +433,7 @@ final class LLMEngine {
         }
         await resetConversation()
         guard let engine else { throw LLMEngineError.notReady }
-        let config = try buildConversationConfig(chat: chat, settings: settings, runtime: runtime)
+        let config = try buildConversationConfig(chat: chat, settings: settings, runtime: runtime, specs: specs)
         let created = try await engine.createConversation(with: config)
         conversation = created
         conversationChatID = chat.id
@@ -442,7 +445,12 @@ final class LLMEngine {
         settings.settings(for: loadedModel ?? ModelCatalog.builtIn[0])
     }
 
-    private func buildConversationConfig(chat: ChatSession, settings: SettingsStore, runtime: PerModelSettings) throws -> ConversationConfig {
+    private func buildConversationConfig(
+        chat: ChatSession,
+        settings: SettingsStore,
+        runtime: PerModelSettings,
+        specs: [AgentToolSpec]
+    ) throws -> ConversationConfig {
         let systemText = settings.composedSystemPrompt(
             agentModeEnabled: settings.agentModeEnabled,
             memorySummary: chat.memorySummary,
@@ -453,9 +461,9 @@ final class LLMEngine {
             topP: Float(min(max(runtime.topP, 0.0), 1.0)),
             temperature: Float(max(0.0, runtime.temperature))
         )
-        let tools: [any ToolProtocol] = settings.agentModeEnabled
-            ? AgentToolbox.makeTools(configBox: configBox, bus: toolBus)
-            : []
+        let tools: [any ToolProtocol] = specs.map {
+            AppOpenAPITool(spec: $0, bus: toolBus) as any ToolProtocol
+        }
         let supportsThinking = capabilities?.supportsThinking ?? false
         let thinking: ThinkingConfig? = supportsThinking
             ? ThinkingConfig(
@@ -470,7 +478,7 @@ final class LLMEngine {
             samplerConfig: sampler,
             enableToolCallStreaming: false,
             thinkingConfig: thinking,
-            automaticToolCalling: true,
+            automaticToolCalling: false,
             enableResponseFormat: false
         )
     }
@@ -534,9 +542,9 @@ final class LLMEngine {
 
     // MARK: Streaming a turn
 
-    /// Streams a complete agent turn for `prompt`. Native automatic tool calling
-    /// executes our web tools and reports them as `.tool` events; the model then
-    /// continues until it produces its final answer.
+    /// Runs the opencode-style agent loop: stream model output, execute any
+    /// requested tool calls, append their tool responses, and repeat until the
+    /// model finishes without tool calls (or hits the step/doom-loop limit).
     func streamTurn(
         chat: ChatSession,
         prompt: String,
@@ -550,6 +558,7 @@ final class LLMEngine {
                     return
                 }
                 do {
+                    self.configBox.resetSourceCounter()
                     let activeConversation = try await self.makeConversation(chat: chat, settings: settings)
                     let startTokens = (try? activeConversation.getTokenCount()) ?? 0
                     self.toolBus.setHandler { activity in
@@ -557,19 +566,9 @@ final class LLMEngine {
                     }
                     defer { self.toolBus.setHandler(nil) }
 
+                    let specs = self.activeToolSpecs
                     let startedAt = Date()
                     var firstTokenAt: Date?
-                    var finishReason: String?
-
-                    let modelPrompt = AgentHarness.modelPrompt(prompt: prompt, research: research)
-                    let stream = activeConversation.sendMessageStream(
-                        Message(modelPrompt),
-                        maxOutputTokens: self.effectiveMaxOutputTokens(settings: settings),
-                        thinkingConfig: self.messageThinkingConfig(settings: settings)
-                    )
-
-                    // Coalesce fast token streams into ~20 UI updates per second so
-                    // markdown parsing and SwiftUI layout stay smooth.
                     var pendingText = ""
                     var pendingThinking = ""
                     var lastFlush = Date()
@@ -577,6 +576,20 @@ final class LLMEngine {
                     var lastMetricsAt = Date()
                     var lastMetricsCompletionTokens = 0
                     var smoothedTokensPerSecond: Double?
+
+                    func flushPending(at now: Date) {
+                        if !pendingThinking.isEmpty {
+                            if firstTokenAt == nil { firstTokenAt = now }
+                            continuation.yield(.thinking(pendingThinking))
+                            pendingThinking = ""
+                        }
+                        if !pendingText.isEmpty {
+                            if firstTokenAt == nil { firstTokenAt = now }
+                            continuation.yield(.text(pendingText))
+                            pendingText = ""
+                        }
+                        lastFlush = now
+                    }
 
                     func emitMetricsIfNeeded(_ now: Date) {
                         guard now.timeIntervalSince(lastMetricsAt) >= 0.3 else { return }
@@ -603,57 +616,137 @@ final class LLMEngine {
                         )))
                     }
 
-                    for try await chunk in stream {
-                        if Task.isCancelled { break }
-                        if let reason = chunk.finishReason {
-                            finishReason = reason
-                            continue
-                        }
-                        for (channel, value) in chunk.channels where channel != "tool_call" && !value.isEmpty {
-                            pendingThinking += value
-                            streamedCharacters += value.count
-                        }
-                        for content in chunk.contents {
-                            if case .text(let text) = content, !text.isEmpty {
-                                pendingText += text
-                                streamedCharacters += text.count
-                            }
-                        }
-                        let now = Date()
-                        if !pendingText.isEmpty || !pendingThinking.isEmpty {
-                            if now.timeIntervalSince(lastFlush) >= 0.05 || pendingText.count + pendingThinking.count >= 72 {
-                                if !pendingThinking.isEmpty {
-                                    if firstTokenAt == nil { firstTokenAt = now }
-                                    continuation.yield(.thinking(pendingThinking))
-                                    pendingThinking = ""
-                                }
-                                if !pendingText.isEmpty {
-                                    if firstTokenAt == nil { firstTokenAt = now }
-                                    continuation.yield(.text(pendingText))
-                                    pendingText = ""
-                                }
-                                lastFlush = now
-                            }
-                        }
-                        emitMetricsIfNeeded(now)
-                    }
+                    let modelPrompt = AgentHarness.modelPrompt(prompt: prompt, research: research)
+                    var nextMessage = Message(modelPrompt)
+                    let maxSteps = 25
+                    var step = 0
+                    var finishReason = "stop"
+                    var lastToolSignature: String?
+                    var consecutiveRepeats = 0
+                    var hitDoomLoop = false
 
-                    if !Task.isCancelled {
-                        if !pendingThinking.isEmpty {
-                            if firstTokenAt == nil { firstTokenAt = Date() }
-                            continuation.yield(.thinking(pendingThinking))
+                    while step < maxSteps {
+                        if Task.isCancelled { break }
+                        let stream = activeConversation.sendMessageStream(
+                            nextMessage,
+                            maxOutputTokens: self.effectiveMaxOutputTokens(settings: settings),
+                            thinkingConfig: self.messageThinkingConfig(settings: settings)
+                        )
+                        var stepToolCalls: [ToolCall] = []
+                        var stepFinishReason: String?
+
+                        for try await chunk in stream {
+                            if Task.isCancelled { break }
+                            if let reason = chunk.finishReason {
+                                stepFinishReason = reason
+                            }
+                            if !chunk.toolCalls.isEmpty {
+                                stepToolCalls.append(contentsOf: chunk.toolCalls)
+                            }
+                            for (channel, value) in chunk.channels where channel != "tool_call" && !value.isEmpty {
+                                pendingThinking += value
+                                streamedCharacters += value.count
+                            }
+                            for content in chunk.contents {
+                                if case .text(let text) = content, !text.isEmpty {
+                                    pendingText += text
+                                    streamedCharacters += text.count
+                                }
+                            }
+                            let now = Date()
+                            if !pendingText.isEmpty || !pendingThinking.isEmpty {
+                                if now.timeIntervalSince(lastFlush) >= 0.05
+                                    || pendingText.count + pendingThinking.count >= 72 {
+                                    flushPending(at: now)
+                                }
+                            }
+                            emitMetricsIfNeeded(now)
                         }
-                        if !pendingText.isEmpty {
-                            if firstTokenAt == nil { firstTokenAt = Date() }
-                            continuation.yield(.text(pendingText))
+
+                        if Task.isCancelled { break }
+                        flushPending(at: Date())
+                        guard activeConversation.isAlive else {
+                            throw CancellationError()
                         }
+
+                        guard !stepToolCalls.isEmpty else {
+                            finishReason = stepFinishReason ?? "stop"
+                            break
+                        }
+
+                        var responses: [Content] = []
+                        for call in stepToolCalls {
+                            let signature = Self.toolCallSignature(call)
+                            if signature == lastToolSignature {
+                                consecutiveRepeats += 1
+                            } else {
+                                lastToolSignature = signature
+                                consecutiveRepeats = 1
+                            }
+                            if consecutiveRepeats >= 3 {
+                                let message = AgentToolPayload.sanitize(
+                                    "Doom loop detected: \(call.name) was called repeatedly with the same arguments. Do not repeat it; use different arguments or answer with the evidence you already have."
+                                )
+                                responses.append(.toolResponse(
+                                    name: call.name,
+                                    response: ["error": message],
+                                    id: call.id
+                                ))
+                                if consecutiveRepeats >= 4 {
+                                    hitDoomLoop = true
+                                    break
+                                }
+                                continue
+                            }
+                            guard let spec = specs[call.name] else {
+                                let available = specs.keys.sorted().joined(separator: ", ")
+                                let message = AgentToolPayload.sanitize(
+                                    "Unknown tool \"\(call.name)\". Available tools: \(available)."
+                                )
+                                responses.append(.toolResponse(
+                                    name: call.name,
+                                    response: ["error": message],
+                                    id: call.id
+                                ))
+                                continue
+                            }
+                            do {
+                                let tool = AppOpenAPITool(spec: spec, bus: self.toolBus)
+                                let result = try await tool.execute(arguments: call.arguments)
+                                responses.append(.toolResponse(
+                                    name: call.name,
+                                    response: result,
+                                    id: call.id
+                                ))
+                            } catch {
+                                let message = AgentToolPayload.sanitize(
+                                    "Tool \(call.name) failed: \(error.localizedDescription)"
+                                )
+                                responses.append(.toolResponse(
+                                    name: call.name,
+                                    response: ["error": message],
+                                    id: call.id
+                                ))
+                            }
+                        }
+
+                        if hitDoomLoop {
+                            finishReason = "doom_loop"
+                            break
+                        }
+                        step += 1
+                        if step >= maxSteps {
+                            finishReason = "max_steps"
+                            break
+                        }
+                        nextMessage = Message(contents: responses, role: .tool)
                     }
 
                     if Task.isCancelled {
                         continuation.finish(throwing: CancellationError())
                         return
                     }
-                    guard finishReason != nil, activeConversation.isAlive else {
+                    guard activeConversation.isAlive else {
                         continuation.finish(throwing: CancellationError())
                         return
                     }
@@ -685,6 +778,15 @@ final class LLMEngine {
                 task.cancel()
             }
         }
+    }
+
+    private static func toolCallSignature(_ call: ToolCall) -> String {
+        if JSONSerialization.isValidJSONObject(call.arguments),
+           let data = try? JSONSerialization.data(withJSONObject: call.arguments, options: [.sortedKeys]),
+           let json = String(data: data, encoding: .utf8) {
+            return "\(call.name)|\(json)"
+        }
+        return "\(call.name)|\(String(describing: call.arguments))"
     }
 
     // MARK: Query rewriting for research follow-ups

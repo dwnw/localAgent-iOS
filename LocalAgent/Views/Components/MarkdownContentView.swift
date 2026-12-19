@@ -47,6 +47,8 @@ struct MarkdownBlockView: View {
             codeBlockView(language: language, code: code)
         case .quote(let text):
             quoteView(text)
+        case .table(let headers, let rows, let alignments):
+            tableView(headers: headers, rows: rows, alignments: alignments)
         case .divider:
             Rectangle()
                 .fill(Theme.separator.opacity(0.5))
@@ -154,5 +156,126 @@ struct MarkdownBlockView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 1)
+    }
+
+    private func tableView(
+        headers: [String],
+        rows: [[String]],
+        alignments: [MarkdownColumnAlignment]
+    ) -> some View {
+        let columnCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        let widths = tableColumnWidths(headers: headers, rows: rows, columnCount: columnCount)
+        return ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
+                    ForEach(0..<columnCount, id: \.self) { column in
+                        tableCell(
+                            text: column < headers.count ? headers[column] : "",
+                            width: widths[column],
+                            alignment: columnAlignment(at: column, alignments: alignments),
+                            isHeader: true,
+                            rowIndex: 0
+                        )
+                    }
+                }
+                ForEach(rows.indices, id: \.self) { rowIndex in
+                    GridRow {
+                        ForEach(0..<columnCount, id: \.self) { column in
+                            tableCell(
+                                text: column < rows[rowIndex].count ? rows[rowIndex][column] : "",
+                                width: widths[column],
+                                alignment: columnAlignment(at: column, alignments: alignments),
+                                isHeader: false,
+                                rowIndex: rowIndex + 1
+                            )
+                        }
+                    }
+                }
+            }
+            .background(Theme.background)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Theme.separator.opacity(0.45), lineWidth: 0.6)
+            )
+            .padding(.vertical, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func tableColumnWidths(
+        headers: [String],
+        rows: [[String]],
+        columnCount: Int
+    ) -> [CGFloat] {
+        guard columnCount > 0 else { return [] }
+        return (0..<columnCount).map { column in
+            var longest = column < headers.count ? headers[column].count : 0
+            for row in rows where column < row.count {
+                longest = max(longest, row[column].count)
+            }
+            let clamped = min(max(longest, 7), 34)
+            return CGFloat(clamped) * 7.2 + 22
+        }
+    }
+
+    private func columnAlignment(
+        at index: Int,
+        alignments: [MarkdownColumnAlignment]
+    ) -> MarkdownColumnAlignment {
+        index < alignments.count ? alignments[index] : .left
+    }
+
+    private func tableCell(
+        text: String,
+        width: CGFloat,
+        alignment: MarkdownColumnAlignment,
+        isHeader: Bool,
+        rowIndex: Int
+    ) -> some View {
+        let frameAlignment: Alignment
+        switch alignment {
+        case .left: frameAlignment = .leading
+        case .center: frameAlignment = .center
+        case .right: frameAlignment = .trailing
+        }
+        let background: Color
+        if isHeader {
+            background = Theme.secondaryBackground
+        } else {
+            background = rowIndex.isMultiple(of: 2)
+                ? Theme.background
+                : Theme.fill.opacity(0.22)
+        }
+        return Text(InlineMarkdown.attributed(text))
+            .font(.system(size: isHeader ? 13.5 : 13.5, weight: isHeader ? .semibold : .regular))
+            .foregroundStyle(Theme.label)
+            .multilineTextAlignment(textAlignment(alignment))
+            .tint(Theme.accent)
+            .lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: width, alignment: frameAlignment)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 8)
+            .textSelection(.enabled)
+            .background(background)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Theme.separator.opacity(isHeader ? 0.7 : 0.3))
+                    .frame(height: 0.5)
+            }
+            .overlay(alignment: .trailing) {
+                Rectangle()
+                    .fill(Theme.separator.opacity(0.25))
+                    .frame(width: 0.5)
+            }
+    }
+
+    private func textAlignment(_ alignment: MarkdownColumnAlignment) -> TextAlignment {
+        switch alignment {
+        case .left: return .leading
+        case .center: return .center
+        case .right: return .trailing
+        }
     }
 }

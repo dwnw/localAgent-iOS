@@ -546,22 +546,12 @@ final class AppModel {
     }
 
     private func runTurn(engineChat: ChatSession, prompt: String, assistantID: UUID, chatID: UUID) async {
-        let researchActivityID = UUID()
-        let researchStartedAt = Date()
-        turnStartedAt = researchStartedAt
+        turnStartedAt = Date()
         liveTokensPerSecond = nil
         liveContextTokens = nil
         liveCompletionTokens = 0
         liveFirstTokenSeconds = nil
         liveElapsedSeconds = 0
-        let history = engineChat.messages
-        let chatResearchState = chatStore.chats.first(where: { $0.id == chatID })?.researchState
-        let deterministicFallbackQuery = AgentHarness.contextualizedQuery(
-            prompt: prompt,
-            history: history,
-            lastEntities: chatResearchState?.entities
-        )
-        var researchTask: Task<PreResearchOutcome, Never>?
 
         defer {
             activeResearchTask?.cancel()
@@ -599,73 +589,6 @@ final class AppModel {
             return
         }
 
-        // The model planner decides whether research is needed and what to do;
-        // there is no keyword-based routing in the primary path.
-        if settings.agentModeEnabled {
-            researchTask = startPreResearch(
-                prompt: prompt,
-                fallbackQuery: deterministicFallbackQuery,
-                conversationContext: Self.researchConversationContext(
-                    history: history,
-                    previousResearch: chatResearchState
-                ),
-                previousResearch: chatResearchState,
-                chatID: chatID,
-                messageID: assistantID,
-                activityID: researchActivityID,
-                startedAt: researchStartedAt
-            )
-            activeResearchTask = researchTask
-        }
-
-        var research: ResearchResult?
-        if let researchTask {
-            let outcome = await researchTask.value
-            activeResearchTask = nil
-            let stopped = isStopping || Task.isCancelled
-            if outcome.notNeeded && !stopped {
-                isResearching = false
-                researchStatus = nil
-                removeResearchActivity(
-                    chatID: chatID,
-                    messageID: assistantID,
-                    activityID: researchActivityID
-                )
-            } else {
-                let finalOutcome = PreResearchOutcome(result: stopped ? nil : outcome.result, error: outcome.error)
-                completePreResearch(
-                    outcome: finalOutcome,
-                    prompt: prompt,
-                    chatID: chatID,
-                    messageID: assistantID,
-                    activityID: researchActivityID,
-                    startedAt: researchStartedAt,
-                    stopped: stopped
-                )
-                research = finalOutcome.result
-                if let finalResearch = research {
-                    chatStore.mutateChat(chatID) { chat in
-                        chat.researchState = finalResearch
-                    }
-                    chatStore.scheduleSave()
-                }
-            }
-        }
-
-        guard engine.isReady, engine.readyModelID == expectedModelID else {
-            if isStopping || Task.isCancelled {
-                finishTurnStopped(chatID: chatID, messageID: assistantID)
-            } else {
-                let message = engine.errorMessage ?? "The model couldn't be loaded."
-                finishTurnWithError(chatID: chatID, messageID: assistantID, rawError: message)
-            }
-            return
-        }
-        if isStopping || Task.isCancelled {
-            finishTurnStopped(chatID: chatID, messageID: assistantID)
-            return
-        }
-
         var finishedNormally = false
         var finishInfo: LLMFinishInfo?
 
@@ -674,7 +597,7 @@ final class AppModel {
                 chat: engineChat,
                 prompt: prompt,
                 settings: settings,
-                research: research
+                research: nil
             )
             for try await event in stream {
                 switch event {
@@ -723,27 +646,14 @@ final class AppModel {
             }
 
             if finishedNormally, let info = finishInfo {
-                var repairOutcome = AnswerRepairOutcome()
-                if let currentResearch = research {
-                    repairOutcome = await verifyAndRepairIfNeeded(
-                        question: prompt,
-                        chatID: chatID,
-                        messageID: assistantID,
-                        activityID: researchActivityID,
-                        research: currentResearch
-                    )
-                    if let updated = repairOutcome.updatedResearch {
-                        research = updated
-                    }
-                }
                 finishTurnSuccess(
                     chatID: chatID,
                     messageID: assistantID,
                     modelID: expectedModelID,
                     info: info,
-                    research: research,
-                    extraTrace: repairOutcome.traceEvents,
-                    remainingIssues: repairOutcome.remainingIssues
+                    research: nil,
+                    extraTrace: [],
+                    remainingIssues: []
                 )
             }
 
@@ -1387,6 +1297,14 @@ final class AppModel {
                 message.notice = "This chat reached the model's context limit. Compact the conversation to condense earlier turns into memory, or start a new chat."
                 message.noticeKind = .contextFull
                 message.isError = trimmedText.isEmpty
+            } else if info.finishReason == "max_steps" {
+                message.notice = "The agent reached its maximum number of tool steps and stopped. Ask it to continue if needed."
+                message.noticeKind = .warning
+                message.isError = trimmedText.isEmpty
+            } else if info.finishReason == "doom_loop" {
+                message.notice = "The agent stopped because it repeated the same tool call too many times."
+                message.noticeKind = .warning
+                message.isError = trimmedText.isEmpty
             } else if trimmedText.isEmpty {
                 message.isError = true
                 message.noticeKind = .warning
@@ -1440,6 +1358,17 @@ final class AppModel {
             }
         }
         scrollTick &+= 1
+        if contextFraction >= 0.85, canCompactCurrentChat {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self,
+                      !self.isBusy,
+                      !self.isCompacting,
+                      self.contextFraction >= 0.85,
+                      self.canCompactCurrentChat else { return }
+                self.compactCurrentChat()
+            }
+        }
     }
 
     private func finishTurnStopped(chatID: UUID, messageID: UUID) {

@@ -269,26 +269,16 @@ struct ToolActivitySection: View {
                                         .textSelection(.enabled)
                                 }
                             } else {
-                                if !activity.detail.isEmpty {
-                                    Text(activity.detail)
-                                        .font(.footnote)
-                                        .foregroundStyle(Theme.secondaryLabel)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                if let preview = activity.resultPreview, !preview.isEmpty {
-                                    Text(preview)
-                                        .font(.system(size: 12, design: .monospaced))
-                                        .foregroundStyle(Theme.secondaryLabel)
-                                        .lineSpacing(2)
-                                        .lineLimit(10)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(10)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .fill(Theme.secondaryBackground)
-                                        )
-                                }
+                                AgentToolCallCard(
+                                    toolName: activity.toolName,
+                                    input: activity.detail,
+                                    output: activity.status == .running
+                                        ? nil
+                                        : (activity.resultPreview ?? activity.resultSummary),
+                                    isError: activity.status == .failed,
+                                    isRunning: activity.status == .running,
+                                    urlString: activity.sources.first?.url.absoluteString
+                                )
                             }
                         }
                         .padding(.leading, 23)
@@ -331,8 +321,9 @@ struct ToolActivitySection: View {
             }
             switch activity.toolName {
             case "deep_research": return "Researching multiple sources…"
-            case "web_search": return "Searching the web…"
-            case "fetch_url": return "Reading page…"
+            case "websearch", "web_search": return "Searching the web…"
+            case "webfetch", "fetch_url": return "Reading page…"
+            case "todowrite": return "Updating plan…"
             case "current_datetime": return "Checking the time…"
             default: return "\(activity.displayName)…"
             }
@@ -344,6 +335,117 @@ struct ToolActivitySection: View {
             return "\(activity.displayName) · \(summary)"
         }
         return activity.displayName
+    }
+}
+
+// MARK: - Agent tool call cards
+
+struct AgentToolCallCard: View {
+    let toolName: String
+    let input: String
+    let output: String?
+    let isError: Bool
+    let isRunning: Bool
+    let urlString: String?
+
+    private var iconName: String {
+        switch toolName {
+        case "websearch": return "magnifyingglass"
+        case "webfetch": return "doc.text.magnifyingglass"
+        case "todowrite": return "checklist"
+        case "current_datetime": return "clock"
+        case "plan_research": return "sparkles"
+        case "fetch_url": return "doc.text.magnifyingglass"
+        case "read_more": return "plus.magnifyingglass"
+        case "verify_answer": return "checkmark.seal"
+        case "plan_followup": return "scope"
+        case "followup_research": return "arrow.clockwise.circle"
+        case "repair_answer": return "wand.and.rays"
+        default: return "wrench.and.screwdriver"
+        }
+    }
+
+    private var tint: Color {
+        if isError { return Theme.orange }
+        switch toolName {
+        case "webfetch", "fetch_url", "verify_answer": return Theme.green
+        case "websearch", "plan_research", "todowrite", "followup_research": return Theme.accent
+        default: return Theme.secondaryLabel
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: iconName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 15, height: 15)
+                Text(toolName)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(tint)
+                if let urlString, let url = URL(string: urlString) {
+                    Link(destination: url) {
+                        HStack(spacing: 2) {
+                            Text(url.host?.replacingOccurrences(of: "www.", with: "") ?? urlString)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.accent)
+                    }
+                }
+                Spacer(minLength: 0)
+                if isRunning {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(Theme.secondaryLabel)
+                } else if isError {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Theme.orange)
+                }
+            }
+            if !input.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("input")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Theme.tertiaryLabel)
+                    Text(input)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(Theme.label)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Theme.fill.opacity(0.55))
+                        )
+                }
+            }
+            if let output, !output.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("output")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Theme.tertiaryLabel)
+                    Text(output)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.secondaryLabel)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Theme.secondaryBackground)
+        )
     }
 }
 

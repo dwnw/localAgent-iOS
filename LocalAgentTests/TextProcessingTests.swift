@@ -140,6 +140,62 @@ final class TextProcessingTests: XCTestCase {
         XCTAssertEqual(blocks, [.codeBlock(language: "python", code: "print(1)\nprint(2)")])
     }
 
+    func testMarkdownParsesTablesWithAlignment() {
+        let markdown = """
+        Before
+
+        | Feature | iPhone 16 | iPhone 17 |
+        | :--- | :---: | ---: |
+        | Display | 6.1-inch | 6.3-inch |
+        | Battery | 3561 mAh | 4200 mAh |
+
+        After
+        """
+        let blocks = MarkdownParser.parse(markdown)
+        XCTAssertEqual(blocks.count, 3)
+        XCTAssertEqual(blocks[0], .paragraph("Before"))
+        XCTAssertEqual(
+            blocks[1],
+            .table(
+                headers: ["Feature", "iPhone 16", "iPhone 17"],
+                rows: [
+                    ["Display", "6.1-inch", "6.3-inch"],
+                    ["Battery", "3561 mAh", "4200 mAh"]
+                ],
+                alignments: [.left, .center, .right]
+            )
+        )
+        XCTAssertEqual(blocks[2], .paragraph("After"))
+    }
+
+    func testMarkdownParsesTableWithoutOuterPipesAndEscapedPipes() {
+        let markdown = """
+        Spec | Value
+        --- | ---
+        Camera \| Zoom | 5x
+        """
+        let blocks = MarkdownParser.parse(markdown)
+        XCTAssertEqual(
+            blocks,
+            [
+                .table(
+                    headers: ["Spec", "Value"],
+                    rows: [["Camera | Zoom", "5x"]],
+                    alignments: [.left, .left]
+                )
+            ]
+        )
+    }
+
+    func testMarkdownIncompleteTableStaysParagraph() {
+        let markdown = """
+        | Feature | Value |
+        | Display | 6.1-inch |
+        """
+        let blocks = MarkdownParser.parse(markdown)
+        XCTAssertEqual(blocks, [.paragraph("| Feature | Value |\n| Display | 6.1-inch |")])
+    }
+
     func testURLSafety() {
         XCTAssertNotNil(URLSafety.normalizedPublicURL(from: "example.com/article"))
         XCTAssertNotNil(URLSafety.normalizedPublicURL(from: "https://en.wikipedia.org/wiki/Swift_(programming_language)"))
