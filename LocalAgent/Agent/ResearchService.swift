@@ -242,28 +242,20 @@ enum ResearchEvidence {
     private static let minimumPassageLength = 18
     private static let maximumPassageLength = 450
 
-    private struct ScoredPassage {
+    struct ScoredPassage: Sendable {
         let index: Int
         let text: String
         let score: Double
         let terms: Set<String>
     }
 
-    /// Splits extracted page text into compact passages and scores them against
-    /// the question, model-chosen focus details, and earlier context. Selection
-    /// prefers passages that add new relevant terms instead of repeating the
-    /// same point, without relying on a fixed topic lexicon.
-    static func selectPassages(
-        from text: String,
+    static func scoreCandidates(
+        _ candidates: [String],
         terms: Set<String>,
-        focusTerms: Set<String> = [],
-        maxPassages: Int = 3
-    ) -> [String] {
-        let candidates = passages(from: text)
-        guard !candidates.isEmpty else { return [] }
+        focusTerms: Set<String>
+    ) -> [ScoredPassage] {
         let combinedTerms = terms.union(focusTerms)
-
-        let scored: [ScoredPassage] = candidates.enumerated().map { index, passage in
+        return candidates.enumerated().map { index, passage in
             let tokens = ResearchPlanner.tokenize(passage)
             let matched = ResearchPlanner.matchedTerms(terms, in: tokens)
             let matchedFocus = ResearchPlanner.matchedTerms(focusTerms, in: tokens)
@@ -283,7 +275,34 @@ enum ResearchEvidence {
                 terms: ResearchPlanner.matchedTerms(combinedTerms, in: tokens)
             )
         }
+    }
 
+    /// Splits extracted page text into compact passages and scores them against
+    /// the question, model-chosen focus details, and earlier context. Selection
+    /// prefers passages that add new relevant terms instead of repeating the
+    /// same point, without relying on a fixed topic lexicon.
+    static func selectPassages(
+        from text: String,
+        terms: Set<String>,
+        focusTerms: Set<String> = [],
+        maxPassages: Int = 3
+    ) -> [String] {
+        selectPassages(
+            fromCandidates: passages(from: text),
+            terms: terms,
+            focusTerms: focusTerms,
+            maxPassages: maxPassages
+        )
+    }
+
+    static func selectPassages(
+        fromCandidates candidates: [String],
+        terms: Set<String>,
+        focusTerms: Set<String> = [],
+        maxPassages: Int = 3
+    ) -> [String] {
+        guard !candidates.isEmpty else { return [] }
+        let scored = scoreCandidates(candidates, terms: terms, focusTerms: focusTerms)
         let ranked = scored.sorted { lhs, rhs in
             if lhs.score != rhs.score { return lhs.score > rhs.score }
             return lhs.index < rhs.index
@@ -611,6 +630,27 @@ struct ResearchRequest: Sendable {
     }
 }
 
+private struct ResearchSourceDraft: Sendable {
+    let number: Int
+    let title: String
+    let url: String
+    let domain: String
+    let published: String?
+    /// Every candidate passage from the page, kept in memory so evidence can be
+    /// freshly selected for the planner and globally budgeted for synthesis.
+    let candidates: [String]
+}
+
+private struct ResearchFinalCandidate {
+    let draftIndex: Int
+    let passageIndex: Int
+    let order: Int
+    let text: String
+    let score: Double
+    let terms: Set<String>
+    let tokens: Set<String>
+}
+
 struct ResearchService: Sendable {
     typealias SearchOperation = @Sendable (_ query: String, _ maxResults: Int) async throws -> [SearchResult]
     typealias FetchOperation = @Sendable (_ url: String, _ maxChars: Int) async throws -> FetchedPage
@@ -695,28 +735,31 @@ struct ResearchService: Sendable {
 
         record("start", "Question: \(question.truncated(to: 240))")
 
+        var drafts: [ResearchSourceDraft] = []
         var sources: [ResearchSource] = []
         var highlights: [ResearchHighlight] = []
         var seenURLs = Set<String>()
         var contentSignatures: [Set<String>] = []
         if let previous = request.previousResearch {
             for source in previous.sources where seenURLs.insert(source.url.lowercased()).inserted {
-                sources.append(source)
+                drafts.append(ResearchSourceDraft(
+                    number: drafts.count + 1,
+                    title: source.title,
+                    url: source.url,
+                    domain: source.domain,
+                    published: source.published,
+                    candidates: source.passages
+                ))
             }
             highlights = previous.highlights
             for source in previous.sources {
                 let signature = ResearchEvidence.contentSignature(from: source.passages.joined(separator: " "))
                 if !signature.isEmpty { contentSignatures.append(signature) }
             }
-            if !sources.isEmpty {
-                record("state", "Continuing with \(sources.count) previously read sources")
+            if !drafts.isEmpty {
+                record("state", "Continuing with \(drafts.count) previously read sources")
             }
         }
-
-        let sourceBudget = max(600, Int(Double(safeBudget) * 0.7))
-        let perSourceBudget = max(160, sourceBudget / max(1, newSourceLimit))
-        let maxPassages = max(1, min(request.compact ? 4 : 5, perSourceBudget / 190))
-        let passageCharLimit = max(120, min(450, perSourceBudget / max(1, maxPassages)))
 
         var candidateResults: [(queryIndex: Int, result: SearchResult)] = []
         var knownCandidateURLs = Set<String>()
@@ -785,6 +828,17 @@ struct ResearchService: Sendable {
                 break
             }
             let remainingSeconds = max(1, Int(deadline.timeIntervalSinceNow))
+            sources = materializeSources(
+                drafts: drafts,
+                terms: researchTerms(
+                    question: question,
+                    focus: focus,
+                    entities: entities,
+                    context: request.conversationContext
+                ),
+                focusTerms: focusTermSet(focus),
+                maxPassagesPerSource: request.compact ? 3 : 4
+            )
             let unreadResults = unreadCandidateResults()
             let observation = makeObservation(
                 question: question,
@@ -949,6 +1003,13 @@ struct ResearchService: Sendable {
 
             if finishNow { break }
             if queries.isEmpty && urls.isEmpty && !expandMore { break }
+            if round == 0, request.autoMode, !queries.isEmpty, question.count >= 4, question.count <= 180 {
+                let normalizedQuestion = question.lowercased()
+                let alreadyIncluded = queries.contains { $0.lowercased() == normalizedQuestion }
+                if !alreadyIncluded, queries.count < 4 {
+                    queries.append(question)
+                }
+            }
 
             let tagged: [(queryIndex: Int, result: SearchResult)]
             if queries.isEmpty {
@@ -1033,10 +1094,6 @@ struct ResearchService: Sendable {
             attemptedFetch = true
             onProgress("Reading \(targets.count) \(targets.count == 1 ? "page" : "pages")…")
             let fetched = await fetchAll(targets)
-            var focusTerms = Set<String>()
-            for item in focus {
-                focusTerms.formUnion(ResearchPlanner.tokenize(item))
-            }
             var addedThisRound = 0
             for (index, item) in targets.enumerated() {
                 let page = fetched[index]
@@ -1044,11 +1101,13 @@ struct ResearchService: Sendable {
                 let urlString: String
                 let domain: String
                 let published: String?
-                var passages: [String] = []
+                var candidates: [String] = []
 
                 if let page {
                     let urlKey = page.url.absoluteString.lowercased()
-                    if existingURLs.contains(urlKey) || sources.contains(where: { $0.url.lowercased() == urlKey }) {
+                    if existingURLs.contains(urlKey)
+                        || sources.contains(where: { $0.url.lowercased() == urlKey })
+                        || drafts.contains(where: { $0.url.lowercased() == urlKey }) {
                         continue
                     }
                     let signature = ResearchEvidence.contentSignature(from: page.text)
@@ -1062,41 +1121,50 @@ struct ResearchService: Sendable {
                     let host = page.url.host ?? ""
                     domain = host.replacingOccurrences(of: "www.", with: "")
                     published = page.publishedDate
-                    passages = ResearchEvidence.selectPassages(
-                        from: page.text,
-                        terms: terms,
-                        focusTerms: focusTerms,
-                        maxPassages: maxPassages
-                    ).map { $0.truncated(to: passageCharLimit) }
+                    candidates = ResearchEvidence.passages(from: page.text)
                 } else {
                     guard item.queryIndex >= 0 else { continue }
                     title = item.result.title
                     urlString = item.result.url
-                    if existingURLs.contains(urlString.lowercased()) || sources.contains(where: { $0.url.lowercased() == urlString.lowercased() }) {
+                    if existingURLs.contains(urlString.lowercased())
+                        || sources.contains(where: { $0.url.lowercased() == urlString.lowercased() })
+                        || drafts.contains(where: { $0.url.lowercased() == urlString.lowercased() }) {
                         continue
                     }
                     domain = URL(string: urlString)?.host?.replacingOccurrences(of: "www.", with: "") ?? ""
                     published = nil
-                    if !item.result.snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        passages = [item.result.snippet.truncated(to: 500)]
+                    let snippet = item.result.snippet.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !snippet.isEmpty {
+                        candidates = [snippet.truncated(to: 500)]
                     }
                 }
 
-                if passages.isEmpty { continue }
+                if candidates.isEmpty { continue }
                 guard URL(string: urlString) != nil else { continue }
                 let resolvedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? domain : title
-                sources.append(ResearchSource(
-                    number: sources.count + 1,
+                drafts.append(ResearchSourceDraft(
+                    number: drafts.count + 1,
                     title: resolvedTitle,
                     url: urlString,
                     domain: domain,
                     published: published,
-                    passages: passages
+                    candidates: candidates
                 ))
                 sourcesAddedThisRun += 1
                 addedThisRound += 1
             }
 
+            sources = materializeSources(
+                drafts: drafts,
+                terms: researchTerms(
+                    question: question,
+                    focus: focus,
+                    entities: entities,
+                    context: request.conversationContext
+                ),
+                focusTerms: focusTermSet(focus),
+                maxPassagesPerSource: request.compact ? 3 : 4
+            )
             let highlightAspectCount = min(max(1, focus.count), request.compact ? 3 : 5)
             let highlightCharLimit = max(
                 120,
@@ -1119,7 +1187,7 @@ struct ResearchService: Sendable {
             if round >= maxRounds { break }
         }
 
-        if sources.isEmpty {
+        if drafts.isEmpty {
             record("finish", "No readable evidence was found.")
             if attemptedFetch || sawSearchResults {
                 throw ResearchError.noReadableSources
@@ -1127,6 +1195,32 @@ struct ResearchService: Sendable {
             throw ResearchError.noResults
         }
 
+        sources = selectFinalSources(
+            drafts: drafts,
+            terms: researchTerms(
+                question: question,
+                focus: focus,
+                entities: entities,
+                context: request.conversationContext
+            ),
+            focusTerms: focusTermSet(focus),
+            budgetCharacters: safeBudget
+        )
+        if sources.isEmpty {
+            record("finish", "No readable evidence was found.")
+            throw ResearchError.noReadableSources
+        }
+        let finalHighlightAspectCount = min(max(1, focus.count), request.compact ? 3 : 5)
+        let finalHighlightCharLimit = max(
+            120,
+            min(380, max(1, Int(Double(safeBudget) * 0.18) / max(1, finalHighlightAspectCount * 2)))
+        )
+        highlights = buildHighlights(
+            sources: sources,
+            focus: focus,
+            compact: request.compact,
+            maxChars: finalHighlightCharLimit
+        )
         let evidenceCharacters = evidenceCharacterCount()
         record("evidence", "Selected \(sources.count) sources, \(highlights.count) highlights, \(evidenceCharacters) chars")
         return ResearchResult(
@@ -1140,6 +1234,14 @@ struct ResearchService: Sendable {
             evidenceCharacters: evidenceCharacters,
             trace: trace
         )
+    }
+
+    private func focusTermSet(_ focus: [String]) -> Set<String> {
+        var terms = Set<String>()
+        for item in focus {
+            terms.formUnion(ResearchPlanner.tokenize(item))
+        }
+        return terms
     }
 
     private func researchTerms(
@@ -1159,6 +1261,134 @@ struct ResearchService: Sendable {
             terms.formUnion(ResearchPlanner.tokenize(String(context.suffix(1200))))
         }
         return terms
+    }
+
+    private func materializeSources(
+        drafts: [ResearchSourceDraft],
+        terms: Set<String>,
+        focusTerms: Set<String>,
+        maxPassagesPerSource: Int
+    ) -> [ResearchSource] {
+        var result: [ResearchSource] = []
+        for draft in drafts {
+            let passages = ResearchEvidence.selectPassages(
+                fromCandidates: draft.candidates,
+                terms: terms,
+                focusTerms: focusTerms,
+                maxPassages: maxPassagesPerSource
+            )
+            guard !passages.isEmpty else { continue }
+            result.append(ResearchSource(
+                number: result.count + 1,
+                title: draft.title,
+                url: draft.url,
+                domain: draft.domain,
+                published: draft.published,
+                passages: passages
+            ))
+        }
+        return result
+    }
+
+    private func selectFinalSources(
+        drafts: [ResearchSourceDraft],
+        terms: Set<String>,
+        focusTerms: Set<String>,
+        budgetCharacters: Int
+    ) -> [ResearchSource] {
+        let passageBudget = max(600, Int(Double(max(1200, budgetCharacters)) * 0.78))
+        var candidates: [ResearchFinalCandidate] = []
+        var order = 0
+        for (draftIndex, draft) in drafts.enumerated() {
+            let scored = ResearchEvidence.scoreCandidates(
+                draft.candidates,
+                terms: terms,
+                focusTerms: focusTerms
+            )
+            for item in scored {
+                candidates.append(ResearchFinalCandidate(
+                    draftIndex: draftIndex,
+                    passageIndex: item.index,
+                    order: order,
+                    text: item.text,
+                    score: item.score,
+                    terms: item.terms,
+                    tokens: ResearchPlanner.tokenize(item.text)
+                ))
+                order += 1
+            }
+        }
+        guard !candidates.isEmpty else { return [] }
+        candidates.sort { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.order < rhs.order
+        }
+
+        var selectedByDraft: [Int: [(index: Int, text: String)]] = [:]
+        var chosenTokens: [Set<String>] = []
+        var coveredTerms = Set<String>()
+        var usedChars = 0
+
+        func isSelected(_ candidate: ResearchFinalCandidate) -> Bool {
+            selectedByDraft[candidate.draftIndex]?.contains(where: { $0.index == candidate.passageIndex }) ?? false
+        }
+
+        func isCompatible(_ candidate: ResearchFinalCandidate) -> Bool {
+            let candidateTokens = candidate.tokens
+            return !chosenTokens.contains { ResearchPlanner.jaccard($0, candidateTokens) > 0.78 }
+        }
+
+        func add(_ candidate: ResearchFinalCandidate) {
+            selectedByDraft[candidate.draftIndex, default: []].append((candidate.passageIndex, candidate.text))
+            chosenTokens.append(candidate.tokens)
+            usedChars += candidate.text.count
+            coveredTerms.formUnion(candidate.terms)
+        }
+
+        // One representative passage per source first, so every fetched page
+        // can contribute its best evidence.
+        for draftIndex in drafts.indices {
+            guard let best = candidates.first(where: { $0.draftIndex == draftIndex }) else { continue }
+            if usedChars + best.text.count <= passageBudget, isCompatible(best) {
+                add(best)
+            }
+        }
+
+        // Fill the remaining budget greedily, preferring passages that add new
+        // question/focus terms or dense table/numeric evidence.
+        var remaining = candidates.filter { !isSelected($0) }
+        while !remaining.isEmpty {
+            var bestIndex = -1
+            var bestEffective = -Double.infinity
+            for (index, candidate) in remaining.enumerated() {
+                if usedChars + candidate.text.count > passageBudget { continue }
+                if !isCompatible(candidate) { continue }
+                let newTerms = Double(candidate.terms.subtracting(coveredTerms).count)
+                let effective = candidate.score + newTerms * 0.6
+                if effective > bestEffective {
+                    bestEffective = effective
+                    bestIndex = index
+                }
+            }
+            guard bestIndex >= 0 else { break }
+            let chosen = remaining.remove(at: bestIndex)
+            add(chosen)
+        }
+
+        var result: [ResearchSource] = []
+        for (draftIndex, draft) in drafts.enumerated() {
+            guard let selections = selectedByDraft[draftIndex], !selections.isEmpty else { continue }
+            let passages = selections.sorted { $0.index < $1.index }.map(\.text)
+            result.append(ResearchSource(
+                number: result.count + 1,
+                title: draft.title,
+                url: draft.url,
+                domain: draft.domain,
+                published: draft.published,
+                passages: passages
+            ))
+        }
+        return result
     }
 
     private static func cleanedStrings(_ values: [String], limit: Int, maxLength: Int = 80) -> [String] {

@@ -649,6 +649,69 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertTrue(result.trace.contains { $0.phase == "agent-expand" })
     }
 
+    func testFinalEvidenceAllocatesMoreBudgetToRichSource() async throws {
+        let config = ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
+        let search: ResearchService.SearchOperation = { _, _ in
+            [
+                SearchResult(
+                    title: "iPhone 16 specifications",
+                    url: "https://rich.example.com/specs",
+                    snippet: "Full specifications."
+                ),
+                SearchResult(
+                    title: "iPhone 16 comparison",
+                    url: "https://thin.example.com/tool",
+                    snippet: "Compare phones."
+                )
+            ]
+        }
+        let richRows = (1...8).map { index in
+            "Section \(index) | Model \(index)00 value \(index * 100) mAh | \(index * 2).\(index)-inch display | \(index * 1000)-by-\(index * 500) resolution"
+        }.joined(separator: "\n")
+        let fetch: ResearchService.FetchOperation = { url, _ in
+            guard let parsed = URL(string: url) else { throw PageFetchError.invalidURL }
+            if url.contains("rich") {
+                return FetchedPage(
+                    title: "iPhone 16 specifications",
+                    url: parsed,
+                    text: richRows,
+                    contentType: "text/html",
+                    truncated: false
+                )
+            }
+            return FetchedPage(
+                title: "Thin page",
+                url: parsed,
+                text: "Enable JavaScript to use this comparison tool.",
+                contentType: "text/html",
+                truncated: false
+            )
+        }
+        let service = ResearchService(config: config, search: search, fetch: fetch, cache: nil)
+        let result = try await service.run(
+            query: "iPhone 16 specifications",
+            maxSources: 2,
+            evidenceBudgetCharacters: 3000,
+            now: fixedNow
+        )
+        let rich = result.sources.first { $0.url == "https://rich.example.com/specs" }
+        let thin = result.sources.first { $0.url == "https://thin.example.com/tool" }
+        XCTAssertNotNil(rich)
+        XCTAssertGreaterThan(rich?.passages.count ?? 0, thin?.passages.count ?? 0)
+        let totalChars = result.sources.flatMap(\.passages).reduce(0) { $0 + $1.count }
+        XCTAssertLessThanOrEqual(totalChars, Int(Double(3000) * 0.78) + 50)
+    }
+
+    func testReadableTextPreservesTablesBeyondTruncation() {
+        let filler = String(repeating: "Long navigation paragraph text. ", count: 120)
+        let html = """
+        <html><body><div>\(filler)</div><table><tr><td>Display</td><td>6.1-inch OLED</td></tr><tr><td>Battery</td><td>4200 mAh</td></tr></table></body></html>
+        """
+        let result = HTMLText.extractReadableText(from: html, maxLength: 400)
+        XCTAssertTrue(result.text.contains("6.1-inch OLED"))
+        XCTAssertTrue(result.text.contains("4200 mAh"))
+    }
+
     func testResearchCacheRespectsTTL() async {
         let cache = ResearchCache()
         let start = Date(timeIntervalSince1970: 1_000)

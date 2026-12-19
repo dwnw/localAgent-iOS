@@ -242,10 +242,40 @@ enum HTMLText {
                 text = description + "\n\n" + text
             }
         }
+        let tables = extractTables(from: cleaned)
+        if !tables.isEmpty {
+            let normalizedText = normalizeWhitespace(text)
+            let tableProbe = String(tables.prefix(160))
+            let visiblePrefix = String(normalizedText.prefix(max(0, maxLength)))
+            if !visiblePrefix.contains(tableProbe) {
+                text = tables + "\n\n" + text
+            }
+        }
         if text.isEmpty {
             text = "No readable text was found on this page."
         }
         return (title, truncateForAgent(text, maxLength: maxLength))
+    }
+
+    /// Extracts readable table content so specification/value tables survive
+    /// readability scoring and page truncation.
+    static func extractTables(from html: String) -> String {
+        let matches = html.regexMatches("<table\\b[^>]*>.*?</table>")
+        guard !matches.isEmpty else { return "" }
+        let ns = html as NSString
+        var rows: [String] = []
+        var seen = Set<String>()
+        for match in matches {
+            let fragment = ns.substring(with: match.range)
+            let text = stripTags(fragment)
+            guard text.count >= 16 else { continue }
+            for line in text.components(separatedBy: "\n") {
+                let row = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard row.count >= 8, seen.insert(row.lowercased()).inserted else { continue }
+                rows.append(row)
+            }
+        }
+        return rows.joined(separator: "\n")
     }
 
     static func truncateForAgent(_ text: String, maxLength: Int) -> String {
