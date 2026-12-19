@@ -561,7 +561,6 @@ final class LLMEngine {
                 do {
                     self.configBox.resetSourceCounter()
                     let activeConversation = try await self.makeConversation(chat: chat, settings: settings)
-                    let startTokens = (try? activeConversation.getTokenCount()) ?? 0
                     self.toolBus.setHandler { activity in
                         continuation.yield(.tool(activity))
                     }
@@ -569,6 +568,7 @@ final class LLMEngine {
 
                     let specs = self.activeToolSpecs
                     let startedAt = Date()
+                    let baseContextTokens = max(chat.contextTokens, 0)
                     var firstTokenAt: Date?
                     var pendingText = ""
                     var pendingThinking = ""
@@ -594,6 +594,7 @@ final class LLMEngine {
                     }
 
                     let modelPrompt = AgentHarness.modelPrompt(prompt: prompt, research: research)
+                    let promptTokensEstimate = Self.estimatedTokens(streamedBytes: modelPrompt.utf8.count)
                     var nextMessage = Message(modelPrompt)
                     let maxSteps = 25
                     var step = 0
@@ -613,29 +614,20 @@ final class LLMEngine {
                         )
                         var stepToolCalls: [ToolCall] = []
                         var stepFinishReason: String?
-                        var roundStreamedCharacters = 0
-                        var roundBaselineTokens: Int?
-                        var roundLastTokenCount = 0
+                        var roundStreamedBytes = 0
                         var roundCompletionTokens = 0
                         var roundFirstTokenAt: Date?
                         var announcedKind = ""
 
-                        /// `getTokenCount()` includes the KV-cache prompt prefill.
-                        /// Anchor the baseline on the first streamed token so prompt
-                        /// tokens never leak into the decode rate. Fall back to a
-                        /// character estimate if the runtime count lags behind.
+                        /// Never call `Conversation.getTokenCount()` while a
+                        /// stream is active: it shares the executor lock with
+                        /// the running decode task and would block the main
+                        /// actor until generation finishes. Estimate live
+                        /// decode progress from streamed UTF-8 bytes instead.
                         func updateRoundMetrics(now: Date) {
                             guard roundFirstTokenAt != nil else { return }
-                            let raw = (try? activeConversation.getTokenCount()) ?? roundLastTokenCount
-                            let estimate = Self.estimatedDecodedTokens(
-                                rawTokenCount: raw,
-                                roundBaseline: roundBaselineTokens,
-                                conversationStartTokens: startTokens,
-                                streamedCharacters: roundStreamedCharacters
-                            )
-                            roundBaselineTokens = estimate.baseline
-                            roundLastTokenCount = raw
-                            roundCompletionTokens = estimate.tokens
+                            let estimated = Self.estimatedTokens(streamedBytes: roundStreamedBytes)
+                            roundCompletionTokens = max(roundCompletionTokens, estimated)
                             guard now.timeIntervalSince(lastMetricsAt) >= 0.25 else { return }
                             let totalTokensSoFar = totalCompletionTokens + roundCompletionTokens
                             let deltaTokens = max(0, totalTokensSoFar - lastMetricsTotalTokens)
@@ -648,10 +640,10 @@ final class LLMEngine {
                             }
                             lastMetricsAt = now
                             lastMetricsTotalTokens = totalTokensSoFar
-                            let contextTokens = max(raw, startTokens)
+                            let estimatedContext = baseContextTokens + promptTokensEstimate + totalTokensSoFar
                             continuation.yield(.metrics(LLMLiveMetrics(
                                 tokensPerSecond: smoothedTokensPerSecond,
-                                contextTokens: contextTokens,
+                                contextTokens: estimatedContext,
                                 completionTokens: totalTokensSoFar,
                                 timeToFirstToken: firstTokenAt.map { $0.timeIntervalSince(startedAt) },
                                 elapsed: now.timeIntervalSince(startedAt)
@@ -689,11 +681,11 @@ final class LLMEngine {
                             }
                             if !chunkThinking.isEmpty {
                                 pendingThinking += chunkThinking
-                                roundStreamedCharacters += chunkThinking.count
+                                roundStreamedBytes += chunkThinking.utf8.count
                             }
                             if !chunkText.isEmpty {
                                 pendingText += chunkText
-                                roundStreamedCharacters += chunkText.count
+                                roundStreamedBytes += chunkText.utf8.count
                             }
                             let now = Date()
                             if !pendingText.isEmpty || !pendingThinking.isEmpty {
@@ -812,7 +804,8 @@ final class LLMEngine {
                         return
                     }
 
-                    let endTokens = (try? activeConversation.getTokenCount()) ?? startTokens
+                    let estimatedContextTokens = baseContextTokens + promptTokensEstimate + totalCompletionTokens
+                    let endTokens = await Self.readTokenCountWithoutBlocking(activeConversation) ?? estimatedContextTokens
                     let finishedAt = Date()
                     let totalDuration = finishedAt.timeIntervalSince(startedAt)
                     let timeToFirstToken = firstTokenAt.map { $0.timeIntervalSince(startedAt) }
@@ -845,23 +838,52 @@ final class LLMEngine {
         }
     }
 
-    /// Decode-token estimate for one streamed model round. LiteRT-LM's
-    /// `getTokenCount()` counts the KV cache including the prompt prefill, so
-    /// the first streamed chunk anchors a per-round baseline to keep prefill
-    /// tokens out of the live tokens/s rate.
-    nonisolated static func estimatedDecodedTokens(
-        rawTokenCount: Int,
-        roundBaseline: Int?,
-        conversationStartTokens: Int,
-        streamedCharacters: Int
-    ) -> (baseline: Int, tokens: Int) {
-        let estimatedFromChars = max(1, streamedCharacters / 4)
-        let baseline = roundBaseline
-            ?? (rawTokenCount > 0 ? max(0, rawTokenCount - estimatedFromChars) : conversationStartTokens)
-        let rawDecoded = max(0, rawTokenCount - baseline)
-        // Once the runtime reports token progress, trust its KV-cache delta;
-        // only use the character estimate when token counts are unavailable.
-        return (baseline, rawDecoded > 0 ? rawDecoded : estimatedFromChars)
+    /// Approximate token count from streamed UTF-8 text. LiteRT-LM's
+    /// `getTokenCount()` blocks on the active decode's executor lock, so live
+    /// metrics must be derived from the stream itself.
+    nonisolated static func estimatedTokens(streamedBytes: Int) -> Int {
+        guard streamedBytes > 0 else { return 0 }
+        return max(1, Int((Double(streamedBytes) / 4.0).rounded()))
+    }
+
+    private final class TokenCountBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private let continuation: CheckedContinuation<Int?, Never>
+
+        init(_ continuation: CheckedContinuation<Int?, Never>) {
+            self.continuation = continuation
+        }
+
+        func finish(_ value: Int?) {
+            lock.lock()
+            if resumed {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            lock.unlock()
+            continuation.resume(returning: value)
+        }
+    }
+
+    /// Reads the final KV-cache token count off the main actor and with a
+    /// short deadline, because a post-turn channel-content refill can hold
+    /// the executor lock briefly after the stream ends.
+    nonisolated static func readTokenCountWithoutBlocking(
+        _ conversation: Conversation,
+        timeout: TimeInterval = 0.35
+    ) async -> Int? {
+        await withCheckedContinuation { continuation in
+            let box = TokenCountBox(continuation)
+            DispatchQueue.global(qos: .utility).async {
+                let value = try? conversation.getTokenCount()
+                box.finish(value)
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+                box.finish(nil)
+            }
+        }
     }
 
     private static func toolCallSignature(_ call: ToolCall) -> String {

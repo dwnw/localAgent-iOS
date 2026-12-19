@@ -327,36 +327,13 @@ final class StateTests: XCTestCase {
     }
 
     @MainActor
-    func testStreamingTokenEstimateExcludesPromptPrefill() {
-        // 1,500 tokens of prompt prefill plus 4 decoded tokens: the first
-        // streamed chunk anchors the baseline at the prefill boundary.
-        let first = LLMEngine.estimatedDecodedTokens(
-            rawTokenCount: 1504,
-            roundBaseline: nil,
-            conversationStartTokens: 1000,
-            streamedCharacters: 16
-        )
-        XCTAssertEqual(first.baseline, 1500)
-        XCTAssertEqual(first.tokens, 4)
-
-        let later = LLMEngine.estimatedDecodedTokens(
-            rawTokenCount: 1520,
-            roundBaseline: first.baseline,
-            conversationStartTokens: 1000,
-            streamedCharacters: 80
-        )
-        XCTAssertEqual(later.tokens, 20)
-
-        // A tool round re-prefills a larger prompt; the new round anchors at
-        // its own prefill boundary instead of charging it as decode tokens.
-        let nextRound = LLMEngine.estimatedDecodedTokens(
-            rawTokenCount: 1704,
-            roundBaseline: nil,
-            conversationStartTokens: 1520,
-            streamedCharacters: 16
-        )
-        XCTAssertEqual(nextRound.baseline, 1700)
-        XCTAssertEqual(nextRound.tokens, 4)
+    func testStreamingTokenEstimateUsesStreamedBytes() {
+        XCTAssertEqual(LLMEngine.estimatedTokens(streamedBytes: 0), 0)
+        XCTAssertEqual(LLMEngine.estimatedTokens(streamedBytes: 16), 4)
+        XCTAssertEqual(LLMEngine.estimatedTokens(streamedBytes: 80), 20)
+        // Multibyte text counts its UTF-8 bytes rather than grapheme count.
+        let text = "東京"
+        XCTAssertEqual(LLMEngine.estimatedTokens(streamedBytes: text.utf8.count), 2)
     }
 
     @MainActor
