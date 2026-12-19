@@ -3,8 +3,17 @@ name: iOS CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
   pull_request:
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
+    inputs:
+      run_tests:
+        description: Also run simulator unit tests
+        type: boolean
+        default: false
 
 concurrency:
   group: ios-${{ github.ref }}
@@ -15,24 +24,26 @@ permissions:
 
 jobs:
   build:
-    name: Build, test & package
+    name: Build & package
     runs-on: macos-26
-    timeout-minutes: 75
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Show toolchain
-        run: |
-          xcodebuild -version
-          swift --version
-          xcrun simctl list runtimes
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
       - name: Generate Xcode project
         run: xcodegen generate
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: build/DerivedData/SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            spm-${{ runner.os }}-
 
       - name: Resolve Swift packages
         env:
@@ -45,6 +56,7 @@ jobs:
             -quiet
 
       - name: Pick an iPhone Simulator
+        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_tests == true)
         id: sim
         run: |
           DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c 'import json, sys; data = json.load(sys.stdin)["devices"]; devices = [(runtime, d["name"], d["udid"]) for runtime, items in data.items() if "iOS" in runtime for d in items if d.get("isAvailable") and d["name"].startswith("iPhone")]; print(sorted(devices)[-1][2] if devices else "")')
@@ -52,7 +64,8 @@ jobs:
           echo "Picked simulator $DEVICE_ID"
           echo "id=$DEVICE_ID" >> "$GITHUB_OUTPUT"
 
-      - name: Build for simulator
+      - name: Build tests for simulator
+        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_tests == true)
         run: |
           set -o pipefail
           xcodebuild build-for-testing \
@@ -66,6 +79,7 @@ jobs:
             -quiet
 
       - name: Run unit tests
+        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_tests == true)
         run: |
           set -o pipefail
           xcodebuild test-without-building \
@@ -77,6 +91,7 @@ jobs:
             -quiet
 
       - name: Archive unsigned device build
+        if: github.event_name != 'pull_request'
         run: |
           set -o pipefail
           xcodebuild archive \
@@ -92,7 +107,8 @@ jobs:
             DEVELOPMENT_TEAM="" \
             -quiet
 
-      - name: Package artifacts
+      - name: Package IPA
+        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           APP_PATH="build/LocalAgent.xcarchive/Products/Applications/LocalAgent.app"
@@ -100,21 +116,13 @@ jobs:
           mkdir -p build/ipa/Payload dist
           cp -R "$APP_PATH" build/ipa/Payload/LocalAgent.app
           (cd build/ipa && zip -qry ../../dist/LocalAgent-unsigned.ipa Payload)
-          (cd build/DerivedData/Build/Products/Debug-iphonesimulator && zip -qry "$GITHUB_WORKSPACE/dist/LocalAgent-simulator.zip" LocalAgent.app)
           ls -lh dist
 
       - name: Upload IPA
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: LocalAgent-unsigned-ipa
           path: dist/LocalAgent-unsigned.ipa
           if-no-files-found: error
           retention-days: 30
-
-      - name: Upload simulator app
-        uses: actions/upload-artifact@v4
-        with:
-          name: LocalAgent-simulator-app
-          path: dist/LocalAgent-simulator.zip
-          if-no-files-found: error
-          retention-days: 14
