@@ -62,6 +62,7 @@ struct ToolActivity: Codable, Hashable, Identifiable, Sendable {
     var status: ToolActivityStatus
     var resultSummary: String?
     var resultPreview: String?
+    var researchTrace: [ResearchTraceEvent]?
     var sources: [SourceReference]
     let startedAt: Date
     var finishedAt: Date?
@@ -76,6 +77,7 @@ struct ToolActivity: Codable, Hashable, Identifiable, Sendable {
         status: ToolActivityStatus = .running,
         resultSummary: String? = nil,
         resultPreview: String? = nil,
+        researchTrace: [ResearchTraceEvent]? = nil,
         sources: [SourceReference] = [],
         startedAt: Date = Date(),
         finishedAt: Date? = nil,
@@ -89,6 +91,7 @@ struct ToolActivity: Codable, Hashable, Identifiable, Sendable {
         self.status = status
         self.resultSummary = resultSummary
         self.resultPreview = resultPreview
+        self.researchTrace = researchTrace
         self.sources = sources
         self.startedAt = startedAt
         self.finishedAt = finishedAt

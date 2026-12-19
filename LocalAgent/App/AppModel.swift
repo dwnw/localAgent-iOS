@@ -686,6 +686,7 @@ final class AppModel {
                         question: prompt,
                         chatID: chatID,
                         messageID: assistantID,
+                        activityID: researchActivityID,
                         research: currentResearch
                     )
                     if let updated = repairOutcome.updatedResearch {
@@ -843,6 +844,17 @@ final class AppModel {
                             )
                         }
                     },
+                    onEvent: { [weak self] event in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.appendResearchActivityEvent(
+                                chatID: chatID,
+                                messageID: messageID,
+                                activityID: activityID,
+                                event: event
+                            )
+                        }
+                    },
                     planner: planner
                 )
                 return PreResearchOutcome(result: result, error: nil)
@@ -889,10 +901,11 @@ final class AppModel {
                 status: .succeeded,
                 query: prompt,
                 summary: summary,
-                preview: AgentHarness.researchPreview(for: result).truncated(to: 2400),
+                preview: AgentHarness.researchPayload(for: result).previewText.truncated(to: 6000),
                 sources: AgentHarness.sourceReferences(for: result),
                 startedAt: startedAt,
-                finishedAt: finishedAt
+                finishedAt: finishedAt,
+                trace: result.trace
             )
             if settings.hapticsEnabled { Haptics.impact(.light) }
         } else {
@@ -923,29 +936,76 @@ final class AppModel {
         preview: String?,
         sources: [SourceReference],
         startedAt: Date,
-        finishedAt: Date?
+        finishedAt: Date?,
+        trace: [ResearchTraceEvent]? = nil
     ) {
-        let activity = ToolActivity(
-            id: activityID,
-            toolName: "deep_research",
-            displayName: "Deep research",
-            iconName: "globe.americas.fill",
-            detail: "“\(query.truncated(to: 120))”",
-            status: status,
-            resultSummary: summary,
-            resultPreview: preview,
-            sources: sources,
-            startedAt: startedAt,
-            finishedAt: finishedAt,
-            duration: finishedAt.map { $0.timeIntervalSince(startedAt) }
-        )
         chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
             if let index = message.toolActivities.firstIndex(where: { $0.id == activityID }) {
+                var activity = message.toolActivities[index]
+                activity.status = status
+                if let summary { activity.resultSummary = summary }
+                if let preview { activity.resultPreview = preview }
+                if !sources.isEmpty { activity.sources = sources }
+                if let trace { activity.researchTrace = trace }
+                activity.finishedAt = finishedAt
+                if let finishedAt {
+                    activity.duration = finishedAt.timeIntervalSince(activity.startedAt)
+                } else {
+                    activity.duration = nil
+                }
                 message.toolActivities[index] = activity
             } else {
+                let activity = ToolActivity(
+                    id: activityID,
+                    toolName: "deep_research",
+                    displayName: "Deep research",
+                    iconName: "globe.americas.fill",
+                    detail: "“\(query.truncated(to: 120))”",
+                    status: status,
+                    resultSummary: summary,
+                    resultPreview: preview,
+                    researchTrace: trace,
+                    sources: sources,
+                    startedAt: startedAt,
+                    finishedAt: finishedAt,
+                    duration: finishedAt.map { $0.timeIntervalSince(startedAt) }
+                )
                 message.toolActivities.append(activity)
             }
             message.mergeSources(sources)
+        }
+    }
+
+    private func appendResearchActivityEvent(
+        chatID: UUID,
+        messageID: UUID,
+        activityID: UUID,
+        event: ResearchTraceEvent
+    ) {
+        var didChange = false
+        chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
+            guard let index = message.toolActivities.firstIndex(where: { $0.id == activityID }) else { return }
+            var trace = message.toolActivities[index].researchTrace ?? []
+            let alreadyPresent = trace.contains {
+                $0.timestamp == event.timestamp && $0.phase == event.phase && $0.detail == event.detail
+            }
+            if !alreadyPresent {
+                trace.append(event)
+                message.toolActivities[index].researchTrace = trace
+                didChange = true
+            }
+            if event.phase == "source", let urlString = event.url, let url = URL(string: urlString) {
+                let title = event.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedTitle = (title?.isEmpty == false ? title! : urlString)
+                let reference = SourceReference(title: resolvedTitle, url: url)
+                if !message.toolActivities[index].sources.contains(where: { $0.url == url }) {
+                    message.toolActivities[index].sources.append(reference)
+                }
+                message.mergeSources([reference])
+            }
+        }
+        if didChange {
+            scrollTick &+= 1
         }
     }
 
@@ -960,6 +1020,7 @@ final class AppModel {
         question: String,
         chatID: UUID,
         messageID: UUID,
+        activityID: UUID,
         research: ResearchResult
     ) async -> AnswerRepairOutcome {
         var outcome = AnswerRepairOutcome()
@@ -972,17 +1033,19 @@ final class AppModel {
         isVerifyingAnswer = true
         defer { isVerifyingAnswer = false }
 
+        func recordTrace(_ phase: String, _ detail: String) {
+            let event = ResearchTraceEvent(timestamp: Date(), phase: phase, detail: detail)
+            outcome.traceEvents.append(event)
+            appendResearchActivityEvent(chatID: chatID, messageID: messageID, activityID: activityID, event: event)
+        }
+
         var currentResearch = research
         let deterministic = AgentHarness.verifyAnswer(draft, research: currentResearch)
         var issues = deterministic.issues
         var critique: AgentHarness.AnswerCritique?
         if let result = await engine.critiqueAnswer(question: question, draft: draft, research: currentResearch) {
             critique = result
-            outcome.traceEvents.append(ResearchTraceEvent(
-                timestamp: Date(),
-                phase: "model-verify",
-                detail: result.summary
-            ))
+            recordTrace("model-verify", result.summary)
             if !result.satisfied {
                 issues.append(contentsOf: result.issues.isEmpty
                     ? ["The answer does not fully satisfy the user's question or evidence."]
@@ -998,33 +1061,30 @@ final class AppModel {
 
         if let critique,
            critique.needsMoreResearch,
-           !critique.suggestedQueries.isEmpty,
            !(isStopping || Task.isCancelled) {
-            outcome.traceEvents.append(ResearchTraceEvent(
-                timestamp: Date(),
-                phase: "gap-plan",
-                detail: "Verifier requested more research: \(critique.suggestedQueries.joined(separator: " | "))"
-            ))
-            if let expanded = await runFollowUpResearch(question: question, research: currentResearch, critique: critique) {
+            let gapDetail = critique.suggestedQueries.isEmpty
+                ? "Verifier requested more research: \(critique.issues.joined(separator: "; "))"
+                : "Verifier requested more research: \(critique.suggestedQueries.joined(separator: " | "))"
+            recordTrace("gap-plan", gapDetail)
+            if let expanded = await runFollowUpResearch(
+                question: question,
+                research: currentResearch,
+                critique: critique,
+                chatID: chatID,
+                messageID: messageID,
+                activityID: activityID
+            ) {
                 let added = expanded.sources.count - currentResearch.sources.count
                 currentResearch = expanded
                 outcome.updatedResearch = expanded
-                outcome.traceEvents.append(ResearchTraceEvent(
-                    timestamp: Date(),
-                    phase: "re-research",
-                    detail: "Expanded evidence with \(added) additional source(s) after verification."
-                ))
+                recordTrace("re-research", "Expanded evidence with \(added) additional source(s) after verification.")
                 let missingNote = critique.issues.isEmpty
                     ? "Additional research was gathered after verification; rewrite the answer using the expanded evidence."
                     : "Additional research was gathered after verification; rewrite the answer using the expanded evidence and cover the missing details: \(critique.issues.joined(separator: "; "))"
                 repairIssues.append(missingNote)
                 repairIssues = Self.deduplicatedIssues(repairIssues)
             } else {
-                outcome.traceEvents.append(ResearchTraceEvent(
-                    timestamp: Date(),
-                    phase: "re-research",
-                    detail: "Follow-up research did not add new sources."
-                ))
+                recordTrace("re-research", "Follow-up research did not add new sources.")
             }
         }
 
@@ -1041,11 +1101,7 @@ final class AppModel {
             settings: settings
         ) else {
             outcome.remainingIssues = fallbackUserIssues
-            outcome.traceEvents.append(ResearchTraceEvent(
-                timestamp: Date(),
-                phase: "repair",
-                detail: "Repair completion unavailable; keeping draft with verification issues."
-            ))
+            recordTrace("repair", "Repair completion unavailable; keeping draft with verification issues.")
             return outcome
         }
         guard !(isStopping || Task.isCancelled) else {
@@ -1060,11 +1116,7 @@ final class AppModel {
 
         var afterIssues = AgentHarness.verifyAnswer(cleaned, research: currentResearch).issues
         if let critiqueAfter = await engine.critiqueAnswer(question: question, draft: cleaned, research: currentResearch) {
-            outcome.traceEvents.append(ResearchTraceEvent(
-                timestamp: Date(),
-                phase: "model-verify",
-                detail: "After repair — \(critiqueAfter.summary)"
-            ))
+            recordTrace("model-verify", "After repair — \(critiqueAfter.summary)")
             if !critiqueAfter.satisfied {
                 afterIssues.append(contentsOf: critiqueAfter.issues)
             }
@@ -1077,19 +1129,11 @@ final class AppModel {
             }
             outcome.repaired = true
             outcome.remainingIssues = afterIssues
-            outcome.traceEvents.append(ResearchTraceEvent(
-                timestamp: Date(),
-                phase: "repair",
-                detail: "Draft answer repaired after verification."
-            ))
+            recordTrace("repair", "Draft answer repaired after verification.")
             scrollTick &+= 1
         } else {
             outcome.remainingIssues = userIssues.isEmpty ? afterIssues : userIssues
-            outcome.traceEvents.append(ResearchTraceEvent(
-                timestamp: Date(),
-                phase: "repair",
-                detail: "Repair did not improve verification; keeping original draft."
-            ))
+            recordTrace("repair", "Repair did not improve verification; keeping original draft.")
         }
         return outcome
     }
@@ -1097,7 +1141,10 @@ final class AppModel {
     private func runFollowUpResearch(
         question: String,
         research: ResearchResult,
-        critique: AgentHarness.AnswerCritique
+        critique: AgentHarness.AnswerCritique,
+        chatID: UUID,
+        messageID: UUID,
+        activityID: UUID
     ) async -> ResearchResult? {
         defer { researchStatus = nil }
         let compact = selectedModel.id == "gemma-4-e2b"
@@ -1128,19 +1175,24 @@ final class AppModel {
         let issueText = critique.issues.isEmpty
             ? "The answer did not fully satisfy the question."
             : critique.issues.joined(separator: "; ")
+        let suggestedLines = critique.suggestedQueries.isEmpty
+            ? "(none suggested — choose targeted follow-up queries)"
+            : critique.suggestedQueries.map { "- \($0)" }.joined(separator: "\n")
         let guidance = """
         The draft answer failed verification. Fill these gaps with additional web research:
         \(issueText)
 
         Suggested queries:
-        \(critique.suggestedQueries.map { "- \($0)" }.joined(separator: "\n"))
+        \(suggestedLines)
 
         Do not repeat searches that were already run unless necessary. Focus on finding the missing details.
         """
+        let suggestedQueryText = critique.suggestedQueries.joined(separator: " ")
+        let fallbackQuery = suggestedQueryText.isEmpty ? question : "\(question) \(suggestedQueryText)"
         let request = ResearchRequest(
             question: question,
             conversationContext: "Existing research question: \(research.query)\nExisting focus: \(research.aspects.joined(separator: ", "))\n\n\(guidance)",
-            fallbackQuery: "\(question) \(critique.suggestedQueries.joined(separator: " "))",
+            fallbackQuery: fallbackQuery,
             previousResearch: research,
             maxSources: 3,
             compact: compact,
@@ -1157,6 +1209,17 @@ final class AppModel {
                     Task { @MainActor [weak self] in
                         guard let self, self.isVerifyingAnswer else { return }
                         self.researchStatus = status
+                    }
+                },
+                onEvent: { [weak self] event in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.appendResearchActivityEvent(
+                            chatID: chatID,
+                            messageID: messageID,
+                            activityID: activityID,
+                            event: event
+                        )
                     }
                 },
                 planner: planner

@@ -243,26 +243,55 @@ struct ToolActivitySection: View {
                     .buttonStyle(.plain)
 
                     if expandedIDs.contains(activity.id) {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 10) {
                             if !activity.detail.isEmpty {
                                 Text(activity.detail)
                                     .font(.footnote)
                                     .foregroundStyle(Theme.secondaryLabel)
-                                    .lineLimit(4)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
+
+                            if activity.toolName == "deep_research" {
+                                if let trace = activity.researchTrace, !trace.isEmpty {
+                                    ResearchTraceTimeline(events: trace)
+                                } else if activity.status == .running {
+                                    HStack(spacing: 7) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(Theme.secondaryLabel)
+                                        Text("Waiting for the first research step…")
+                                            .font(.footnote)
+                                            .foregroundStyle(Theme.secondaryLabel)
+                                    }
+                                    .padding(.vertical, 3)
+                                }
+
+                                if !activity.sources.isEmpty {
+                                    ResearchVisitedSources(sources: activity.sources)
+                                }
+                            }
+
                             if let preview = activity.resultPreview, !preview.isEmpty {
-                                Text(preview)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(Theme.secondaryLabel)
-                                    .lineSpacing(2)
-                                    .lineLimit(10)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(Theme.secondaryBackground)
-                                    )
+                                VStack(alignment: .leading, spacing: 4) {
+                                    if activity.toolName == "deep_research" {
+                                        Text("Evidence preview")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(Theme.tertiaryLabel)
+                                    }
+                                    Text(preview)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(Theme.secondaryLabel)
+                                        .lineSpacing(2)
+                                        .lineLimit(activity.toolName == "deep_research" ? nil : 10)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(10)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .fill(Theme.secondaryBackground)
+                                        )
+                                }
                             }
                         }
                         .padding(.leading, 23)
@@ -318,6 +347,156 @@ struct ToolActivitySection: View {
             return "\(activity.displayName) · \(summary)"
         }
         return activity.displayName
+    }
+}
+
+// MARK: - Research trace timeline
+
+struct ResearchTraceTimeline: View {
+    let events: [ResearchTraceEvent]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ForEach(Array(events.enumerated()), id: \.offset) { _, event in
+                ResearchTraceEventRow(event: event)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Theme.secondaryBackground)
+        )
+    }
+}
+
+struct ResearchTraceEventRow: View {
+    let event: ResearchTraceEvent
+
+    private var appearance: (icon: String, label: String, color: Color) {
+        switch event.phase {
+        case "thought":
+            return ("sparkles", "Thinking", Theme.accent)
+        case "start":
+            return ("play.circle", "Research started", Theme.secondaryLabel)
+        case "state":
+            return ("clock.arrow.circlepath", "Prior research", Theme.secondaryLabel)
+        case "model-plan":
+            return ("list.bullet.rectangle", "Planner decision", Theme.accent)
+        case "search":
+            return ("magnifyingglass", "Search", Theme.accent)
+        case "source":
+            return ("globe", "Read page", Theme.green)
+        case "skip":
+            return ("arrow.uturn.forward", "Skipped", Theme.tertiaryLabel)
+        case "fetch-failed":
+            return ("exclamationmark.triangle", "Fetch failed", Theme.orange)
+        case "round":
+            return ("arrow.triangle.2.circlepath", "Evidence round", Theme.secondaryLabel)
+        case "agent-expand":
+            return ("plus.magnifyingglass", "Expand evidence", Theme.accent)
+        case "agent-rescue":
+            return ("arrow.triangle.branch", "Gap search", Theme.accent)
+        case "agent-finish":
+            return ("checkmark.circle", "Finished", Theme.green)
+        case "budget":
+            return ("clock", "Budget", Theme.orange)
+        case "fallback-plan":
+            return ("wand.and.stars", "Fallback plan", Theme.orange)
+        case "evidence":
+            return ("doc.on.doc", "Evidence selected", Theme.green)
+        case "model-verify":
+            return ("checkmark.seal", "Verify answer", Theme.accent)
+        case "gap-plan":
+            return ("scope", "Research gap", Theme.orange)
+        case "re-research":
+            return ("arrow.clockwise.circle", "Follow-up research", Theme.accent)
+        case "repair":
+            return ("wand.and.rays", "Repair answer", Theme.accent)
+        default:
+            return ("circle", event.phase.capitalized, Theme.secondaryLabel)
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: appearance.icon)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(appearance.color)
+                .frame(width: 16, height: 16)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 7) {
+                    Text(appearance.label)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appearance.color)
+                    if let urlString = event.url, let url = URL(string: urlString) {
+                        Link(destination: url) {
+                            HStack(spacing: 2) {
+                                Text(url.host?.replacingOccurrences(of: "www.", with: "") ?? urlString)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 8, weight: .semibold))
+                            }
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Theme.accent)
+                        }
+                    }
+                }
+                if !event.detail.isEmpty {
+                    Text(event.detail)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(event.phase == "thought" ? Theme.secondaryLabel : Theme.label)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+}
+
+struct ResearchVisitedSources: View {
+    let sources: [SourceReference]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Sites read")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Theme.tertiaryLabel)
+            ForEach(sources) { source in
+                Link(destination: source.url) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.secondaryLabel)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(source.title)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(Theme.label)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Text(source.domain)
+                                .font(.caption2)
+                                .foregroundStyle(Theme.secondaryLabel)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Theme.tertiaryLabel)
+                            .padding(.top, 2)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Theme.secondaryBackground.opacity(0.65))
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 }
 

@@ -496,6 +496,22 @@ struct ResearchTraceEvent: Codable, Hashable, Sendable {
     let timestamp: Date
     let phase: String
     let detail: String
+    let url: String?
+    let title: String?
+
+    init(
+        timestamp: Date = Date(),
+        phase: String,
+        detail: String,
+        url: String? = nil,
+        title: String? = nil
+    ) {
+        self.timestamp = timestamp
+        self.phase = phase
+        self.detail = detail
+        self.url = url
+        self.title = title
+    }
 }
 
 struct ResearchPlanStep: Equatable, Sendable {
@@ -711,6 +727,7 @@ struct ResearchService: Sendable {
     func run(
         request: ResearchRequest,
         onProgress: @escaping @Sendable (String) -> Void = { _ in },
+        onEvent: (@Sendable (ResearchTraceEvent) -> Void)? = nil,
         planner: (@Sendable (ResearchObservation) async -> ResearchPlanStep?)? = nil
     ) async throws -> ResearchResult {
         let startedAt = Date()
@@ -729,8 +746,16 @@ struct ResearchService: Sendable {
         var missing: [String] = []
         var trace: [ResearchTraceEvent] = []
 
-        func record(_ phase: String, _ detail: String) {
-            trace.append(ResearchTraceEvent(timestamp: Date(), phase: phase, detail: detail))
+        func record(_ phase: String, _ detail: String, url: String? = nil, title: String? = nil) {
+            let event = ResearchTraceEvent(
+                timestamp: Date(),
+                phase: phase,
+                detail: detail,
+                url: url,
+                title: title
+            )
+            trace.append(event)
+            onEvent?(event)
         }
 
         record("start", "Question: \(question.truncated(to: 240))")
@@ -895,9 +920,12 @@ struct ResearchService: Sendable {
                     let urlSummary = urls.isEmpty ? "none" : urls.joined(separator: " | ")
                     let focusSummary = stepFocus.isEmpty ? "none" : stepFocus.joined(separator: ", ")
                     let missingSummary = stepMissing.isEmpty ? "none" : stepMissing.joined(separator: ", ")
+                    if !thought.isEmpty {
+                        record("thought", thought)
+                    }
                     record(
                         "model-plan",
-                        "Thought: \(thought.isEmpty ? "(none)" : thought) | searches: \(querySummary) | fetch: \(urlSummary) | focus: \(focusSummary) | missing: \(missingSummary) | done: \(step.done)"
+                        "searches: \(querySummary) | fetch: \(urlSummary) | focus: \(focusSummary) | missing: \(missingSummary) | done: \(step.done)"
                     )
                     if queries.isEmpty && urls.isEmpty {
                         if step.done {
@@ -1022,7 +1050,23 @@ struct ResearchService: Sendable {
                     candidateResults.append(item)
                 }
                 if !tagged.isEmpty { sawSearchResults = true }
-                record("search", "\(tagged.count) results for \(queries.count) queries")
+                var searchLines: [String] = []
+                for (queryIndex, query) in queries.enumerated() {
+                    let matches = tagged
+                        .filter { $0.queryIndex == queryIndex }
+                        .map(\.result)
+                    if matches.isEmpty {
+                        searchLines.append("\(query) → no results")
+                    } else {
+                        let topTitles = matches.prefix(3).map { result -> String in
+                            let host = URL(string: result.url)?.host?
+                                .replacingOccurrences(of: "www.", with: "") ?? ""
+                            return host.isEmpty ? result.title : "\(result.title) (\(host))"
+                        }.joined(separator: "; ")
+                        searchLines.append("\(query) → \(matches.count) results: \(topTitles)")
+                    }
+                }
+                record("search", searchLines.joined(separator: "\n"))
             }
 
             let remainingSourceBudget = max(0, newSourceLimit - sourcesAddedThisRun)
@@ -1103,6 +1147,8 @@ struct ResearchService: Sendable {
                 let published: String?
                 var candidates: [String] = []
 
+                var usedSnippetFallback = false
+
                 if let page {
                     let urlKey = page.url.absoluteString.lowercased()
                     if existingURLs.contains(urlKey)
@@ -1113,6 +1159,7 @@ struct ResearchService: Sendable {
                     let signature = ResearchEvidence.contentSignature(from: page.text)
                     if !contentSignatures.isEmpty, !signature.isEmpty,
                        contentSignatures.contains(where: { ResearchPlanner.jaccard($0, signature) > 0.68 }) {
+                        record("skip", "Skipped near-duplicate page \(page.url.absoluteString)", url: page.url.absoluteString)
                         continue
                     }
                     if !signature.isEmpty { contentSignatures.append(signature) }
@@ -1123,7 +1170,10 @@ struct ResearchService: Sendable {
                     published = page.publishedDate
                     candidates = ResearchEvidence.passages(from: page.text)
                 } else {
-                    guard item.queryIndex >= 0 else { continue }
+                    guard item.queryIndex >= 0 else {
+                        record("fetch-failed", "Could not read \(item.result.url)", url: item.result.url, title: item.result.title)
+                        continue
+                    }
                     title = item.result.title
                     urlString = item.result.url
                     if existingURLs.contains(urlString.lowercased())
@@ -1136,6 +1186,7 @@ struct ResearchService: Sendable {
                     let snippet = item.result.snippet.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !snippet.isEmpty {
                         candidates = [snippet.truncated(to: 500)]
+                        usedSnippetFallback = true
                     }
                 }
 
@@ -1150,6 +1201,10 @@ struct ResearchService: Sendable {
                     published: published,
                     candidates: candidates
                 ))
+                let sourceDetail = usedSnippetFallback
+                    ? "[\(drafts.count)] \(resolvedTitle) — \(urlString) · snippet fallback"
+                    : "[\(drafts.count)] \(resolvedTitle) — \(urlString) · \(candidates.count) passages"
+                record("source", sourceDetail, url: urlString, title: resolvedTitle)
                 sourcesAddedThisRun += 1
                 addedThisRound += 1
             }
@@ -1179,7 +1234,7 @@ struct ResearchService: Sendable {
             if !newHighlights.isEmpty { highlights = newHighlights }
             record(
                 "round",
-                "Round \(round + 1): read \(addedThisRound) new pages, \(sources.count) sources total, \(highlights.count) highlights"
+                "Round \(round + 1): read \(addedThisRound) new pages · \(sources.count) sources · \(evidenceCharacterCount()) evidence chars · \(highlights.count) highlights"
             )
 
             round += 1

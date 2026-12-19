@@ -1,10 +1,122 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 private struct BottomAnchorKey: PreferenceKey {
     static var defaultValue: CGFloat { 0 }
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
+    }
+}
+
+/// Observes the underlying `UIScrollView` pan gesture so streaming auto-follow
+/// stops immediately when the user drags, even during deceleration. SwiftUI's
+/// own drag gestures can miss scroll-view pans and cause the transcript to snap
+/// back to the bottom while tokens stream.
+private struct ScrollInteractionObserver: UIViewRepresentable {
+    var onInteractionChange: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onInteractionChange: onInteractionChange)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        context.coordinator.attach(from: view)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onInteractionChange = onInteractionChange
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class Coordinator: NSObject {
+        var onInteractionChange: (Bool) -> Void
+        private weak var scrollView: UIScrollView?
+        private var isInteracting = false
+        private var attempts = 0
+        private var isWaitingForDeceleration = false
+
+        init(onInteractionChange: @escaping (Bool) -> Void) {
+            self.onInteractionChange = onInteractionChange
+        }
+
+        func attach(from view: UIView) {
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view else { return }
+                var candidate = view.superview
+                while let current = candidate {
+                    if let scrollView = current as? UIScrollView {
+                        self.observe(scrollView)
+                        return
+                    }
+                    candidate = current.superview
+                }
+                self.attempts += 1
+                if self.attempts < 12 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self, weak view] in
+                        guard let self, let view else { return }
+                        self.attach(from: view)
+                    }
+                }
+            }
+        }
+
+        func detach() {
+            scrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
+            scrollView = nil
+        }
+
+        private func observe(_ scrollView: UIScrollView) {
+            self.scrollView = scrollView
+            scrollView.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
+        }
+
+        @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+            switch gesture.state {
+            case .began, .changed:
+                setInteracting(true)
+            case .ended, .cancelled, .failed:
+                pollDeceleration()
+            default:
+                break
+            }
+        }
+
+        private func pollDeceleration() {
+            if isWaitingForDeceleration { return }
+            isWaitingForDeceleration = true
+            scheduleDecelerationCheck()
+        }
+
+        private func scheduleDecelerationCheck() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                guard let self else { return }
+                if let scrollView = self.scrollView, scrollView.isDragging || scrollView.isDecelerating {
+                    self.scheduleDecelerationCheck()
+                } else {
+                    self.isWaitingForDeceleration = false
+                    self.setInteracting(false)
+                }
+            }
+        }
+
+        private func setInteracting(_ active: Bool) {
+            guard isInteracting != active else { return }
+            isInteracting = active
+            if Thread.isMainThread {
+                onInteractionChange(active)
+            } else {
+                let callback = onInteractionChange
+                DispatchQueue.main.async { callback(active) }
+            }
+        }
     }
 }
 
@@ -22,7 +134,7 @@ struct ChatView: View {
     @State private var isNearBottom = true
     @State private var autoFollow = true
     @State private var forceScroll = false
-    @State private var userDragged = false
+    @State private var isUserScrolling = false
     @State private var scrollNudge = 0
     @FocusState private var composerFocused: Bool
 
@@ -99,7 +211,7 @@ struct ChatView: View {
             isNearBottom = true
             autoFollow = true
             forceScroll = true
-            userDragged = false
+            isUserScrolling = false
             composerText = ""
             composerFocused = false
         }
@@ -108,7 +220,7 @@ struct ChatView: View {
                 forceScroll = true
                 autoFollow = true
                 isNearBottom = true
-                userDragged = false
+                isUserScrolling = false
                 scrollNudge &+= 1
             }
         }
@@ -117,7 +229,7 @@ struct ChatView: View {
                 forceScroll = true
                 autoFollow = true
                 isNearBottom = true
-                userDragged = false
+                isUserScrolling = false
                 scrollNudge &+= 1
             }
         }
@@ -236,67 +348,73 @@ struct ChatView: View {
         GeometryReader { geometry in
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 22) {
-                        ForEach(chat.messages) { message in
-                            MessageRow(message: message)
-                                .id(message.id)
+                    VStack(spacing: 0) {
+                        ScrollInteractionObserver { interacting in
+                            handleScrollInteraction(interacting)
                         }
+                        .frame(height: 0)
 
-                        if app.isCompacting {
-                            CompactionProgressRow(status: app.compactionStatus ?? "Compacting conversation…")
+                        LazyVStack(alignment: .leading, spacing: 22) {
+                            ForEach(chat.messages) { message in
+                                MessageRow(message: message)
+                                    .id(message.id)
+                            }
+
+                            if app.isCompacting {
+                                CompactionProgressRow(status: app.compactionStatus ?? "Compacting conversation…")
+                            }
+
+                            Color.clear
+                                .frame(height: 1)
+                                .id(bottomID)
+                                .background(
+                                    GeometryReader { marker in
+                                        Color.clear.preference(
+                                            key: BottomAnchorKey.self,
+                                            value: marker.frame(in: .named("chatScroll")).maxY
+                                        )
+                                    }
+                                )
                         }
-
-                        Color.clear
-                            .frame(height: 1)
-                            .id(bottomID)
-                            .background(
-                                GeometryReader { marker in
-                                    Color.clear.preference(
-                                        key: BottomAnchorKey.self,
-                                        value: marker.frame(in: .named("chatScroll")).maxY
-                                    )
-                                }
-                            )
+                        .padding(.horizontal, 16)
+                        .padding(.top, 14)
+                        .padding(.bottom, 20)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 14)
-                    .padding(.bottom, 20)
                 }
                 .coordinateSpace(name: "chatScroll")
-                .defaultScrollAnchor(.bottom)
                 .scrollDismissesKeyboard(.interactively)
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 8)
-                        .onChanged { value in
-                            guard abs(value.translation.height) > abs(value.translation.width),
-                                  abs(value.translation.height) > 6 else { return }
-                            // Any manual scroll immediately pauses streaming
-                            // auto-follow so the transcript never fights the finger.
-                            if !userDragged {
-                                userDragged = true
-                                autoFollow = false
-                                forceScroll = false
-                            }
-                        }
-                        .onEnded { value in
-                            guard abs(value.translation.height) > abs(value.translation.width) else { return }
-                            userDragged = false
-                            if isNearBottom {
-                                autoFollow = true
-                            }
-                        }
-                )
                 .onPreferenceChange(BottomAnchorKey.self) { bottomY in
                     let near = bottomY <= geometry.size.height + 110
                     if near {
                         if !isNearBottom { isNearBottom = true }
-                        if !userDragged { autoFollow = true }
-                    } else if !app.isBusy || userDragged {
-                        // While the model is generating, growing content also moves
-                        // this anchor. Only a user drag should pause auto-follow.
+                        if !isUserScrolling { autoFollow = true }
+                    } else if !app.isBusy || isUserScrolling {
+                        // While generating at the bottom, growing content moves
+                        // this anchor; only an actual user scroll pauses follow.
                         if isNearBottom { isNearBottom = false }
                         autoFollow = false
                         forceScroll = false
+                    }
+                }
+                .onAppear {
+                    isNearBottom = true
+                    autoFollow = true
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(bottomID, anchor: .bottom)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        guard self.autoFollow, !self.isUserScrolling else { return }
+                        proxy.scrollTo(bottomID, anchor: .bottom)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        guard self.autoFollow, !self.isUserScrolling else { return }
+                        proxy.scrollTo(bottomID, anchor: .bottom)
+                    }
+                }
+                .onChange(of: geometry.size.height) { _, _ in
+                    guard autoFollow, !isUserScrolling else { return }
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(bottomID, anchor: .bottom)
                     }
                 }
                 .onChange(of: app.scrollTick) { _, _ in
@@ -311,7 +429,7 @@ struct ChatView: View {
                             isNearBottom = true
                             autoFollow = true
                             forceScroll = false
-                            userDragged = false
+                            isUserScrolling = false
                             withAnimation(.easeOut(duration: 0.2)) {
                                 proxy.scrollTo(bottomID, anchor: .bottom)
                             }
@@ -334,8 +452,23 @@ struct ChatView: View {
         }
     }
 
+    private func handleScrollInteraction(_ interacting: Bool) {
+        if interacting {
+            if !isUserScrolling {
+                isUserScrolling = true
+                autoFollow = false
+                forceScroll = false
+            }
+        } else {
+            isUserScrolling = false
+            if isNearBottom {
+                autoFollow = true
+            }
+        }
+    }
+
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        guard !userDragged, autoFollow || forceScroll else { return }
+        guard !isUserScrolling, autoFollow || forceScroll else { return }
         proxy.scrollTo(bottomID, anchor: .bottom)
         forceScroll = false
     }
@@ -522,7 +655,7 @@ struct ChatView: View {
         forceScroll = true
         autoFollow = true
         isNearBottom = true
-        userDragged = false
+        isUserScrolling = false
         let sent = app.sendMessage(text)
         if sent {
             if clearComposer { composerText = "" }
