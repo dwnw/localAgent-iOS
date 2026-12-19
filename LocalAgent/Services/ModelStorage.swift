@@ -164,4 +164,44 @@ enum ModelStorage {
     static func clearResumeData(for modelID: String) {
         deleteFile(at: resumeDataURL(for: modelID))
     }
+
+    // MARK: Engine caches
+
+    /// Storage currently available for important app data (bytes).
+    static func availableStorageBytes(at url: URL = engineCacheDirectory) -> Int64 {
+        guard let values = try? url.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ]) else { return 0 }
+        var capacity = Int64.max
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            capacity = min(capacity, important)
+        }
+        if let standard = values.volumeAvailableCapacity, standard > 0 {
+            capacity = min(capacity, Int64(standard))
+        }
+        return capacity == .max ? 0 : capacity
+    }
+
+    /// Deletes regenerable XNNPACK weight cache files (each can be multiple GB)
+    /// and returns the number of bytes reclaimed. LiteRT/XNNPACK aborts the
+    /// process if it cannot write one of these cache files, so we reclaim them
+    /// before CPU loads when storage is tight.
+    @discardableResult
+    static func removeXNNPackWeightCaches(in directory: URL = engineCacheDirectory) -> Int64 {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var reclaimed: Int64 = 0
+        for url in files where url.lastPathComponent.hasSuffix(".xnnpack_cache") {
+            let size = fileSize(at: url) ?? 0
+            if (try? fm.removeItem(at: url)) != nil {
+                reclaimed += size
+            }
+        }
+        return reclaimed
+    }
 }

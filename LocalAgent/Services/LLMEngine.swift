@@ -262,6 +262,25 @@ final class LLMEngine {
             }
         }
 
+        // XNNPACK's persistent weight cache for large CPU models can be several
+        // GB. XNNPACK aborts the process if writing that file fails, so keep
+        // enough headroom, reclaim stale XNNPACK caches when needed, and fall
+        // back to `:nocache` when storage is still tight.
+        let modelFileSize: Int
+        if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
+           let size = values.fileSize {
+            modelFileSize = size
+        } else {
+            modelFileSize = 0
+        }
+        let modelBytes = max(Int64(modelFileSize), model.sizeBytes)
+        let requiredCacheBytes = modelBytes + 1_073_741_824
+        var availableBytes = ModelStorage.availableStorageBytes()
+        if modelBytes > 0, availableBytes < requiredCacheBytes {
+            availableBytes += ModelStorage.removeXNNPackWeightCaches()
+        }
+        let disableCPUWeightCache = modelBytes > 0 && availableBytes < requiredCacheBytes
+
         var lastError: Error?
         for attempt in attempts {
             guard token == loadToken else { return }
@@ -269,11 +288,14 @@ final class LLMEngine {
                 let speculative: SpeculativeDecodingConfig? = attempt.usesSpeculative
                     ? SpeculativeDecodingConfig(mode: .adaptive)
                     : nil
+                let cacheDir = (!attempt.isGPU && disableCPUWeightCache)
+                    ? ":nocache"
+                    : options.engineCachePath
                 let config = try EngineConfig(
                     modelPath: fileURL.path,
                     backend: attempt.backend,
                     maxNumTokens: appliedContext,
-                    cacheDir: options.engineCachePath,
+                    cacheDir: cacheDir,
                     speculativeDecodingConfig: speculative
                 )
                 let candidate = Engine(engineConfig: config)
@@ -305,6 +327,9 @@ final class LLMEngine {
                 }
                 if specAllowed && !attempt.usesSpeculative && attempt.label != "CPU" {
                     notes.append("MTP speculative decoding was unavailable for this bundle.")
+                }
+                if !attempt.isGPU && disableCPUWeightCache {
+                    notes.append("CPU weight cache was skipped because free storage is low. Free up space for faster CPU loading.")
                 }
                 fallbackNote = notes.isEmpty ? nil : notes.joined(separator: " ")
                 loadTask = nil

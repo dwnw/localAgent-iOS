@@ -326,6 +326,21 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(decoded.toolActivities.count, 1)
     }
 
+    func testRemovingXNNPackCachesOnlyDeletesWeightCacheFiles() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalAgentTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = directory.appendingPathComponent("Qwen_mixed_int4.xnnpack_cache")
+        let keep = directory.appendingPathComponent("Qwen_mldrift_program_cache.bin")
+        try Data(repeating: 1, count: 1024).write(to: cache)
+        try Data(repeating: 2, count: 512).write(to: keep)
+
+        let reclaimed = ModelStorage.removeXNNPackWeightCaches(in: directory)
+        XCTAssertEqual(reclaimed, 1024)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keep.path))
+    }
+
     @MainActor
     func testStreamingTokenEstimateUsesStreamedBytes() {
         XCTAssertEqual(LLMEngine.estimatedTokens(streamedBytes: 0), 0)
