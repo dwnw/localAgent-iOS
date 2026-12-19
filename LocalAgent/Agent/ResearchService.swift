@@ -733,6 +733,7 @@ enum ResearchEvidence {
 enum ResearchError: LocalizedError {
     case noResults
     case noReadableSources
+    case notNeeded
 
     var errorDescription: String? {
         switch self {
@@ -740,6 +741,8 @@ enum ResearchError: LocalizedError {
             return "No web search results were found for that question. Try rephrasing it."
         case .noReadableSources:
             return "The pages found could not be read. Try a different question or search provider."
+        case .notNeeded:
+            return "No web research was needed for this question."
         }
     }
 }
@@ -897,37 +900,123 @@ struct ResearchService: Sendable {
                 )
             ]
         } else {
-            onProgress("Searching \(plan.searches.count) queries…")
-            let initialTagged = await searchAll(queries: plan.searches)
-            guard !initialTagged.isEmpty else { throw ResearchError.noResults }
-            record("search", "\(initialTagged.count) results for \(plan.searches.count) queries")
-            resolvedEntities = ResearchPlanner.refinedEntities(plan: plan, tagged: initialTagged)
-            let extraQueries = ResearchPlanner.refinementQueries(
-                plan: plan,
-                tagged: initialTagged,
-                year: yearString
-            )
-            var tagged = initialTagged
-            if !extraQueries.isEmpty && Date() < deadline {
-                onProgress("Resolving product names…")
-                let extraTagged = await searchAll(queries: extraQueries)
-                let offset = plan.searches.count
-                for item in extraTagged {
-                    tagged.append((queryIndex: offset + item.queryIndex, result: item.result))
+            var initialQueries: [String] = []
+            var initialURLs: [String] = []
+            var plannerProvidedInitialPlan = false
+
+            if let planner {
+                let observation = makeObservation(
+                    question: plan.originalQuery,
+                    round: 0,
+                    today: now,
+                    entities: plan.entities,
+                    plan: plan,
+                    missingAspects: [],
+                    missingEntities: [],
+                    searches: [],
+                    sources: [],
+                    searchResults: []
+                )
+                onProgress("Planning research…")
+                if let step = await planner(observation) {
+                    let thought = step.thought.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let queries = step.searchQueries
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    let urls = step.fetchURLs.compactMap { URLSafety.normalizedPublicURL(from: $0)?.absoluteString }
+                    record(
+                        "model-plan",
+                        "Initial plan | Thought: \(thought.isEmpty ? "(none)" : thought) | searches: \(queries.isEmpty ? "none" : queries.joined(separator: " | ")) | fetch: \(urls.isEmpty ? "none" : urls.joined(separator: " | ")) | done: \(step.done)"
+                    )
+                    if !queries.isEmpty || !urls.isEmpty {
+                        plannerProvidedInitialPlan = true
+                        initialQueries = Array(queries.prefix(4))
+                        initialURLs = Array(urls.prefix(2))
+                    } else if step.done {
+                        record("agent-finish", "Planner decided no web research is needed.")
+                        throw ResearchError.notNeeded
+                    }
                 }
-                allSearches.append(contentsOf: extraQueries)
-                record("refine", "Resolved \(resolvedEntities.joined(separator: " / ")) with \(extraQueries.count) follow-up queries")
-            } else if !extraQueries.isEmpty {
-                record("budget", "Skipped entity-refinement searches due to time budget")
             }
-            latestSearchResults = tagged.map(\.result)
-            roundSelected = selectSources(
-                from: tagged,
-                plan: plan,
-                limit: maxTotalSources,
-                currentYear: currentYear
-            )
-            guard !roundSelected.isEmpty else { throw ResearchError.noResults }
+
+            if !plannerProvidedInitialPlan {
+                initialQueries = plan.searches
+                record(
+                    "fallback-plan",
+                    planner == nil
+                        ? "No model planner available; using deterministic queries: \(plan.searches.joined(separator: " | "))"
+                        : "Planner returned no actions; using deterministic queries: \(plan.searches.joined(separator: " | "))"
+                )
+            }
+
+            onProgress(initialQueries.isEmpty ? "Fetching planned pages…" : "Searching \(initialQueries.count) queries…")
+            let initialTagged = initialQueries.isEmpty ? [] : await searchAll(queries: initialQueries)
+            allSearches = initialQueries
+            var tagged = initialTagged
+            latestSearchResults = initialTagged.map(\.result)
+            if !initialTagged.isEmpty {
+                record("search", "\(initialTagged.count) results for \(initialQueries.count) queries")
+            }
+            resolvedEntities = ResearchPlanner.refinedEntities(plan: plan, tagged: initialTagged)
+
+            if !plannerProvidedInitialPlan, !initialTagged.isEmpty {
+                let extraQueries = ResearchPlanner.refinementQueries(
+                    plan: plan,
+                    tagged: initialTagged,
+                    year: yearString
+                )
+                if !extraQueries.isEmpty && Date() < deadline {
+                    onProgress("Resolving product names…")
+                    let extraTagged = await searchAll(queries: extraQueries)
+                    let offset = initialQueries.count
+                    for item in extraTagged {
+                        tagged.append((queryIndex: offset + item.queryIndex, result: item.result))
+                    }
+                    allSearches.append(contentsOf: extraQueries)
+                    latestSearchResults = tagged.map(\.result)
+                    record("refine", "Resolved \(resolvedEntities.joined(separator: " / ")) with \(extraQueries.count) follow-up queries")
+                } else if !extraQueries.isEmpty {
+                    record("budget", "Skipped entity-refinement searches due to time budget")
+                }
+            }
+
+            var initialSelected: [RankedResult] = []
+            if !tagged.isEmpty {
+                initialSelected = selectSources(
+                    from: tagged,
+                    plan: plan,
+                    limit: maxTotalSources,
+                    currentYear: currentYear
+                )
+            }
+            for (index, urlString) in initialURLs.enumerated() where initialSelected.count < maxTotalSources {
+                guard let url = URL(string: urlString) else { continue }
+                let host = url.host?.replacingOccurrences(of: "www.", with: "") ?? urlString
+                initialSelected.append(RankedResult(
+                    result: SearchResult(title: host, url: urlString, snippet: ""),
+                    queryIndex: 10_000 + index,
+                    score: 100
+                ))
+            }
+
+            if initialSelected.isEmpty && plannerProvidedInitialPlan && !plan.searches.isEmpty {
+                record("fallback-plan", "Planner actions produced no usable sources; trying deterministic fallback queries")
+                let fallbackTagged = await searchAll(queries: plan.searches)
+                allSearches.append(contentsOf: plan.searches)
+                latestSearchResults = fallbackTagged.map(\.result)
+                initialSelected = selectSources(
+                    from: fallbackTagged,
+                    plan: plan,
+                    limit: maxTotalSources,
+                    currentYear: currentYear
+                )
+            }
+
+            if plannerProvidedInitialPlan {
+                record("agent-step", "Initial planner actions produced \(initialSelected.count) sources")
+            }
+            guard !initialSelected.isEmpty else { throw ResearchError.noResults }
+            roundSelected = initialSelected
         }
 
         let sourceBudget = max(600, Int(Double(safeBudget) * 0.7))
@@ -1049,6 +1138,7 @@ struct ResearchService: Sendable {
 
             var plannerQueries: [String] = []
             var plannerURLs: [String] = []
+            var plannerResponded = false
             if let planner {
                 let observation = makeObservation(
                     question: plan.originalQuery,
@@ -1056,8 +1146,8 @@ struct ResearchService: Sendable {
                     today: now,
                     entities: resolvedEntities,
                     plan: plan,
-                    missingAspects: missingAspects,
-                    missingEntities: missingEntities,
+                    missingAspects: [],
+                    missingEntities: [],
                     searches: allSearches,
                     sources: sources,
                     searchResults: latestSearchResults
@@ -1077,28 +1167,30 @@ struct ResearchService: Sendable {
                     plannerURLs = actionURLs.filter { !knownURLs.contains($0.lowercased()) }
                     plannerQueries = Array(plannerQueries.prefix(3))
                     plannerURLs = Array(plannerURLs.prefix(2))
-                    if step.done && plannerQueries.isEmpty && plannerURLs.isEmpty && !hasGaps {
+                    if step.done && plannerQueries.isEmpty && plannerURLs.isEmpty {
                         record("agent-finish", "Planner decided the evidence is sufficient.")
                         break
                     }
+                    plannerResponded = !plannerQueries.isEmpty || !plannerURLs.isEmpty
                 }
             }
 
-            let gapQueries = hasGaps ? ResearchPlanner.gapQueries(
-                plan: plan,
-                entities: resolvedEntities,
-                missingAspects: missingAspects,
-                missingEntities: missingEntities,
-                year: yearString,
-                existingSearches: allSearches
-            ) : []
-            var nextQueries = plannerQueries
-            if nextQueries.isEmpty {
-                nextQueries = gapQueries
-            } else if let firstGap = gapQueries.first,
-                      !nextQueries.contains(where: { $0.lowercased() == firstGap.lowercased() }) {
-                nextQueries.append(firstGap)
+            let gapQueries: [String]
+            if plannerResponded {
+                gapQueries = []
+            } else if hasGaps {
+                gapQueries = ResearchPlanner.gapQueries(
+                    plan: plan,
+                    entities: resolvedEntities,
+                    missingAspects: missingAspects,
+                    missingEntities: missingEntities,
+                    year: yearString,
+                    existingSearches: allSearches
+                )
+            } else {
+                gapQueries = []
             }
+            var nextQueries = plannerResponded ? plannerQueries : gapQueries
             nextQueries = Array(nextQueries.prefix(4))
 
             if nextQueries.isEmpty && plannerURLs.isEmpty {
@@ -1128,7 +1220,7 @@ struct ResearchService: Sendable {
                 guard let url = URL(string: urlString) else { continue }
                 let host = url.host?.replacingOccurrences(of: "www.", with: "") ?? urlString
                 extraSelected.append(RankedResult(
-                    result: SearchResult(title: host, url: urlString, snippet: "Direct URL selected by planner"),
+                    result: SearchResult(title: host, url: urlString, snippet: ""),
                     queryIndex: 10_000 + index,
                     score: 100
                 ))

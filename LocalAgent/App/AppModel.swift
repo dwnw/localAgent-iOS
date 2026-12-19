@@ -517,6 +517,7 @@ final class AppModel {
     private struct PreResearchOutcome: Sendable {
         let result: ResearchResult?
         let error: String?
+        var notNeeded: Bool = false
     }
 
     private func runTurn(engineChat: ChatSession, prompt: String, assistantID: UUID, chatID: UUID) async {
@@ -606,31 +607,41 @@ final class AppModel {
             let outcome = await researchTask.value
             activeResearchTask = nil
             let stopped = isStopping || Task.isCancelled
-            var finalResearch = stopped ? nil : outcome.result
-            if var result = finalResearch, let modelRewrittenQuery {
-                result.trace.append(ResearchTraceEvent(
-                    timestamp: Date(),
-                    phase: "rewrite",
-                    detail: "Model-assisted query: \(modelRewrittenQuery)"
-                ))
-                finalResearch = result
-            }
-            let finalOutcome = PreResearchOutcome(result: finalResearch, error: outcome.error)
-            completePreResearch(
-                outcome: finalOutcome,
-                prompt: prompt,
-                chatID: chatID,
-                messageID: assistantID,
-                activityID: researchActivityID,
-                startedAt: researchStartedAt,
-                stopped: stopped
-            )
-            research = finalResearch
-            if let finalResearch {
-                chatStore.mutateChat(chatID) { chat in
-                    chat.researchState = finalResearch
+            if outcome.notNeeded && !stopped {
+                isResearching = false
+                researchStatus = nil
+                removeResearchActivity(
+                    chatID: chatID,
+                    messageID: assistantID,
+                    activityID: researchActivityID
+                )
+            } else {
+                var finalResearch = stopped ? nil : outcome.result
+                if var result = finalResearch, let modelRewrittenQuery {
+                    result.trace.append(ResearchTraceEvent(
+                        timestamp: Date(),
+                        phase: "rewrite",
+                        detail: "Model-assisted query: \(modelRewrittenQuery)"
+                    ))
+                    finalResearch = result
                 }
-                chatStore.scheduleSave()
+                let finalOutcome = PreResearchOutcome(result: finalResearch, error: outcome.error)
+                completePreResearch(
+                    outcome: finalOutcome,
+                    prompt: prompt,
+                    chatID: chatID,
+                    messageID: assistantID,
+                    activityID: researchActivityID,
+                    startedAt: researchStartedAt,
+                    stopped: stopped
+                )
+                research = finalResearch
+                if let finalResearch {
+                    chatStore.mutateChat(chatID) { chat in
+                        chat.researchState = finalResearch
+                    }
+                    chatStore.scheduleSave()
+                }
             }
         }
 
@@ -693,9 +704,10 @@ final class AppModel {
             }
 
             if finishedNormally, let info = finishInfo {
-                var repaired = false
+                var repairOutcome = AnswerRepairOutcome()
                 if let research {
-                    repaired = await verifyAndRepairIfNeeded(
+                    repairOutcome = await verifyAndRepairIfNeeded(
+                        question: prompt,
                         chatID: chatID,
                         messageID: assistantID,
                         research: research
@@ -707,7 +719,8 @@ final class AppModel {
                     modelID: expectedModelID,
                     info: info,
                     research: research,
-                    repaired: repaired
+                    extraTrace: repairOutcome.traceEvents,
+                    remainingIssues: repairOutcome.remainingIssues
                 )
             }
 
@@ -813,10 +826,22 @@ final class AppModel {
                     planner: planner
                 )
                 return PreResearchOutcome(result: result, error: nil)
+            } catch let error as ResearchError {
+                if case .notNeeded = error {
+                    return PreResearchOutcome(result: nil, error: nil, notNeeded: true)
+                }
+                return PreResearchOutcome(result: nil, error: error.localizedDescription)
             } catch {
                 return PreResearchOutcome(result: nil, error: error.localizedDescription)
             }
         }
+    }
+
+    private func removeResearchActivity(chatID: UUID, messageID: UUID, activityID: UUID) {
+        chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
+            message.toolActivities.removeAll { $0.id == activityID }
+        }
+        scrollTick &+= 1
     }
 
     private func completePreResearch(
@@ -902,38 +927,120 @@ final class AppModel {
         }
     }
 
+    private struct AnswerRepairOutcome {
+        var repaired: Bool = false
+        var traceEvents: [ResearchTraceEvent] = []
+        var remainingIssues: [String] = []
+    }
+
     private func verifyAndRepairIfNeeded(
+        question: String,
         chatID: UUID,
         messageID: UUID,
         research: ResearchResult
-    ) async -> Bool {
+    ) async -> AnswerRepairOutcome {
+        var outcome = AnswerRepairOutcome()
         guard let chat = chatStore.chats.first(where: { $0.id == chatID }),
-              let message = chat.messages.first(where: { $0.id == messageID }) else { return false }
+              let message = chat.messages.first(where: { $0.id == messageID }) else { return outcome }
         let draft = message.text
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !(isStopping || Task.isCancelled) else { return false }
-        let verification = AgentHarness.verifyAnswer(draft, research: research)
-        guard verification.needsRepair else { return false }
+              !(isStopping || Task.isCancelled) else { return outcome }
+
         isVerifyingAnswer = true
         defer { isVerifyingAnswer = false }
+
+        let deterministic = AgentHarness.verifyAnswer(draft, research: research)
+        var issues = deterministic.issues
+        if let critique = await engine.critiqueAnswer(question: question, draft: draft, research: research) {
+            outcome.traceEvents.append(ResearchTraceEvent(
+                timestamp: Date(),
+                phase: "model-verify",
+                detail: critique.summary
+            ))
+            if !critique.satisfied {
+                issues.append(contentsOf: critique.issues.isEmpty
+                    ? ["The answer does not fully satisfy the user's question or evidence."]
+                    : critique.issues)
+            }
+        }
+        issues = Self.deduplicatedIssues(issues)
+        guard !issues.isEmpty else { return outcome }
+        guard !(isStopping || Task.isCancelled) else {
+            outcome.remainingIssues = issues
+            return outcome
+        }
         guard let repaired = await engine.repairAnswer(
             draft: draft,
             research: research,
-            issues: verification.issues,
+            issues: issues,
             settings: settings
         ) else {
-            return false
+            outcome.remainingIssues = issues
+            outcome.traceEvents.append(ResearchTraceEvent(
+                timestamp: Date(),
+                phase: "repair",
+                detail: "Repair completion unavailable; keeping draft with verification issues."
+            ))
+            return outcome
         }
-        guard !(isStopping || Task.isCancelled) else { return false }
+        guard !(isStopping || Task.isCancelled) else {
+            outcome.remainingIssues = issues
+            return outcome
+        }
         let cleaned = repaired.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return false }
-        let after = AgentHarness.verifyAnswer(cleaned, research: research)
-        guard after.issues.count < verification.issues.count else { return false }
-        chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
-            message.text = cleaned
+        guard !cleaned.isEmpty else {
+            outcome.remainingIssues = issues
+            return outcome
         }
-        scrollTick &+= 1
-        return true
+
+        var afterIssues = AgentHarness.verifyAnswer(cleaned, research: research).issues
+        if let critiqueAfter = await engine.critiqueAnswer(question: question, draft: cleaned, research: research) {
+            outcome.traceEvents.append(ResearchTraceEvent(
+                timestamp: Date(),
+                phase: "model-verify",
+                detail: "After repair — \(critiqueAfter.summary)"
+            ))
+            if !critiqueAfter.satisfied {
+                afterIssues.append(contentsOf: critiqueAfter.issues)
+            }
+        }
+        afterIssues = Self.deduplicatedIssues(afterIssues)
+        let improved = afterIssues.isEmpty || afterIssues.count < issues.count
+        if improved {
+            chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
+                message.text = cleaned
+            }
+            outcome.repaired = true
+            outcome.remainingIssues = afterIssues
+            outcome.traceEvents.append(ResearchTraceEvent(
+                timestamp: Date(),
+                phase: "repair",
+                detail: "Draft answer repaired after verification."
+            ))
+            scrollTick &+= 1
+        } else {
+            outcome.remainingIssues = issues
+            outcome.traceEvents.append(ResearchTraceEvent(
+                timestamp: Date(),
+                phase: "repair",
+                detail: "Repair did not improve verification; keeping original draft."
+            ))
+        }
+        return outcome
+    }
+
+    private static func deduplicatedIssues(_ issues: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for issue in issues {
+            let trimmed = issue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
     }
 
     private func finishTurnSuccess(
@@ -942,7 +1049,8 @@ final class AppModel {
         modelID: String,
         info: LLMFinishInfo,
         research: ResearchResult?,
-        repaired: Bool
+        extraTrace: [ResearchTraceEvent],
+        remainingIssues: [String]
     ) {
         var finalText = ""
         chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
@@ -978,7 +1086,11 @@ final class AppModel {
             if !trimmed.isEmpty {
                 let report = AgentHarness.verifyAnswer(trimmed, research: research)
                 verification = report
-                if let warning = report.warningMessage {
+                let warnings = Self.deduplicatedIssues(
+                    ([report.warningMessage].compactMap { $0 } + remainingIssues)
+                )
+                if !warnings.isEmpty {
+                    let warning = warnings.joined(separator: " ")
                     chatStore.updateMessage(chatID: chatID, messageID: messageID) { message in
                         if message.noticeKind == nil || message.noticeKind == .info {
                             message.notice = warning
@@ -997,13 +1109,7 @@ final class AppModel {
             chat.updatedAt = Date()
             if let research {
                 var updated = research
-                if repaired {
-                    updated.trace.append(ResearchTraceEvent(
-                        timestamp: Date(),
-                        phase: "repair",
-                        detail: "Draft answer automatically repaired after verification."
-                    ))
-                }
+                updated.trace.append(contentsOf: extraTrace)
                 if let verification {
                     updated.trace.append(ResearchTraceEvent(
                         timestamp: Date(),

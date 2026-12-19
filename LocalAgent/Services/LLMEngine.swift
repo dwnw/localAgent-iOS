@@ -844,9 +844,88 @@ final class LLMEngine {
         return ResearchPlanStep(thought: thought, searchQueries: queries, fetchURLs: urls, done: done)
     }
 
-    /// Repairs a draft answer that failed deterministic verification (bad or
-    /// missing citations, missing aspects, or numbers unsupported by evidence).
-    /// Returns `nil` on failure so the original draft is kept with a warning.
+    /// Model-based answer verification. Judges whether the draft satisfies every
+    /// part of the user's question and is grounded in the evidence, without
+    /// relying on keyword checklists.
+    func critiqueAnswer(
+        question: String,
+        draft: String,
+        research: ResearchResult
+    ) async -> AgentHarness.AnswerCritique? {
+        guard let engine, isReady else { return nil }
+        let evidence = AgentHarness.evidenceText(for: research)
+        let system = """
+        You are the verification module of a research agent. Check whether the draft answer fully and faithfully answers the user's actual question using ONLY facts present in the supplied evidence, with correct source citations like [1]. Judge the question on its own terms: if the user asked for specific details such as numbers, dates, prices, specs, names, comparisons, or reviews, verify those details are actually present and supported; do not apply a fixed checklist to unrelated questions. Also check that underlying claims and numbers are supported by the evidence. Return ONLY JSON with keys "satisfied" (boolean) and "issues" (array of concise strings, empty when satisfied).
+        """
+        let userPrompt = """
+        User question:
+        \(question)
+
+        Draft answer:
+        \(draft)
+
+        <research_evidence>
+        \(evidence)
+        </research_evidence>
+
+        Verification JSON:
+        """
+        do {
+            let sampler = try SamplerConfig(topK: 20, topP: 0.9, temperature: 0.1)
+            let noThinking = ThinkingConfig(enableThinking: false, thinkingTokenBudget: 0)
+            let config = ConversationConfig(
+                systemMessage: Message(system, role: .system),
+                initialMessages: [],
+                tools: [],
+                samplerConfig: sampler,
+                enableToolCallStreaming: false,
+                thinkingConfig: noThinking,
+                automaticToolCalling: false,
+                enableResponseFormat: false
+            )
+            let temporary = try await engine.createConversation(with: config)
+            let responseText: String
+            do {
+                let response = try await temporary.sendMessage(
+                    Message(userPrompt),
+                    maxOutputTokens: 220,
+                    thinkingConfig: noThinking
+                )
+                responseText = response.toString
+            } catch {
+                await Task.detached(priority: .userInitiated) {
+                    temporary.close()
+                }.value
+                return nil
+            }
+            await Task.detached(priority: .userInitiated) {
+                temporary.close()
+            }.value
+            return Self.parseAnswerCritique(responseText)
+        } catch {
+            return nil
+        }
+    }
+
+    nonisolated static func parseAnswerCritique(_ raw: String) -> AgentHarness.AnswerCritique? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let start = trimmed.firstIndex(of: "{"),
+              let end = trimmed.lastIndex(of: "}"),
+              start < end else { return nil }
+        let json = String(trimmed[start...end])
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let satisfied = (object["satisfied"] as? Bool) ?? false
+        let issues = ((object["issues"] as? [String]) ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return AgentHarness.AnswerCritique(satisfied: satisfied, issues: issues)
+    }
+
+    /// Repairs a draft answer that failed verification. Returns `nil` on failure
+    /// so the original draft is kept with a warning.
     func repairAnswer(
         draft: String,
         research: ResearchResult,
@@ -857,9 +936,12 @@ final class LLMEngine {
         let evidence = AgentHarness.evidenceText(for: research)
         let issueList = issues.map { "- \($0)" }.joined(separator: "\n")
         let system = """
-        You revise a draft answer so it is fully grounded in the supplied research evidence. Fix every listed issue: use only facts, numbers, quotes, and URLs found in the evidence, cite claims with the source numbers like [1], cover every requested aspect, and remove unsupported details. When the request asks for specifications or battery capacity, include the exact numeric values from the evidence (mAh, display size, chipset, RAM, storage, camera megapixels, weight, charging) for each item, and say "not available in the sources" if a value is missing rather than using vague comparisons. Keep the answer concise and direct. Output only the revised Markdown answer.
+        You revise a draft answer using the supplied research evidence. Fix every listed issue: use only facts, numbers, quotes, and URLs found in the evidence, cite claims with source numbers like [1], answer every part of the user's question, and remove unsupported details. If the user asked for concrete details (numbers, dates, prices, specifications, measurements, comparisons), include the exact values from the evidence and say "not available in the sources" for anything missing rather than using vague claims. Keep the answer concise and direct. Output only the revised Markdown answer.
         """
         let userPrompt = """
+        User question:
+        \(research.query)
+
         Issues to fix:
         \(issueList)
 

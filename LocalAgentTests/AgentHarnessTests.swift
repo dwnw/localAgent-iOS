@@ -160,7 +160,6 @@ final class AgentHarnessTests: XCTestCase {
             research: research
         )
         XCTAssertTrue(good.isValid)
-        XCTAssertTrue(good.missingAspects.isEmpty)
         XCTAssertTrue(good.unsupportedNumbers.isEmpty)
 
         let badNumber = AgentHarness.verifyAnswer(
@@ -170,26 +169,24 @@ final class AgentHarnessTests: XCTestCase {
         XCTAssertTrue(badNumber.needsRepair)
         XCTAssertEqual(badNumber.unsupportedNumbers, ["999"])
 
-        let missingAspect = AgentHarness.verifyAnswer(
-            "The iPhone 18 Pro has a 48MP camera [1].",
-            research: research
-        )
-        XCTAssertTrue(missingAspect.needsRepair)
-        XCTAssertEqual(missingAspect.missingAspects, ["battery"])
-
         let badCitation = AgentHarness.verifyAnswer(
             "The iPhone 18 Pro has a 48MP camera [2] and 36 hours of battery life [2].",
             research: research
         )
         XCTAssertTrue(badCitation.needsRepair)
         XCTAssertEqual(badCitation.citations.invalidNumbers, [2])
+    }
 
-        let vague = AgentHarness.verifyAnswer(
-            "The iPhone has significantly better battery while Samsung wins on AI features [1].",
-            research: research
-        )
-        XCTAssertTrue(vague.needsRepair)
-        XCTAssertTrue(vague.missingAspects.contains("battery"))
+    func testAnswerCritiqueParsing() {
+        let raw = """
+        ```json
+        {"satisfied": false, "issues": ["Missing battery capacity", "Comparison is vague"]}
+        ```
+        """
+        let critique = LLMEngine.parseAnswerCritique(raw)
+        XCTAssertEqual(critique?.satisfied, false)
+        XCTAssertEqual(critique?.issues, ["Missing battery capacity", "Comparison is vague"])
+        XCTAssertNil(LLMEngine.parseAnswerCritique("not json"))
     }
 
     func testSpecsQueryPlanningAndQuantitativeAspectDetection() {
