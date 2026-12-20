@@ -422,15 +422,15 @@ struct ChatView: View {
             Button {
                 app.openChats()
             } label: {
-                VStack(spacing: 5) {
+                VStack(spacing: 6) {
                     Capsule()
                         .fill(Theme.label)
-                        .frame(width: 18, height: 2.2)
+                        .frame(width: 20, height: 2.4)
                     Capsule()
                         .fill(Theme.label)
-                        .frame(width: 18, height: 2.2)
+                        .frame(width: 20, height: 2.4)
                 }
-                .frame(width: 44, height: 44)
+                .frame(width: 48, height: 48)
                 .background {
                     GlassBackdrop(shape: Circle())
                 }
@@ -456,7 +456,7 @@ struct ChatView: View {
                             .frame(width: 10, height: 10)
                     }
                     Text(modelTitle)
-                        .font(.system(size: 15.5, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Theme.label)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
@@ -464,12 +464,9 @@ struct ChatView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Theme.tertiaryLabel)
                 }
-                .padding(.horizontal, 14)
-                .frame(height: 40)
-                .background {
-                    GlassBackdrop(shape: Capsule(style: .continuous))
-                }
-                .contentShape(Capsule(style: .continuous))
+                .padding(.horizontal, 8)
+                .frame(height: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .layoutPriority(1)
@@ -497,9 +494,9 @@ struct ChatView: View {
                 GlassBackdrop(shape: Capsule(style: .continuous))
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 6)
-        .frame(height: 56)
+        .frame(height: 60)
     }
 
     private func topBarPillButton(
@@ -510,9 +507,9 @@ struct ChatView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 18.5, weight: .semibold))
                 .foregroundStyle(Theme.label)
-                .frame(width: 44, height: 44)
+                .frame(width: 48, height: 48)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -589,9 +586,9 @@ struct ChatView: View {
                     scrollController.startFollowing(animated: true)
                 } label: {
                     Image(systemName: "arrow.down")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Theme.label)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                         .background {
                             GlassBackdrop(shape: Circle())
                         }
@@ -646,26 +643,26 @@ struct ChatView: View {
                     .onSubmit {
                         if !app.isBusy { sendFromComposer() }
                     }
-                    .padding(.leading, 16)
-                    .padding(.vertical, 11)
+                    .padding(.leading, 18)
+                    .padding(.vertical, 12)
                     .padding(.trailing, 2)
 
                 Button(action: primaryAction) {
                     ZStack {
                         Circle()
                             .fill(sendCircleColor)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 38, height: 38)
                         if app.isStopping {
                             ProgressView()
                                 .controlSize(.small)
                                 .tint(Theme.background)
                         } else {
                             Image(systemName: app.isBusy ? "stop.fill" : "arrow.up")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 15, weight: .bold))
                                 .foregroundStyle(sendIconColor)
                         }
                     }
-                    .frame(width: 44, height: 44)
+                    .frame(width: 46, height: 46)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -675,10 +672,10 @@ struct ChatView: View {
                 .accessibilityLabel(app.isBusy ? "Stop" : "Send message")
             }
             .background {
-                GlassBackdrop(shape: RoundedRectangle(cornerRadius: 25, style: .continuous))
+                GlassBackdrop(shape: RoundedRectangle(cornerRadius: 27, style: .continuous))
             }
             .overlay {
-                RoundedRectangle(cornerRadius: 25, style: .continuous)
+                RoundedRectangle(cornerRadius: 27, style: .continuous)
                     .stroke(composerFocused ? Theme.accent.opacity(0.55) : Color.clear, lineWidth: 1.3)
             }
         }

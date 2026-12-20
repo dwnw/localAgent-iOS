@@ -81,7 +81,7 @@ struct HistoryView: View {
     private var toolbar: some View {
         HStack(spacing: 8) {
             Text("Chats")
-                .font(.system(size: 20, weight: .bold))
+                .font(.system(size: 21, weight: .bold))
                 .foregroundStyle(Theme.label)
 
             Spacer(minLength: 6)
@@ -106,8 +106,8 @@ struct HistoryView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .frame(height: 56)
+        .padding(.vertical, 6)
+        .frame(height: 60)
     }
 
     private var bottomBar: some View {
@@ -116,9 +116,9 @@ struct HistoryView: View {
                 app.openSettings()
             } label: {
                 Image(systemName: "gearshape")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(Theme.label)
-                    .frame(width: 48, height: 48)
+                    .frame(width: 52, height: 52)
                     .background {
                         GlassBackdrop(shape: Circle())
                     }
@@ -132,15 +132,15 @@ struct HistoryView: View {
             Button {
                 app.newChat()
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 9) {
                     Image(systemName: "square.and.pencil")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 18, weight: .semibold))
                     Text("Chat")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 16.5, weight: .semibold))
                 }
                 .foregroundStyle(Color.white)
-                .padding(.horizontal, 20)
-                .frame(height: 48)
+                .padding(.horizontal, 22)
+                .frame(height: 52)
                 .background {
                     GlassBackdrop(shape: Capsule(style: .continuous), prominent: true)
                 }
@@ -153,7 +153,7 @@ struct HistoryView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
-        .padding(.bottom, 10)
+        .padding(.bottom, 12)
     }
 
     private var searchBar: some View {
@@ -182,9 +182,9 @@ struct HistoryView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 10)
         .background {
-            GlassBackdrop(shape: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            GlassBackdrop(shape: RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
@@ -355,9 +355,9 @@ private struct DrawerToolbarButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 18.5, weight: .semibold))
                 .foregroundStyle(Theme.label)
-                .frame(width: 44, height: 44)
+                .frame(width: 48, height: 48)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

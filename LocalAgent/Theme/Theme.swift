@@ -120,44 +120,44 @@ struct GlassBackdrop<S: InsettableShape>: View {
             if prominent {
                 shape.fill(
                     LinearGradient(
-                        colors: [Theme.actionBlue, Theme.actionBlue.opacity(0.82)],
+                        colors: [Theme.actionBlue.opacity(0.97), Theme.actionBlue],
                         startPoint: .top,
                         endPoint: .bottom
                     )
                 )
-                shape.fill(Color.white.opacity(colorScheme == .dark ? 0.08 : 0.12))
+                shape.fill(Color.white.opacity(colorScheme == .dark ? 0.04 : 0.06))
                 shape.strokeBorder(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.5), Color.white.opacity(0.08)],
+                        colors: [Color.white.opacity(0.28), Color.white.opacity(0.04)],
                         startPoint: .top,
                         endPoint: .bottom
                     ),
-                    lineWidth: 0.9
+                    lineWidth: 0.7
                 )
             } else {
                 shape.fill(.ultraThinMaterial)
-                shape.fill(colorScheme == .dark ? Color.white.opacity(0.07) : Color.white.opacity(0.18))
+                shape.fill(colorScheme == .dark ? Color.white.opacity(0.025) : Color.white.opacity(0.07))
                 shape.strokeBorder(
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(colorScheme == .dark ? 0.28 : 0.85),
-                            Color.white.opacity(colorScheme == .dark ? 0.05 : 0.18)
+                            Color.white.opacity(colorScheme == .dark ? 0.16 : 0.5),
+                            Color.white.opacity(colorScheme == .dark ? 0.025 : 0.1)
                         ],
                         startPoint: .top,
                         endPoint: .bottom
                     ),
-                    lineWidth: 0.9
+                    lineWidth: 0.7
                 )
             }
         }
         .compositingGroup()
         .shadow(
             color: prominent
-                ? Theme.actionBlue.opacity(0.28)
-                : Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10),
-            radius: prominent ? 10 : 8,
+                ? Theme.actionBlue.opacity(0.20)
+                : Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08),
+            radius: prominent ? 8 : 7,
             x: 0,
-            y: 4
+            y: 3
         )
     }
 }
@@ -172,9 +172,9 @@ struct TopBarIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(Theme.label)
-                .frame(width: 44, height: 44)
+                .frame(width: 48, height: 48)
                 .background {
                     GlassBackdrop(shape: Circle())
                 }
