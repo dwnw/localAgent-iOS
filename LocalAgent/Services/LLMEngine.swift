@@ -101,6 +101,17 @@ final class LLMEngine {
         config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: "")
     )
 
+    init() {
+        // LiteRT-LM strips reasoning-channel content from the KV cache after
+        // every reply by default. That rewinds and re-prefills the previous
+        // turn in the background, which makes the next follow-up sit on
+        // "Prefilling…" while it catches up. Keeping reasoning tokens in the
+        // KV cache avoids that extra prefill; context compaction handles the
+        // slightly faster context growth.
+        ExperimentalFlags.optIntoExperimentalAPIs()
+        ExperimentalFlags.filterChannelContentFromKvCache = false
+    }
+
     var readyModelID: String? {
         if case .ready(let id) = loadState { return id }
         return nil
