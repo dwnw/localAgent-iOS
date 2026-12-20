@@ -184,14 +184,15 @@ struct TopBarIconButton: View {
             Image(systemName: systemName)
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(Theme.label)
-                .frame(width: 24, height: 24)
+                .frame(width: 48, height: 48)
+                .contentShape(Circle())
         }
         .accessibilityLabel(accessibilityLabel)
     }
 }
 
-/// Button wrapper that uses Apple's native Liquid Glass button styles on
-/// iOS 26+, with the custom glass fallback on earlier systems.
+/// Button wrapper that uses Apple's native Liquid Glass material on iOS 26+,
+/// sized explicitly by its label so it stays at the compact custom dimensions.
 struct GlassButton<Label: View>: View {
     var prominent: Bool = false
     var isEnabled: Bool = true
@@ -211,40 +212,36 @@ struct GlassButton<Label: View>: View {
     }
 
     var body: some View {
-        Group {
-            if #available(iOS 26.0, *) {
-                if prominent {
-                    Button(action: action) {
-                        label().contentShape(Rectangle())
-                    }
-                    .buttonStyle(.glassProminent)
-                    .tint(Theme.accent)
-                    .controlSize(.large)
-                } else {
-                    Button(action: action) {
-                        label().contentShape(Rectangle())
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.large)
-                }
-            } else {
-                Button(action: action) {
-                    label()
-                        .frame(minWidth: 48, minHeight: 48)
-                        .background {
-                            GlassBackdrop(shape: Capsule(style: .continuous), prominent: prominent)
-                        }
-                        .contentShape(Capsule(style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
+        Button(action: action) {
+            label()
+                .glassControlSurface(Capsule(style: .continuous), prominent: prominent)
+                .contentShape(Capsule(style: .continuous))
         }
+        .buttonStyle(.plain)
         .disabled(!isEnabled)
         .opacity(isEnabled ? 1 : 0.45)
     }
 }
 
 extension View {
+    /// Applies Apple's native Liquid Glass material to a control surface, with
+    /// an explicit size determined by the view's bounds and a fallback on
+    /// earlier iOS versions.
+    @ViewBuilder
+    func glassControlSurface<S: InsettableShape>(_ shape: S, prominent: Bool = false) -> some View {
+        if #available(iOS 26.0, *) {
+            if prominent {
+                self.glassEffect(.regular.tint(Theme.accent).interactive(), in: shape)
+            } else {
+                self.glassEffect(.regular.interactive(), in: shape)
+            }
+        } else {
+            self.background {
+                GlassBackdrop(shape: shape, prominent: prominent)
+            }
+        }
+    }
+
     /// Applies Apple's native Liquid Glass material to a surface such as the
     /// message input or search field, falling back on earlier iOS versions.
     @ViewBuilder

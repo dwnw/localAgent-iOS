@@ -455,7 +455,7 @@ struct ChatView: View {
     private var topBar: some View {
         HStack(spacing: 8) {
             GlassButton(action: { app.openChats() }) {
-                VStack(spacing: 5) {
+                VStack(spacing: 6) {
                     Capsule()
                         .fill(Theme.label)
                         .frame(width: 20, height: 2.4)
@@ -463,7 +463,7 @@ struct ChatView: View {
                         .fill(Theme.label)
                         .frame(width: 20, height: 2.4)
                 }
-                .frame(width: 24, height: 24)
+                .frame(width: 48, height: 48)
             }
             .accessibilityLabel("Chats, models and settings")
 
@@ -502,7 +502,7 @@ struct ChatView: View {
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 0) {
                 topBarComposeButton(
                     accessibilityLabel: "New chat",
                     isEnabled: !app.isBusy
@@ -517,6 +517,7 @@ struct ChatView: View {
                     activeSheet = .modelSettings
                 }
             }
+            .glassControlSurface(Capsule(style: .continuous))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
@@ -529,12 +530,16 @@ struct ChatView: View {
         isEnabled: Bool = true,
         action: @escaping () -> Void
     ) -> some View {
-        GlassButton(isEnabled: isEnabled, action: action) {
+        Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 18.5, weight: .semibold))
                 .foregroundStyle(Theme.label)
-                .frame(width: 24, height: 24)
+                .frame(width: 48, height: 48)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.35)
         .accessibilityLabel(accessibilityLabel)
     }
 
@@ -543,7 +548,7 @@ struct ChatView: View {
         isEnabled: Bool = true,
         action: @escaping () -> Void
     ) -> some View {
-        GlassButton(isEnabled: isEnabled, action: action) {
+        Button(action: action) {
             Image("ComposeIcon")
                 .renderingMode(.template)
                 .resizable()
@@ -551,7 +556,12 @@ struct ChatView: View {
                 .scaledToFit()
                 .foregroundStyle(Theme.label)
                 .frame(width: 26, height: 26)
+                .frame(width: 48, height: 48)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.35)
         .accessibilityLabel(accessibilityLabel)
     }
 
@@ -625,7 +635,8 @@ struct ChatView: View {
                     Image(systemName: "arrow.down")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Theme.label)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
                 .padding(.trailing, 14)
                 .padding(.bottom, 10)
@@ -688,21 +699,24 @@ struct ChatView: View {
                     isEnabled: !primaryDisabled,
                     action: primaryAction
                 ) {
-                    if app.isStopping {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: app.isBusy ? "stop.fill" : "arrow.up")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(canSend && !app.isBusy ? Color.white : Theme.label)
-                            .frame(width: 22, height: 22)
+                    ZStack {
+                        if app.isStopping {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: app.isBusy ? "stop.fill" : "arrow.up")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(canSend && !app.isBusy ? Color.white : Theme.label)
+                        }
                     }
+                    .frame(width: 38, height: 38)
+                    .contentShape(Circle())
                 }
                 .padding(.trailing, 4)
-                .padding(.bottom, 2)
+                .padding(.bottom, 3)
                 .accessibilityLabel(app.isBusy ? "Stop" : "Send message")
             }
-            .glassSurface(RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .glassSurface(RoundedRectangle(cornerRadius: 27, style: .continuous))
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)

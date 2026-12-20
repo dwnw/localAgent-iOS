@@ -92,7 +92,7 @@ struct HistoryView: View {
 
             Spacer(minLength: 6)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 0) {
                 DrawerToolbarButton(
                     systemName: "magnifyingglass",
                     accessibilityLabel: "Search chats"
@@ -107,6 +107,7 @@ struct HistoryView: View {
                     app.closeChats()
                 }
             }
+            .glassControlSurface(Capsule(style: .continuous))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
@@ -115,17 +116,19 @@ struct HistoryView: View {
 
     private var bottomBar: some View {
         HStack(spacing: 12) {
-            DrawerToolbarButton(
-                systemName: "gearshape",
-                accessibilityLabel: "Settings"
-            ) {
-                app.openSettings()
+            GlassButton(action: { app.openSettings() }) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(Theme.label)
+                    .frame(width: 52, height: 52)
+                    .contentShape(Circle())
             }
+            .accessibilityLabel("Settings")
 
             Spacer(minLength: 4)
 
             GlassButton(prominent: true, isEnabled: !app.isBusy, action: { app.newChat() }) {
-                HStack(spacing: 8) {
+                HStack(spacing: 9) {
                     Image("ComposeIcon")
                         .renderingMode(.template)
                         .resizable()
@@ -136,6 +139,9 @@ struct HistoryView: View {
                         .font(.system(size: 16.5, weight: .semibold))
                 }
                 .foregroundStyle(Color.white)
+                .padding(.horizontal, 22)
+                .frame(height: 52)
+                .contentShape(Capsule(style: .continuous))
             }
             .accessibilityLabel("New chat")
         }
@@ -339,12 +345,16 @@ private struct DrawerToolbarButton: View {
     let action: () -> Void
 
     var body: some View {
-        GlassButton(isEnabled: isEnabled, action: action) {
+        Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 18.5, weight: .semibold))
                 .foregroundStyle(Theme.label)
-                .frame(width: 24, height: 24)
+                .frame(width: 48, height: 48)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.35)
         .accessibilityLabel(accessibilityLabel)
     }
 }
