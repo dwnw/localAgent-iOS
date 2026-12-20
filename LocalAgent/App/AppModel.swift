@@ -1477,7 +1477,18 @@ final class AppModel {
     private static func friendlyError(_ raw: String) -> (message: String, kind: NoticeKind) {
         let lower = raw.lowercased()
         let short = raw.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines).truncated(to: 300)
-        if lower.contains("cancel") {
+        if lower.contains("does not start with the previous rendered")
+            || lower.contains("is shorter than the previous rendered") {
+            return ("This model's chat template changed between turns, so the conversation couldn't continue. Send the message again or start a new chat.", .error)
+        }
+        // Match actual cancellation errors instead of any occurrence of the
+        // word "cancel" (tool schemas include a "cancelled" enum value, which
+        // can appear inside rendered prompt text embedded in native errors).
+        if lower.contains("task cancelled")
+            || lower.contains("task canceled")
+            || lower.contains("cancelled:")
+            || lower.contains("canceled:")
+            || lower.contains("cancellationerror") {
             return ("Generation was stopped.", .info)
         }
         let mentionsLimit = lower.contains("limit") || lower.contains("exceed") || lower.contains("full") || lower.contains("too long") || lower.contains("maximum") || lower.contains("max ") || lower.contains("out of range") || lower.contains("too many") || lower.contains("overflow") || lower.contains("capacity") || lower.contains("budget")

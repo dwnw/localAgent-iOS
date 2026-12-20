@@ -89,6 +89,12 @@ final class LLMEngine {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var loadToken: Int = 0
     @ObservationIgnored private var conversationCloseTask: Task<Void, Never>?
+    /// Some bundle chat templates (for example older Qwen3 templates that
+    /// render the latest assistant turn differently from earlier turns) do not
+    /// produce a stable prompt prefix for LiteRT-LM's incremental conversation
+    /// cache. Once detected, rebuild the conversation from replayed history for
+    /// each model call instead of reusing the native conversation.
+    @ObservationIgnored private var requiresFreshConversationReplay = false
     @ObservationIgnored private var activeToolSpecs: [String: AgentToolSpec] = [:]
     @ObservationIgnored private let toolBus = ToolEventBus()
     @ObservationIgnored private let configBox = ToolConfigBox(
@@ -185,6 +191,7 @@ final class LLMEngine {
 
     private func performLoad(options: LoadOptions, key: String, token: Int) async {
         await resetConversation()
+        requiresFreshConversationReplay = false
         engine = nil
         loadedModel = nil
         contextLimit = 0
@@ -354,6 +361,7 @@ final class LLMEngine {
         loadingKey = nil
         appliedConfigurationKey = nil
         await resetConversation()
+        requiresFreshConversationReplay = false
         engine = nil
         loadedModel = nil
         contextLimit = 0
@@ -434,7 +442,12 @@ final class LLMEngine {
         }
     }
 
-    private func makeConversation(chat: ChatSession, settings: SettingsStore) async throws -> Conversation {
+    private func makeConversation(
+        chat: ChatSession,
+        settings: SettingsStore,
+        additionalMessages: [Message] = [],
+        forceFresh: Bool = false
+    ) async throws -> Conversation {
         let runtimeConfig = settings.settings(for: loadedModel ?? ModelCatalog.builtIn[0])
         configBox.update(ToolRuntimeConfig(
             provider: settings.searchProvider,
@@ -451,7 +464,10 @@ final class LLMEngine {
         let specs = agentMode ? AgentToolbox.makeSpecs(configBox: configBox) : []
         activeToolSpecs = Dictionary(uniqueKeysWithValues: specs.map { ($0.name, $0) })
         let signature = "\(agentMode)|\(runtime.topK)|\(runtime.topP)|\(runtime.temperature)|\(runtime.thinkingEnabled)|\(runtime.thinkingBudget)|\(settings.customSystemPrompt.hashValue)"
-        if let existing = conversation,
+        if additionalMessages.isEmpty,
+           !forceFresh,
+           !requiresFreshConversationReplay,
+           let existing = conversation,
            conversationChatID == chat.id,
            existing.isAlive,
            conversationSignature == signature {
@@ -459,7 +475,13 @@ final class LLMEngine {
         }
         await resetConversation()
         guard let engine else { throw LLMEngineError.notReady }
-        let config = try buildConversationConfig(chat: chat, settings: settings, runtime: runtime, specs: specs)
+        let config = try buildConversationConfig(
+            chat: chat,
+            settings: settings,
+            runtime: runtime,
+            specs: specs,
+            additionalMessages: additionalMessages
+        )
         let created = try await engine.createConversation(with: config)
         conversation = created
         conversationChatID = chat.id
@@ -475,7 +497,8 @@ final class LLMEngine {
         chat: ChatSession,
         settings: SettingsStore,
         runtime: PerModelSettings,
-        specs: [AgentToolSpec]
+        specs: [AgentToolSpec],
+        additionalMessages: [Message] = []
     ) throws -> ConversationConfig {
         let systemText = settings.composedSystemPrompt(
             agentModeEnabled: settings.agentModeEnabled,
@@ -499,7 +522,7 @@ final class LLMEngine {
             : nil
         return ConversationConfig(
             systemMessage: Message(systemText, role: .system),
-            initialMessages: Self.replayMessages(from: chat),
+            initialMessages: Self.replayMessages(from: chat) + additionalMessages,
             tools: tools,
             samplerConfig: sampler,
             enableToolCallStreaming: false,
@@ -585,7 +608,7 @@ final class LLMEngine {
                 }
                 do {
                     self.configBox.resetSourceCounter()
-                    let activeConversation = try await self.makeConversation(chat: chat, settings: settings)
+                    var activeConversation = try await self.makeConversation(chat: chat, settings: settings)
                     self.toolBus.setHandler { activity in
                         continuation.yield(.tool(activity))
                     }
@@ -621,6 +644,7 @@ final class LLMEngine {
                     let modelPrompt = AgentHarness.modelPrompt(prompt: prompt, research: research)
                     let promptTokensEstimate = Self.estimatedTokens(streamedBytes: modelPrompt.utf8.count)
                     var nextMessage = Message(modelPrompt)
+                    var turnHistory: [Message] = []
                     let maxSteps = 25
                     var step = 0
                     var finishReason = "stop"
@@ -632,17 +656,17 @@ final class LLMEngine {
                         if Task.isCancelled { break }
                         continuation.yield(.phase(step == 0 ? "Prefilling…" : "Prefilling tool results…"))
                         smoothedTokensPerSecond = nil
-                        let stream = activeConversation.sendMessageStream(
-                            nextMessage,
-                            maxOutputTokens: self.effectiveMaxOutputTokens(settings: settings),
-                            thinkingConfig: self.messageThinkingConfig(settings: settings)
-                        )
+
                         var stepToolCalls: [ToolCall] = []
                         var stepFinishReason: String?
                         var roundStreamedBytes = 0
                         var roundCompletionTokens = 0
                         var roundFirstTokenAt: Date?
                         var announcedKind = ""
+                        var roundText = ""
+                        var roundChannels: [String: String] = [:]
+                        var streamAttempt = 0
+                        var roundDeliveredChunk = false
 
                         /// Never call `Conversation.getTokenCount()` while a
                         /// stream is active: it shares the executor lock with
@@ -675,62 +699,111 @@ final class LLMEngine {
                             )))
                         }
 
-                        for try await chunk in stream {
-                            if Task.isCancelled { break }
-                            if let reason = chunk.finishReason {
-                                stepFinishReason = reason
-                            }
-                            if !chunk.toolCalls.isEmpty {
-                                stepToolCalls.append(contentsOf: chunk.toolCalls)
-                            }
-                            var chunkThinking = ""
-                            for (channel, value) in chunk.channels where channel != "tool_call" && !value.isEmpty {
-                                chunkThinking += value
-                            }
-                            var chunkText = ""
-                            for content in chunk.contents {
-                                if case .text(let text) = content, !text.isEmpty {
-                                    chunkText += text
+                        while true {
+                            // A bundle whose template cannot render incrementally
+                            // fails before emitting any chunk. Rebuild from the
+                            // replayed transcript (including completed tool steps
+                            // of this turn) and retry the same model call once.
+                            if self.requiresFreshConversationReplay, step > 0 || streamAttempt > 0 {
+                                activeConversation = try await self.makeConversation(
+                                    chat: chat,
+                                    settings: settings,
+                                    additionalMessages: turnHistory,
+                                    forceFresh: true
+                                )
+                                // resetConversation clears the bus handler.
+                                self.toolBus.setHandler { activity in
+                                    continuation.yield(.tool(activity))
                                 }
                             }
-                            // Update the visible phase from the raw chunk as soon
-                            // as it arrives, before coalescing the text for UI.
-                            if !chunkThinking.isEmpty, announcedKind != "thinking" {
-                                announcedKind = "thinking"
-                                continuation.yield(.phase("Thinking…"))
-                                await Task.yield()
-                            } else if !chunkText.isEmpty, chunkThinking.isEmpty, announcedKind != "text" {
-                                announcedKind = "text"
-                                continuation.yield(.phase("Generating…"))
-                                await Task.yield()
-                            }
-                            if !chunkThinking.isEmpty {
-                                pendingThinking += chunkThinking
-                                roundStreamedBytes += chunkThinking.utf8.count
-                            }
-                            if !chunkText.isEmpty {
-                                pendingText += chunkText
-                                roundStreamedBytes += chunkText.utf8.count
-                            }
-                            let now = Date()
-                            if !pendingText.isEmpty || !pendingThinking.isEmpty {
-                                let isFirstChunk = roundFirstTokenAt == nil
-                                if isFirstChunk {
-                                    roundFirstTokenAt = now
-                                    if firstTokenAt == nil { firstTokenAt = now }
-                                    lastMetricsAt = now
-                                    lastMetricsTotalTokens = totalCompletionTokens
+                            stepToolCalls = []
+                            stepFinishReason = nil
+                            roundStreamedBytes = 0
+                            roundCompletionTokens = 0
+                            roundFirstTokenAt = nil
+                            announcedKind = ""
+                            roundText = ""
+                            roundChannels = [:]
+                            roundDeliveredChunk = false
+                            do {
+                                let stream = activeConversation.sendMessageStream(
+                                    nextMessage,
+                                    maxOutputTokens: self.effectiveMaxOutputTokens(settings: settings),
+                                    thinkingConfig: self.messageThinkingConfig(settings: settings)
+                                )
+                                for try await chunk in stream {
+                                    if Task.isCancelled { break }
+                                    roundDeliveredChunk = true
+                                    if let reason = chunk.finishReason {
+                                        stepFinishReason = reason
+                                    }
+                                    if !chunk.toolCalls.isEmpty {
+                                        stepToolCalls.append(contentsOf: chunk.toolCalls)
+                                    }
+                                    var chunkThinking = ""
+                                    for (channel, value) in chunk.channels where channel != "tool_call" && !value.isEmpty {
+                                        chunkThinking += value
+                                        roundChannels[channel, default: ""] += value
+                                    }
+                                    var chunkText = ""
+                                    for content in chunk.contents {
+                                        if case .text(let text) = content, !text.isEmpty {
+                                            chunkText += text
+                                        }
+                                    }
+                                    // Update the visible phase from the raw chunk as soon
+                                    // as it arrives, before coalescing the text for UI.
+                                    if !chunkThinking.isEmpty, announcedKind != "thinking" {
+                                        announcedKind = "thinking"
+                                        continuation.yield(.phase("Thinking…"))
+                                        await Task.yield()
+                                    } else if !chunkText.isEmpty, chunkThinking.isEmpty, announcedKind != "text" {
+                                        announcedKind = "text"
+                                        continuation.yield(.phase("Generating…"))
+                                        await Task.yield()
+                                    }
+                                    if !chunkThinking.isEmpty {
+                                        pendingThinking += chunkThinking
+                                        roundStreamedBytes += chunkThinking.utf8.count
+                                    }
+                                    if !chunkText.isEmpty {
+                                        pendingText += chunkText
+                                        roundText += chunkText
+                                        roundStreamedBytes += chunkText.utf8.count
+                                    }
+                                    let now = Date()
+                                    if !pendingText.isEmpty || !pendingThinking.isEmpty {
+                                        let isFirstChunk = roundFirstTokenAt == nil
+                                        if isFirstChunk {
+                                            roundFirstTokenAt = now
+                                            if firstTokenAt == nil { firstTokenAt = now }
+                                            lastMetricsAt = now
+                                            lastMetricsTotalTokens = totalCompletionTokens
+                                        }
+                                        if isFirstChunk
+                                            || now.timeIntervalSince(lastFlush) >= 0.06
+                                            || pendingText.count + pendingThinking.count >= 48 {
+                                            flushPending(at: now)
+                                        }
+                                        updateRoundMetrics(now: now)
+                                    }
+                                    // Let the UI consume this chunk even when the native
+                                    // stream delivers a burst of buffered tokens.
+                                    await Task.yield()
                                 }
-                                if isFirstChunk
-                                    || now.timeIntervalSince(lastFlush) >= 0.06
-                                    || pendingText.count + pendingThinking.count >= 48 {
-                                    flushPending(at: now)
+                                break
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch {
+                                if Self.isTemplatePrefixMismatch(error) {
+                                    self.requiresFreshConversationReplay = true
+                                    if streamAttempt == 0, !roundDeliveredChunk {
+                                        streamAttempt += 1
+                                        continue
+                                    }
                                 }
-                                updateRoundMetrics(now: now)
+                                throw error
                             }
-                            // Let the UI consume this chunk even when the native
-                            // stream delivers a burst of buffered tokens.
-                            await Task.yield()
                         }
 
                         if Task.isCancelled { break }
@@ -747,9 +820,17 @@ final class LLMEngine {
                         }
                         totalCompletionTokens += roundCompletionTokens
 
+                        turnHistory.append(nextMessage)
                         guard !stepToolCalls.isEmpty else {
                             finishReason = stepFinishReason ?? "stop"
                             break
+                        }
+                        if let assistantReplay = Self.replayAssistantMessage(
+                            text: roundText,
+                            channels: roundChannels,
+                            toolCalls: stepToolCalls
+                        ) {
+                            turnHistory.append(assistantReplay)
                         }
 
                         var responses: [Content] = []
@@ -830,7 +911,6 @@ final class LLMEngine {
                     }
 
                     let estimatedContextTokens = baseContextTokens + promptTokensEstimate + totalCompletionTokens
-                    let endTokens = await Self.readTokenCountWithoutBlocking(activeConversation) ?? estimatedContextTokens
                     let finishedAt = Date()
                     let totalDuration = finishedAt.timeIntervalSince(startedAt)
                     let timeToFirstToken = firstTokenAt.map { $0.timeIntervalSince(startedAt) }
@@ -846,7 +926,7 @@ final class LLMEngine {
                         finishReason: finishReason,
                         totalDuration: totalDuration,
                         timeToFirstToken: timeToFirstToken,
-                        contextTokens: endTokens,
+                        contextTokens: estimatedContextTokens,
                         completionTokens: completionTokens,
                         tokensPerSecond: tokensPerSecond
                     )))
@@ -863,52 +943,60 @@ final class LLMEngine {
         }
     }
 
-    /// Approximate token count from streamed UTF-8 text. LiteRT-LM's
-    /// `getTokenCount()` blocks on the active decode's executor lock, so live
-    /// metrics must be derived from the stream itself.
+    /// Approximate token count from streamed UTF-8 text. Calling
+    /// `Conversation.getTokenCount()` on a conversation with a background
+    /// channel-content refill pending blocks on the executor lock while holding
+    /// the conversation's call lock, so live and end-of-turn context metrics
+    /// are derived from the stream instead.
     nonisolated static func estimatedTokens(streamedBytes: Int) -> Int {
         guard streamedBytes > 0 else { return 0 }
         return max(1, Int((Double(streamedBytes) / 4.0).rounded()))
     }
 
-    private final class TokenCountBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var resumed = false
-        private let continuation: CheckedContinuation<Int?, Never>
-
-        init(_ continuation: CheckedContinuation<Int?, Never>) {
-            self.continuation = continuation
-        }
-
-        func finish(_ value: Int?) {
-            lock.lock()
-            if resumed {
-                lock.unlock()
-                return
-            }
-            resumed = true
-            lock.unlock()
-            continuation.resume(returning: value)
-        }
+    /// Detects native prompt-template prefix mismatches. LiteRT-LM reuses a
+    /// conversation by rendering only the new suffix, so a template whose
+    /// history rendering changes as messages are appended fails this check.
+    nonisolated static func isTemplatePrefixMismatch(message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("does not start with the previous rendered")
+            || lower.contains("is shorter than the previous rendered")
     }
 
-    /// Reads the final KV-cache token count off the main actor and with a
-    /// short deadline, because a post-turn channel-content refill can hold
-    /// the executor lock briefly after the stream ends.
-    nonisolated static func readTokenCountWithoutBlocking(
-        _ conversation: Conversation,
-        timeout: TimeInterval = 0.35
-    ) async -> Int? {
-        await withCheckedContinuation { continuation in
-            let box = TokenCountBox(continuation)
-            DispatchQueue.global(qos: .utility).async {
-                let value = try? conversation.getTokenCount()
-                box.finish(value)
-            }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
-                box.finish(nil)
+    static func isTemplatePrefixMismatch(_ error: Error) -> Bool {
+        if isTemplatePrefixMismatch(message: error.localizedDescription) {
+            return true
+        }
+        if let liteError = error as? LiteRTLMError {
+            switch liteError {
+            case .conversation(.invalidResponse(let details)):
+                return isTemplatePrefixMismatch(message: details)
+            case .conversation(.failedToStartStream(_, let details)):
+                return isTemplatePrefixMismatch(message: details)
+            default:
+                break
             }
         }
+        return false
+    }
+
+    /// Rebuilds the assistant message that belongs in replayed history for an
+    /// in-progress tool-calling turn.
+    static func replayAssistantMessage(
+        text: String,
+        channels: [String: String],
+        toolCalls: [ToolCall]
+    ) -> Message? {
+        let cleanedChannels = channels.filter { !$0.value.isEmpty }
+        let contents: [Content] = text.isEmpty ? [] : [.text(text)]
+        guard !contents.isEmpty || !cleanedChannels.isEmpty || !toolCalls.isEmpty else {
+            return nil
+        }
+        return Message(
+            contents: contents,
+            role: .model,
+            channels: cleanedChannels,
+            toolCalls: toolCalls
+        )
     }
 
     private static func toolCallSignature(_ call: ToolCall) -> String {

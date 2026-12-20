@@ -1,4 +1,5 @@
 import XCTest
+import LiteRTLM
 @testable import LocalAgent
 
 final class StateTests: XCTestCase {
@@ -349,6 +350,32 @@ final class StateTests: XCTestCase {
         // Multibyte text counts its UTF-8 bytes rather than grapheme count.
         let text = "東京"
         XCTAssertEqual(LLMEngine.estimatedTokens(streamedBytes: text.utf8.count), 2)
+    }
+
+    @MainActor
+    func testTemplatePrefixMismatchDetection() {
+        let mismatch = "Invalid response from native layer: INTERNAL: The new rendered template string does not start with the previous rendered template string. old_string: ...\"cancelled\"... new_string: ..."
+        XCTAssertTrue(LLMEngine.isTemplatePrefixMismatch(message: mismatch))
+        XCTAssertTrue(LLMEngine.isTemplatePrefixMismatch(message: "The new rendered string is shorter than the previous rendered string."))
+        XCTAssertFalse(LLMEngine.isTemplatePrefixMismatch(message: "Invalid response from native layer: CANCELLED: Task cancelled"))
+        XCTAssertFalse(LLMEngine.isTemplatePrefixMismatch(message: "Context window is full"))
+    }
+
+    @MainActor
+    func testReplayAssistantMessagePreservesToolCallHistory() {
+        let call = ToolCall(name: "websearch", id: "call-1", arguments: ["query": "swift"])
+        let message = LLMEngine.replayAssistantMessage(
+            text: "Let me check.",
+            channels: ["thought": "thinking", "empty": ""],
+            toolCalls: [call]
+        )
+        XCTAssertEqual(message?.role, .model)
+        XCTAssertEqual(message?.toString, "Let me check.")
+        XCTAssertEqual(message?.channels, ["thought": "thinking"])
+        XCTAssertEqual(message?.toolCalls.count, 1)
+        XCTAssertEqual(message?.toolCalls.first?.name, "websearch")
+        XCTAssertEqual(message?.toolCalls.first?.id, "call-1")
+        XCTAssertNil(LLMEngine.replayAssistantMessage(text: "", channels: [:], toolCalls: []))
     }
 
     @MainActor
