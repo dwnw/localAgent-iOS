@@ -498,6 +498,14 @@ final class AppModel {
         }
     }
 
+    func renameChat(_ id: UUID, title: String) {
+        chatStore.renameChat(title, for: id)
+    }
+
+    func togglePin(_ id: UUID) {
+        chatStore.togglePin(id)
+    }
+
     func clearAllChats() {
         guard !isBusy else {
             alert = AppAlert(title: "Busy right now", message: "Stop the current response before clearing chats.")

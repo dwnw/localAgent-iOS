@@ -247,6 +247,8 @@ struct ChatSession: Codable, Identifiable, Hashable, Sendable {
     var title: String
     var createdAt: Date
     var updatedAt: Date
+    /// Set when the user pins the chat. Optional so older chat files decode.
+    var pinnedAt: Date?
     var messages: [ChatMessage]
     /// Last measured KV-cache token count for this chat (valid for `lastModelID`).
     var contextTokens: Int
@@ -266,6 +268,7 @@ struct ChatSession: Codable, Identifiable, Hashable, Sendable {
         title: String = "",
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
+        pinnedAt: Date? = nil,
         messages: [ChatMessage] = [],
         contextTokens: Int = 0,
         lastModelID: String? = nil,
@@ -278,6 +281,7 @@ struct ChatSession: Codable, Identifiable, Hashable, Sendable {
         self.title = title
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.pinnedAt = pinnedAt
         self.messages = messages
         self.contextTokens = contextTokens
         self.lastModelID = lastModelID
@@ -286,6 +290,8 @@ struct ChatSession: Codable, Identifiable, Hashable, Sendable {
         self.memoryUpdatedAt = memoryUpdatedAt
         self.researchState = researchState
     }
+
+    var isPinned: Bool { pinnedAt != nil }
 
     var displayTitle: String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -350,10 +356,15 @@ final class ChatStore {
         currentChatID = draft.id
     }
 
-    /// Saved conversations with at least one message, newest first. The empty
-    /// draft chat is never listed in history.
+    /// Saved conversations with at least one message: pinned chats first, then
+    /// newest first. The empty draft chat is never listed in history.
     var sortedChats: [ChatSession] {
-        chats.filter { !$0.messages.isEmpty }.sorted { $0.updatedAt > $1.updatedAt }
+        chats.filter { !$0.messages.isEmpty }.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned {
+                return lhs.isPinned
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
     }
 
     var currentChat: ChatSession? {
@@ -470,6 +481,21 @@ final class ChatStore {
         chats[index].title = title
         chats[index].updatedAt = Date()
         revision &+= 1
+    }
+
+    func renameChat(_ title: String, for id: UUID) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = chats.firstIndex(where: { $0.id == id }) else { return }
+        chats[index].title = trimmed
+        revision &+= 1
+        saveNow()
+    }
+
+    func togglePin(_ id: UUID) {
+        guard let index = chats.firstIndex(where: { $0.id == id }) else { return }
+        chats[index].pinnedAt = chats[index].pinnedAt == nil ? Date() : nil
+        revision &+= 1
+        saveNow()
     }
 
     func appendMessages(_ messages: [ChatMessage], to id: UUID) {

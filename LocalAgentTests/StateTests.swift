@@ -159,6 +159,41 @@ final class StateTests: XCTestCase {
     }
 
     @MainActor
+    func testPinningAndRenamingChatsSortAndPersist() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalAgentTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("chats.json")
+
+        let store = ChatStore(fileURL: fileURL)
+        let firstID = store.currentChat!.id
+        store.setTitle("First chat", for: firstID)
+        store.appendMessages([.user("Question one")], to: firstID)
+        store.saveNow()
+
+        let second = store.createNewChat()
+        store.setTitle("Second chat", for: second.id)
+        store.appendMessages([.user("Question two")], to: second.id)
+        store.saveNow()
+        XCTAssertEqual(store.sortedChats.map { $0.id }, [second.id, firstID])
+
+        store.togglePin(firstID)
+        XCTAssertTrue(store.chats.first { $0.id == firstID }?.isPinned ?? false)
+        XCTAssertEqual(store.sortedChats.map { $0.id }, [firstID, second.id])
+
+        store.renameChat("Renamed chat", for: firstID)
+        XCTAssertEqual(store.chats.first { $0.id == firstID }?.title, "Renamed chat")
+
+        let reloaded = ChatStore(fileURL: fileURL)
+        XCTAssertEqual(reloaded.sortedChats.map { $0.id }, [firstID, second.id])
+        XCTAssertEqual(reloaded.sortedChats.first?.title, "Renamed chat")
+        XCTAssertEqual(reloaded.sortedChats.first?.isPinned, true)
+
+        reloaded.togglePin(firstID)
+        XCTAssertEqual(reloaded.sortedChats.map { $0.id }, [second.id, firstID])
+    }
+
+    @MainActor
     func testRemoveMessagesForRetry() {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalAgentTests-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

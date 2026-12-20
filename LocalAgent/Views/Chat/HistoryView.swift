@@ -6,6 +6,12 @@ struct HistoryView: View {
     @Environment(AppModel.self) private var app
 
     @State private var dragOffset: CGFloat = 0
+    @State private var isSearching = false
+    @State private var searchText = ""
+    @State private var renameChatID: UUID?
+    @State private var renameText = ""
+    @State private var showRenameAlert = false
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -13,6 +19,9 @@ struct HistoryView: View {
             Rectangle()
                 .fill(Theme.separator.opacity(0.45))
                 .frame(height: 0.5)
+            if isSearching {
+                searchBar
+            }
             previousChats
             if app.isBusy {
                 Text("Stop the current response to start a new chat, switch chats or change models.")
@@ -43,6 +52,30 @@ struct HistoryView: View {
                     }
                 }
         )
+        .onChange(of: isSearching) { _, active in
+            if active {
+                DispatchQueue.main.async {
+                    searchFocused = true
+                }
+            } else {
+                searchFocused = false
+                searchText = ""
+            }
+        }
+        .alert("Rename chat", isPresented: $showRenameAlert) {
+            TextField("Chat title", text: $renameText)
+            Button("Save") {
+                if let id = renameChatID {
+                    app.renameChat(id, title: renameText)
+                }
+                renameChatID = nil
+            }
+            Button("Cancel", role: .cancel) {
+                renameChatID = nil
+            }
+        } message: {
+            Text("Enter a new title for this conversation.")
+        }
     }
 
     // MARK: Compact toolbar
@@ -53,6 +86,13 @@ struct HistoryView: View {
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(Theme.label)
 
+            DrawerToolbarButton(
+                systemName: "magnifyingglass",
+                accessibilityLabel: "Search chats"
+            ) {
+                isSearching.toggle()
+            }
+
             Spacer(minLength: 6)
 
             DrawerToolbarButton(
@@ -61,13 +101,6 @@ struct HistoryView: View {
                 isEnabled: !app.isBusy
             ) {
                 app.newChat()
-            }
-
-            DrawerToolbarButton(
-                systemName: "square.stack.3d.up",
-                accessibilityLabel: "Models"
-            ) {
-                app.openModels()
             }
 
             DrawerToolbarButton(
@@ -88,7 +121,56 @@ struct HistoryView: View {
         .padding(.vertical, 7)
     }
 
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.tertiaryLabel)
+
+            TextField("Search chats", text: $searchText)
+                .font(.system(size: 15))
+                .focused($searchFocused)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Theme.tertiaryLabel)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Theme.secondaryBackground)
+        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
     // MARK: Previous chats
+
+    private var filteredChats: [ChatSession] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return app.chatsSorted }
+        return app.chatsSorted.filter { chat in
+            chat.displayTitle.localizedCaseInsensitiveContains(query)
+                || chat.previewText.localizedCaseInsensitiveContains(query)
+                || chat.messages.contains { $0.text.localizedCaseInsensitiveContains(query) }
+        }
+    }
+
+    private var isFiltering: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     @ViewBuilder private var previousChats: some View {
         if app.chatsSorted.isEmpty {
@@ -106,10 +188,24 @@ struct HistoryView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.horizontal, 20)
+        } else if filteredChats.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 26, weight: .regular))
+                    .foregroundStyle(Theme.tertiaryLabel)
+                Text("No matching chats")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.label)
+                Text("Try a different search.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryLabel)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 20)
         } else {
             List {
                 Section {
-                    ForEach(app.chatsSorted) { chat in
+                    ForEach(filteredChats) { chat in
                         chatRow(chat)
                             .listRowInsets(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 12))
                             .listRowBackground(
@@ -117,17 +213,12 @@ struct HistoryView: View {
                                     ? Theme.accentSoft.opacity(0.65)
                                     : Color.clear
                             )
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    app.deleteChat(chat.id)
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                                .disabled(app.isBusy)
+                            .contextMenu {
+                                chatMenu(chat)
                             }
                     }
                 } header: {
-                    Text("Previous chats")
+                    Text(isFiltering ? "Results" : "Previous chats")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.tertiaryLabel)
                         .textCase(nil)
@@ -137,6 +228,35 @@ struct HistoryView: View {
             .scrollContentBackground(.hidden)
             .background(Theme.background)
         }
+    }
+
+    @ViewBuilder private func chatMenu(_ chat: ChatSession) -> some View {
+        Button {
+            app.togglePin(chat.id)
+        } label: {
+            Label(chat.isPinned ? "Unpin" : "Pin", systemImage: chat.isPinned ? "pin.slash" : "pin")
+        }
+        .disabled(app.isBusy)
+
+        Button {
+            beginRename(chat)
+        } label: {
+            Label("Rename", systemImage: "pencil")
+        }
+        .disabled(app.isBusy)
+
+        Button(role: .destructive) {
+            app.deleteChat(chat.id)
+        } label: {
+            Label("Delete", systemImage: "trash")
+        }
+        .disabled(app.isBusy)
+    }
+
+    private func beginRename(_ chat: ChatSession) {
+        renameChatID = chat.id
+        renameText = chat.displayTitle
+        showRenameAlert = true
     }
 
     private func chatRow(_ chat: ChatSession) -> some View {
@@ -157,9 +277,16 @@ struct HistoryView: View {
                 }
                 Spacer(minLength: 4)
                 VStack(alignment: .trailing, spacing: 5) {
-                    Text(relativeDate(chat.updatedAt))
-                        .font(.caption2)
-                        .foregroundStyle(Theme.tertiaryLabel)
+                    HStack(spacing: 4) {
+                        if chat.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Theme.accent)
+                        }
+                        Text(relativeDate(chat.updatedAt))
+                            .font(.caption2)
+                            .foregroundStyle(Theme.tertiaryLabel)
+                    }
                     if chat.id == app.chatStore.currentChatID {
                         Image(systemName: "checkmark")
                             .font(.system(size: 11, weight: .semibold))
