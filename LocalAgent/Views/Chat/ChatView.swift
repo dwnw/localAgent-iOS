@@ -655,7 +655,21 @@ struct ChatView: View {
             statusLine
             metricsBar
 
-            HStack(alignment: .bottom, spacing: 4) {
+            HStack(alignment: .bottom, spacing: 2) {
+                Button {
+                    // Reserved for future attachment and tool actions.
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(Theme.label)
+                        .frame(width: 42, height: 46)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 4)
+                .accessibilityLabel("Add attachment")
+                .accessibilityHint("Coming soon")
+
                 TextField("Message", text: $composerText, axis: .vertical)
                     .font(.system(size: 16.5))
                     .foregroundStyle(Theme.label)
@@ -665,9 +679,9 @@ struct ChatView: View {
                     .onSubmit {
                         if !app.isBusy { sendFromComposer() }
                     }
-                    .padding(.leading, 18)
                     .padding(.vertical, 12)
-                    .padding(.trailing, 2)
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 1)
 
                 GlassButton(
                     prominent: canSend && !app.isBusy,
@@ -684,15 +698,11 @@ struct ChatView: View {
                             .frame(width: 22, height: 22)
                     }
                 }
-                .padding(.trailing, 2)
-                .padding(.bottom, 1)
+                .padding(.trailing, 4)
+                .padding(.bottom, 2)
                 .accessibilityLabel(app.isBusy ? "Stop" : "Send message")
             }
-            .glassSurface(RoundedRectangle(cornerRadius: 27, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 27, style: .continuous)
-                    .stroke(composerFocused ? Theme.accent.opacity(0.55) : Color.clear, lineWidth: 1.3)
-            }
+            .glassSurface(RoundedRectangle(cornerRadius: 28, style: .continuous))
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
