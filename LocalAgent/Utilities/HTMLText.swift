@@ -278,6 +278,115 @@ enum HTMLText {
         return rows.joined(separator: "\n")
     }
 
+    private static func replacingMatches(
+        in text: String,
+        pattern: String,
+        transform: ([String]) -> String
+    ) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+            return text
+        }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var output = text
+        for match in matches.reversed() {
+            var groups: [String] = []
+            for index in 0..<match.numberOfRanges {
+                let range = match.range(at: index)
+                groups.append(range.location == NSNotFound ? "" : ns.substring(with: range))
+            }
+            guard let range = Range(match.range, in: output) else { continue }
+            output.replaceSubrange(range, with: transform(groups))
+        }
+        return output
+    }
+
+    private static func markdownInline(_ fragment: String) -> String {
+        let text = decodeEntities(fragment.removingRegex("<[^>]+>"))
+        return normalizeWhitespace(text).replacingOccurrences(of: "\n", with: " ")
+    }
+
+    private static func markdownTable(from fragment: String) -> String? {
+        let rowMatches = fragment.regexMatches("<tr\\b[^>]*>(.*?)</tr\\s*>")
+        let fragmentNS = fragment as NSString
+        var rows: [[String]] = []
+        for rowMatch in rowMatches where rowMatch.numberOfRanges >= 2 {
+            let rowHTML = fragmentNS.substring(with: rowMatch.range(at: 1))
+            let rowNS = rowHTML as NSString
+            let cellMatches = rowHTML.regexMatches("<t[dh]\\b[^>]*>(.*?)</t[dh]\\s*>")
+            let cells = cellMatches.compactMap { cellMatch -> String? in
+                guard cellMatch.numberOfRanges >= 2 else { return nil }
+                let cellHTML = rowNS.substring(with: cellMatch.range(at: 1))
+                return markdownInline(cellHTML).replacingOccurrences(of: "|", with: "\\|")
+            }
+            if !cells.isEmpty { rows.append(cells) }
+        }
+        guard let header = rows.first, !header.isEmpty else { return nil }
+        let columnCount = rows.map(\.count).max() ?? header.count
+        func padded(_ row: [String]) -> [String] {
+            row + Array(repeating: "", count: max(0, columnCount - row.count))
+        }
+        var lines = [
+            "| " + padded(header).joined(separator: " | ") + " |",
+            "| " + Array(repeating: "---", count: columnCount).joined(separator: " | ") + " |"
+        ]
+        for row in rows.dropFirst() {
+            lines.append("| " + padded(row).joined(separator: " | ") + " |")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Converts HTML into readable Markdown for the `webfetch` tool's default
+    /// markdown format, preserving headings, links, lists and tables.
+    static func extractMarkdown(from html: String, maxLength: Int = 8000) -> (title: String?, text: String) {
+        let title = extractTitle(from: html)
+        var markdown = html
+        markdown = markdown.removingRegex("<!--.*?-->")
+        markdown = markdown.removingRegex("<head\\b[^>]*>.*?</head\\s*>")
+        markdown = markdown.removingRegex("<(script|style|noscript|svg|template|canvas|iframe|nav|footer|aside|form|button|dialog|select|option)\\b[^>]*>.*?</\\1\\s*>")
+        markdown = replacingMatches(in: markdown, pattern: "<table\\b[^>]*>.*?</table\\s*>") { groups in
+            guard let table = markdownTable(from: groups[0]) else { return "\n\n" }
+            return "\n\n\(table)\n\n"
+        }
+        markdown = replacingMatches(in: markdown, pattern: "<pre\\b[^>]*>(.*?)</pre\\s*>") { groups in
+            let code = decodeEntities(groups[1].removingRegex("<[^>]+>")).trimmed
+            return "\n\n```\n\(code)\n```\n\n"
+        }
+        markdown = replacingMatches(in: markdown, pattern: "<a\\b[^>]*\\bhref\\s*=\\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a\\s*>") { groups in
+            let href = decodeEntities(groups[1]).trimmed
+            let label = markdownInline(groups[2])
+            guard !href.isEmpty else { return label }
+            return label.isEmpty ? href : "[\(label)](\(href))"
+        }
+        for level in 1...6 {
+            markdown = replacingMatches(in: markdown, pattern: "<h\(level)\\b[^>]*>(.*?)</h\(level)\\s*>") { groups in
+                let heading = markdownInline(groups[1])
+                guard !heading.isEmpty else { return "" }
+                return "\n\n\(String(repeating: "#", count: level)) \(heading)\n\n"
+            }
+        }
+        markdown = replacingMatches(in: markdown, pattern: "<(strong|b)\\b[^>]*>(.*?)</\\1\\s*>") { groups in
+            "**\(markdownInline(groups[2]))**"
+        }
+        markdown = replacingMatches(in: markdown, pattern: "<(em|i)\\b[^>]*>(.*?)</\\1\\s*>") { groups in
+            "*\(markdownInline(groups[2]))*"
+        }
+        markdown = replacingMatches(in: markdown, pattern: "<code\\b[^>]*>(.*?)</code\\s*>") { groups in
+            "`\(markdownInline(groups[1]))`"
+        }
+        markdown = markdown.replacingRegex("<li\\b[^>]*>", with: "\n- ")
+        markdown = markdown.replacingRegex("</li\\s*>", with: "")
+        markdown = markdown.replacingRegex("<br\\s*/?>", with: "\n")
+        markdown = markdown.replacingRegex("<blockquote\\b[^>]*>", with: "\n> ")
+        markdown = markdown.replacingRegex("</(p|div|section|article|header|main|ul|ol|blockquote|tr|figure|figcaption)\\s*>", with: "\n\n")
+        markdown = markdown.replacingRegex("<[^>]+>", with: "")
+        markdown = decodeEntities(markdown)
+        let normalized = normalizeWhitespace(markdown)
+        let text = normalized.isEmpty ? extractReadableText(from: html, maxLength: maxLength).text : normalized
+        return (title, truncateForAgent(text, maxLength: maxLength))
+    }
+
     static func truncateForAgent(_ text: String, maxLength: Int) -> String {
         let limit = max(200, maxLength)
         guard text.count > limit else { return text }

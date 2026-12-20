@@ -99,6 +99,21 @@ final class SearchTests: XCTestCase {
         XCTAssertTrue(research.previewText.contains("Aspect highlights"))
     }
 
+    func testTodoWriteAllowsClearingAndUsesOpenCodeFields() async {
+        let box = ToolConfigBox(config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: ""))
+        let specs = AgentToolbox.makeSpecs(configBox: box)
+        guard let todo = specs.first(where: { $0.name == "todowrite" }) else {
+            XCTFail("Missing todowrite tool")
+            return
+        }
+        XCTAssertFalse(todo.parametersJSON.contains("priority"))
+        let cleared = await todo.run(["todos": []], { _ in })
+        XCTAssertEqual(cleared.isError, false)
+        XCTAssertEqual(cleared.resultSummary, "Todos cleared")
+        let updated = await todo.run(["todos": [["content": "Step", "status": "in_progress"]]], { _ in })
+        XCTAssertEqual(updated.resultSummary, "Todos updated: 0/1 completed")
+    }
+
     @MainActor
     func testCompactionChunking() {
         let lines = (1...60).map { "Line \($0): " + String(repeating: "word ", count: 12) }

@@ -436,10 +436,6 @@ struct AgentToolCallCard: View {
         case "plan_research": return "sparkles"
         case "fetch_url": return "doc.text.magnifyingglass"
         case "read_more": return "plus.magnifyingglass"
-        case "verify_answer": return "checkmark.seal"
-        case "plan_followup": return "scope"
-        case "followup_research": return "arrow.clockwise.circle"
-        case "repair_answer": return "wand.and.rays"
         default: return "wrench.and.screwdriver"
         }
     }
@@ -447,8 +443,8 @@ struct AgentToolCallCard: View {
     private var tint: Color {
         if isError { return Theme.orange }
         switch toolName {
-        case "webfetch", "fetch_url", "verify_answer": return Theme.green
-        case "websearch", "plan_research", "todowrite", "followup_research": return Theme.accent
+        case "webfetch", "fetch_url": return Theme.green
+        case "websearch", "plan_research", "todowrite": return Theme.accent
         default: return Theme.secondaryLabel
         }
     }
@@ -556,10 +552,6 @@ struct ResearchToolCallRow: View {
         case "web_search": return "magnifyingglass"
         case "fetch_url": return "doc.text.magnifyingglass"
         case "read_more": return "plus.magnifyingglass"
-        case "verify_answer": return "checkmark.seal"
-        case "plan_followup": return "scope"
-        case "followup_research": return "arrow.clockwise.circle"
-        case "repair_answer": return "wand.and.rays"
         default: return "wrench.and.screwdriver"
         }
     }
@@ -567,8 +559,8 @@ struct ResearchToolCallRow: View {
     private var tint: Color {
         if event.isError == true { return Theme.orange }
         switch toolName {
-        case "fetch_url", "verify_answer": return Theme.green
-        case "plan_research", "web_search", "followup_research": return Theme.accent
+        case "fetch_url": return Theme.green
+        case "plan_research", "web_search": return Theme.accent
         default: return Theme.secondaryLabel
         }
     }
@@ -699,14 +691,6 @@ struct ResearchTraceEventRow: View {
             return ("wand.and.stars", "Fallback plan", Theme.orange)
         case "evidence":
             return ("doc.on.doc", "Evidence selected", Theme.green)
-        case "model-verify":
-            return ("checkmark.seal", "Verify answer", Theme.accent)
-        case "gap-plan":
-            return ("scope", "Research gap", Theme.orange)
-        case "re-research":
-            return ("arrow.clockwise.circle", "Follow-up research", Theme.accent)
-        case "repair":
-            return ("wand.and.rays", "Repair answer", Theme.accent)
         default:
             return ("circle", event.phase.capitalized, Theme.secondaryLabel)
         }

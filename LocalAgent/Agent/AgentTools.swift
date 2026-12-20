@@ -403,11 +403,12 @@ enum AgentToolbox {
     // MARK: websearch (opencode-style web search)
 
     private static func webSearchSpec(configBox: ToolConfigBox) -> AgentToolSpec {
-        AgentToolSpec(
+        let currentYear = Calendar(identifier: .gregorian).component(.year, from: Date())
+        return AgentToolSpec(
             name: "websearch",
             displayName: "Web search",
             iconName: "magnifyingglass",
-            description: "Search the web for current information. Returns ranked results with titles, URLs, domains and snippets. Use this when you need up-to-date facts, news, prices, products, reviews, comparisons, or any information you are unsure about. After searching, use webfetch to read the most promising URLs.",
+            description: "Search the web using the user's selected search integration. Use this for current information beyond knowledge cutoff.\n\nThe current year is \(currentYear). Use this year when searching for recent information or current events. Returns ranked results with titles, URLs, domains and snippets; use webfetch to read the most promising URLs.",
             parametersJSON: """
             {
               "type": "object",
@@ -494,14 +495,23 @@ enum AgentToolbox {
             name: "webfetch",
             displayName: "Fetch URL",
             iconName: "doc.text.magnifyingglass",
-            description: "Fetch a public web page and read its cleaned main text, preserving tables. Use this to inspect promising search results, official documentation, specifications, or any URL returned by websearch. The result includes a source_number; cite facts from fetched pages like [1].",
+            description: "Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML. Markdown is the default.\n\nUse a more targeted tool when one is available. This tool is read-only. Results include a source_number for citing fetched pages like [1].",
             parametersJSON: """
             {
               "type": "object",
               "properties": {
                 "url": {
                   "type": "string",
-                  "description": "The public http(s) URL to fetch."
+                  "description": "The HTTP or HTTPS URL to fetch content from."
+                },
+                "format": {
+                  "type": "string",
+                  "enum": ["text", "markdown", "html"],
+                  "description": "The format to return the content in. Defaults to markdown."
+                },
+                "timeout": {
+                  "type": "number",
+                  "description": "Optional timeout in seconds (maximum: 120)."
                 }
               },
               "required": ["url"]
@@ -514,6 +524,8 @@ enum AgentToolbox {
                 guard let urlString = Self.stringArgument(args, "url") else {
                     return .error("webfetch requires a non-empty \"url\" argument.")
                 }
+                let format = PageFetchFormat(rawValue: (Self.stringArgument(args, "format") ?? "markdown").lowercased()) ?? .markdown
+                let timeout = min(max(Self.intArgument(args, "timeout") ?? 30, 1), 120)
                 progress("Fetching \(urlString.truncated(to: 80))…")
                 let config = configBox.current()
                 let contextLimit = max(2048, config.contextLimit)
@@ -521,11 +533,16 @@ enum AgentToolbox {
                 let cache = ResearchCache.shared
                 do {
                     let page: FetchedPage
-                    if let cached = await cache.page(for: urlString, maxChars: maxChars) {
+                    if let cached = await cache.page(for: urlString, maxChars: maxChars, format: format) {
                         page = cached
                     } else {
-                        page = try await PageFetcher.fetch(urlString: urlString, maxChars: maxChars)
-                        await cache.storePage(page, for: urlString, maxChars: maxChars)
+                        page = try await PageFetcher.fetch(
+                            urlString: urlString,
+                            maxChars: maxChars,
+                            format: format,
+                            timeoutSeconds: TimeInterval(timeout)
+                        )
+                        await cache.storePage(page, for: urlString, maxChars: maxChars, format: format)
                     }
                     let sourceNumber = configBox.nextSourceNumber()
                     let content = page.text
@@ -540,6 +557,7 @@ enum AgentToolbox {
                         "title": page.title,
                         "url": page.url.absoluteString,
                         "published": page.publishedDate ?? "",
+                        "content_type": page.contentType,
                         "content": content
                     ])
                     return AgentToolResult(
@@ -563,22 +581,21 @@ enum AgentToolbox {
             name: "todowrite",
             displayName: "Update plan",
             iconName: "checklist",
-            description: "Create or update the task list for the current work. Use this for complex multi-step tasks to track progress and keep the approach organized. Always send the complete updated list with each task's content, status (pending, in_progress, completed, cancelled) and priority (high, medium, low).",
+            description: "Create and update a todo list for the current session. The user sees it as your working plan.\n\nUse it proactively when a task has 3 or more distinct steps, or when the user gives several tasks or asks for a todo list. Skip it for a single simple task or a purely conversational request. When in doubt, use it.\n\n- Send the full list on every call; it replaces the previous one.\n- Mark items in_progress when you start them and completed as soon as they are actually done.\n- Only call it when the list changes.",
             parametersJSON: """
             {
               "type": "object",
               "properties": {
                 "todos": {
                   "type": "array",
-                  "description": "The complete updated task list.",
+                  "description": "The updated todo list.",
                   "items": {
                     "type": "object",
                     "properties": {
-                      "content": { "type": "string", "description": "Task description." },
-                      "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"], "description": "Current task status." },
-                      "priority": { "type": "string", "enum": ["high", "medium", "low"], "description": "Task priority." }
+                      "content": { "type": "string", "description": "Brief description of the task." },
+                      "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"], "description": "Current status of the task: pending, in_progress, completed, cancelled." }
                     },
-                    "required": ["content", "status", "priority"]
+                    "required": ["content", "status"]
                   }
                 }
               },
@@ -593,8 +610,14 @@ enum AgentToolbox {
             },
             run: { args, _ in
                 let rows = Self.todoRows(from: args["todos"])
-                guard !rows.isEmpty else {
-                    return .error("todowrite requires a non-empty \"todos\" array.")
+                if rows.isEmpty {
+                    return AgentToolResult(
+                        payload: .results([]),
+                        resultSummary: "Todos cleared",
+                        resultPreview: "Todos cleared",
+                        sources: [],
+                        isError: false
+                    )
                 }
                 let preview = rows.map { row in
                     let status = row["status"] ?? "pending"
@@ -605,12 +628,13 @@ enum AgentToolbox {
                     case "cancelled": marker = "[-]"
                     default: marker = "[ ]"
                     }
-                    return "\(marker) \(row["content"] ?? "") (\(status), \(row["priority"] ?? "medium"))"
+                    return "\(marker) \(row["content"] ?? "") (\(status))"
                 }.joined(separator: "\n")
                 let count = rows.count
+                let completed = rows.filter { $0["status"] == "completed" }.count
                 return AgentToolResult(
                     payload: .results(rows),
-                    resultSummary: "\(count) task\(count == 1 ? "" : "s")",
+                    resultSummary: "Todos updated: \(completed)/\(count) completed",
                     resultPreview: preview,
                     sources: [],
                     isError: false
@@ -638,7 +662,7 @@ enum AgentToolbox {
             if let string = item as? String {
                 let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return nil }
-                return ["content": trimmed, "status": "pending", "priority": "medium"]
+                return ["content": trimmed, "status": "pending"]
             }
             guard let dict = item as? [String: Any] else { return nil }
             let content = (dict["content"] as? String)
@@ -657,79 +681,8 @@ enum AgentToolbox {
             case "cancelled", "canceled": status = "cancelled"
             default: status = "pending"
             }
-            let rawPriority = ((dict["priority"] as? String) ?? "medium").lowercased()
-            let priority = ["high", "medium", "low"].contains(rawPriority) ? rawPriority : "medium"
-            return ["content": trimmed, "status": status, "priority": priority]
+            return ["content": trimmed, "status": status]
         }
-    }
-
-    // MARK: deep_research
-
-    private static func deepResearchSpec(configBox: ToolConfigBox) -> AgentToolSpec {
-        AgentToolSpec(
-            name: "deep_research",
-            displayName: "Deep research",
-            iconName: "globe.americas.fill",
-            description: "Search the live web across several sources, read the best pages and return a compact evidence packet with numbered sources. Use this for almost any question that needs current or factual information: news, prices, weather, sports, products, reviews, comparisons, recommendations, or any fact you are unsure about. For comparisons, put both items and the aspects that matter in the query (for example \"iPhone vs Samsung flagship camera battery review\"). The tool automatically searches each item separately, reads several independent pages, and returns relevant evidence passages. Base your answer only on the returned evidence, cite source numbers like [1], and say so if the evidence is missing or conflicts.",
-            parametersJSON: """
-            {
-              "type": "object",
-              "properties": {
-                "query": {
-                  "type": "string",
-                  "description": "The user's question or topic in natural language. Include both items for comparisons."
-                },
-                "max_sources": {
-                  "type": "integer",
-                  "description": "How many independent web pages to read, from 2 to 6. Defaults to 4."
-                }
-              },
-              "required": ["query"]
-            }
-            """,
-            describe: { args in
-                let query = Self.stringArgument(args, "query") ?? ""
-                return query.isEmpty ? "Planning research…" : "“\(query)”"
-            },
-            run: { args, progress in
-                guard let query = Self.stringArgument(args, "query") else {
-                    return .error("deep_research requires a non-empty \"query\" argument.")
-                }
-                let maxSources = min(max(Self.intArgument(args, "max_sources") ?? 4, 2), 6)
-                let config = configBox.current()
-                let service = ResearchService(config: config)
-                let budget = AgentHarness.evidenceBudgetCharacters(
-                    contextTokens: config.contextLimit,
-                    compact: config.compactModel,
-                    maxOutputTokens: config.maxOutputTokens,
-                    thinkingBudget: config.thinkingBudget,
-                    thinkingEnabled: config.thinkingEnabled
-                )
-                do {
-                    let result = try await service.run(
-                        query: query,
-                        maxSources: maxSources,
-                        compact: config.compactModel,
-                        evidenceBudgetCharacters: budget,
-                        now: Date(),
-                        onProgress: progress
-                    )
-                    let payload = AgentHarness.researchPayload(for: result)
-                    let sourceReferences = AgentHarness.sourceReferences(for: result)
-                    let sourceWord = result.sources.count == 1 ? "source" : "sources"
-                    let queryWord = result.searches.count == 1 ? "query" : "queries"
-                    return AgentToolResult(
-                        payload: payload,
-                        resultSummary: "\(result.sources.count) \(sourceWord) · \(result.searches.count) \(queryWord) · \(result.evidenceCharacters) chars",
-                        resultPreview: AgentHarness.researchPreview(for: result),
-                        sources: sourceReferences,
-                        isError: false
-                    )
-                } catch {
-                    return .error(error.localizedDescription)
-                }
-            }
-        )
     }
 
     // MARK: current_datetime

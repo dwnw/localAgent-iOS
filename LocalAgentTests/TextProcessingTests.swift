@@ -97,6 +97,27 @@ final class TextProcessingTests: XCTestCase {
         XCTAssertTrue(extracted.text.contains("concise description"))
     }
 
+    func testExtractMarkdownPreservesStructure() {
+        let html = """
+        <html><head><title>Specs</title></head><body>
+        <article>
+          <h1>Heading</h1>
+          <p>Check <a href="https://example.com">link</a> and <strong>bold</strong>.</p>
+          <ul><li>One</li><li>Two</li></ul>
+          <table><tr><th>Spec</th><th>Value</th></tr><tr><td>Display</td><td>6.1-inch</td></tr></table>
+        </article>
+        </body></html>
+        """
+        let result = HTMLText.extractMarkdown(from: html, maxLength: 4000)
+        XCTAssertEqual(result.title, "Specs")
+        XCTAssertTrue(result.text.contains("# Heading"))
+        XCTAssertTrue(result.text.contains("[link](https://example.com)"))
+        XCTAssertTrue(result.text.contains("**bold**"))
+        XCTAssertTrue(result.text.contains("- One\n- Two"))
+        XCTAssertTrue(result.text.contains("| Spec | Value |\n| --- | --- |\n| Display | 6.1-inch |"))
+        XCTAssertFalse(result.text.contains("Specs"))
+    }
+
     func testTruncateAtBoundary() {
         let text = (1...40).map { "Sentence number \($0) is here." }.joined(separator: " ")
         let truncated = HTMLText.truncateForAgent(text, maxLength: 200)
@@ -207,5 +228,10 @@ final class TextProcessingTests: XCTestCase {
         XCTAssertNil(URLSafety.normalizedPublicURL(from: "http://printer.local/"))
         XCTAssertNil(URLSafety.normalizedPublicURL(from: "file:///etc/passwd"))
         XCTAssertNil(URLSafety.normalizedPublicURL(from: "javascript:alert(1)"))
+        XCTAssertNil(URLSafety.normalizedPublicURL(from: "https://user:pass@example.com/private"))
+        XCTAssertEqual(
+            URLSafety.normalizedPublicURL(from: "https://example.com/page#section")?.absoluteString,
+            "https://example.com/page"
+        )
     }
 }

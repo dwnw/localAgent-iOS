@@ -1,9 +1,6 @@
 import Foundation
 
-/// App-level orchestration for the on-device agent. Research planning and
-/// routing are model-driven (see `ResearchService` and
-/// `LLMEngine.planResearchStep`); the helpers here build evidence packets,
-/// resolve fallback follow-up queries, and run generic integrity checks.
+/// App-level helpers for the on-device agent's research tooling.
 enum AgentHarness {
     static func researchPayload(for result: ResearchResult) -> AgentToolPayload {
         let rows: [[String: String]] = result.sources.map { source in
@@ -117,60 +114,6 @@ enum AgentHarness {
         return []
     }
 
-    struct CitationReport: Equatable, Sendable {
-        let citedNumbers: [Int]
-        let invalidNumbers: [Int]
-        let sourceCount: Int
-
-        var hasCitations: Bool { !citedNumbers.isEmpty }
-        var isValid: Bool { invalidNumbers.isEmpty && (hasCitations || sourceCount == 0) }
-
-        var summary: String {
-            if sourceCount == 0 { return "No sources available for citation check." }
-            if invalidNumbers.isEmpty && hasCitations {
-                return "Citations valid: \(citedNumbers.map(String.init).joined(separator: ", ")) of \(sourceCount) sources."
-            }
-            if !invalidNumbers.isEmpty {
-                return "Invalid citations: \(invalidNumbers.map(String.init).joined(separator: ", ")); valid sources are 1–\(sourceCount)."
-            }
-            return "Answer contained no inline source citations despite \(sourceCount) retrieved sources."
-        }
-
-        var warningMessage: String? {
-            if !invalidNumbers.isEmpty {
-                let numbers = invalidNumbers.map { "[\($0)]" }.joined(separator: ", ")
-                return "Citation check: \(numbers) does not match any retrieved source. Only sources 1–\(sourceCount) are available."
-            }
-            if !hasCitations && sourceCount > 0 {
-                return "Citation check: this answer did not cite any of the \(sourceCount) retrieved sources."
-            }
-            return nil
-        }
-    }
-
-    /// Post-generation validation that inline citations point at real retrieved
-    /// sources and that a researched factual answer actually cites something.
-    static func verifyCitations(in answer: String, research: ResearchResult?) -> CitationReport {
-        let sourceCount = research?.sources.count ?? 0
-        guard sourceCount > 0 else {
-            return CitationReport(citedNumbers: [], invalidNumbers: [], sourceCount: 0)
-        }
-        let ns = answer as NSString
-        let matches = answer.regexMatches("\\[(\\d+(?:\\s*,\\s*\\d+)*)\\]")
-        var cited = Set<Int>()
-        for match in matches where match.numberOfRanges >= 2 {
-            let group = ns.substring(with: match.range(at: 1))
-            for part in group.split(separator: ",") {
-                if let number = Int(part.trimmingCharacters(in: .whitespaces)) {
-                    cited.insert(number)
-                }
-            }
-        }
-        let sorted = cited.sorted()
-        let invalid = sorted.filter { $0 < 1 || $0 > sourceCount }
-        return CitationReport(citedNumbers: sorted, invalidNumbers: invalid, sourceCount: sourceCount)
-    }
-
     static func evidenceBudgetCharacters(
         contextTokens: Int,
         compact: Bool,
@@ -209,104 +152,6 @@ enum AgentHarness {
             }
         }
         return lines.joined(separator: "\n")
-    }
-
-    struct AnswerCritique: Equatable, Sendable {
-        let satisfied: Bool
-        let issues: [String]
-        let needsMoreResearch: Bool
-        let suggestedQueries: [String]
-
-        init(
-            satisfied: Bool,
-            issues: [String],
-            needsMoreResearch: Bool = false,
-            suggestedQueries: [String] = []
-        ) {
-            self.satisfied = satisfied
-            self.issues = issues
-            self.needsMoreResearch = needsMoreResearch
-            self.suggestedQueries = suggestedQueries
-        }
-
-        var summary: String {
-            if satisfied {
-                return "Model verifier: answer satisfies the question."
-            }
-            var parts = issues
-            if needsMoreResearch {
-                parts.append(suggestedQueries.isEmpty
-                    ? "More research suggested."
-                    : "More research suggested: \(suggestedQueries.joined(separator: " | ")).")
-            }
-            return "Model verifier issues: \(parts.joined(separator: " "))"
-        }
-    }
-
-    struct AnswerVerification: Equatable, Sendable {
-        let citations: CitationReport
-        let unsupportedNumbers: [String]
-
-        var issues: [String] {
-            var result: [String] = []
-            if let citationWarning = citations.warningMessage {
-                result.append(citationWarning)
-            }
-            if !unsupportedNumbers.isEmpty {
-                result.append("Number(s) not found in any source: \(unsupportedNumbers.joined(separator: ", ")).")
-            }
-            return result
-        }
-
-        var needsRepair: Bool { !issues.isEmpty }
-        var isValid: Bool { !needsRepair }
-        var summary: String {
-            if issues.isEmpty {
-                return "Verified: citations valid\(citations.hasCitations ? ", numbers grounded." : ".")"
-            }
-            return "Issues: \(issues.joined(separator: " "))"
-        }
-        var warningMessage: String? {
-            guard !issues.isEmpty else { return nil }
-            return issues.joined(separator: " ")
-        }
-    }
-
-    /// Generic deterministic integrity checks: citation validity and whether
-    /// numeric claims appear in retrieved evidence. Semantic completeness and
-    /// faithfulness are judged by the model verifier in LLMEngine.
-    static func verifyAnswer(_ answer: String, research: ResearchResult?) -> AnswerVerification {
-        let citationReport = verifyCitations(in: answer, research: research)
-        guard let research, !research.sources.isEmpty else {
-            return AnswerVerification(citations: citationReport, unsupportedNumbers: [])
-        }
-        let evidenceText = research.sources
-            .flatMap { [$0.title] + $0.passages }
-            .joined(separator: " ") + " " + research.highlights.map(\.text).joined(separator: " ")
-        let evidenceNumbers = normalizedNumbers(in: evidenceText)
-        let answerWithoutCitations = answer.replacingRegex("\\[\\d+(?:\\s*,\\s*\\d+)*\\]", with: " ")
-        let answerNumbers = normalizedNumbers(in: answerWithoutCitations)
-        let unsupported = answerNumbers.filter { number in
-            guard !evidenceNumbers.contains(number) else { return false }
-            return number.count >= 2 || number.contains(".")
-        }.sorted()
-        return AnswerVerification(
-            citations: citationReport,
-            unsupportedNumbers: unsupported
-        )
-    }
-
-    private static func normalizedNumbers(in text: String) -> Set<String> {
-        let ns = text as NSString
-        let matches = text.regexMatches("\\d[\\d,]*(?:\\.\\d+)?")
-        var numbers = Set<String>()
-        for match in matches {
-            let raw = ns.substring(with: match.range)
-                .replacingOccurrences(of: ",", with: "")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            if !raw.isEmpty { numbers.insert(raw) }
-        }
-        return numbers
     }
 
     /// Wraps the user's question with a compact, source-numbered evidence packet

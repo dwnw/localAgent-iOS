@@ -745,6 +745,9 @@ final class StateTests: XCTestCase {
         XCTAssertTrue(json.contains("\"webfetch\""))
         XCTAssertTrue(json.contains("\"todowrite\""))
         XCTAssertTrue(json.contains("\"current_datetime\""))
+        XCTAssertTrue(json.contains("\"format\""))
+        XCTAssertTrue(json.contains("\"timeout\""))
+        XCTAssertFalse(json.contains("\"priority\""))
         XCTAssertTrue(json.contains("\"type\":\"function\""))
         // Validate the JSON is well-formed.
         let data = try XCTUnwrap(json.data(using: .utf8))

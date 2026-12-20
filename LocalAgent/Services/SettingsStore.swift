@@ -378,8 +378,8 @@ final class SettingsStore {
 
     Available tools:
     - websearch: search the web and get ranked results with titles, URLs and snippets.
-    - webfetch: fetch a URL and read its cleaned main text (including tables). Results include a source_number.
-    - todowrite: create or update a structured task list for complex multi-step work.
+    - webfetch: fetch a URL as markdown, text or HTML and read its content (including tables). Results include a source_number.
+    - todowrite: create or update a todo list for multi-step work. Use it proactively for 3+ distinct steps or multiple requested tasks; skip it for simple one-step or conversational requests. Send the full list each call and mark items in_progress or completed as you work.
     - current_datetime: get the current local date and time.
 
     How to work:

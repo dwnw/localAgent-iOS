@@ -322,8 +322,11 @@ enum URLSafety {
               scheme == "http" || scheme == "https",
               let host = url.host?.lowercased(),
               !host.isEmpty else { return nil }
+        guard url.user == nil, url.password == nil else { return nil }
         if isBlockedHost(host) { return nil }
-        return url
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        components.fragment = nil
+        return components.url ?? url
     }
 
     static func isBlockedHost(_ rawHost: String) -> Bool {
@@ -373,12 +376,20 @@ struct FetchedPage: Equatable, Sendable {
     }
 }
 
+enum PageFetchFormat: String, Equatable, Sendable {
+    case markdown
+    case text
+    case html
+}
+
 enum PageFetchError: LocalizedError {
     case invalidURL
     case blockedURL
     case unsafeRedirect
+    case tooManyRedirects
     case emptyResponse
     case tooLarge
+    case timeout
     case httpStatus(Int)
     case unsupportedContentType(String)
 
@@ -390,10 +401,14 @@ enum PageFetchError: LocalizedError {
             return "LocalAgent only fetches public web pages. Localhost, private-network and link-local addresses are blocked."
         case .unsafeRedirect:
             return "The page redirected to a blocked or non-web address."
+        case .tooManyRedirects:
+            return "Too many redirects."
         case .emptyResponse:
             return "The page returned an empty response."
         case .tooLarge:
-            return "The page is too large to read (over 3 MB)."
+            return "The page is too large to read (over 5 MB)."
+        case .timeout:
+            return "Request timed out."
         case .httpStatus(let code):
             return "The page returned HTTP \(code)."
         case .unsupportedContentType(let type):
@@ -404,12 +419,25 @@ enum PageFetchError: LocalizedError {
 
 final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
+    private let maxRedirects: Int
     private var rejected = false
+    private var redirects = 0
+    private var exceeded = false
+
+    init(maxRedirects: Int = 10) {
+        self.maxRedirects = maxRedirects
+    }
 
     var didRejectRedirect: Bool {
         lock.lock()
         defer { lock.unlock() }
         return rejected
+    }
+
+    var didExceedMaxRedirects: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return exceeded
     }
 
     func urlSession(
@@ -419,6 +447,15 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked S
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        lock.lock()
+        redirects += 1
+        if redirects > maxRedirects {
+            exceeded = true
+            lock.unlock()
+            completionHandler(nil)
+            return
+        }
+        lock.unlock()
         let target = request.url?.absoluteString ?? ""
         if URLSafety.normalizedPublicURL(from: target) == nil {
             lock.lock()
@@ -432,9 +469,14 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked S
 }
 
 enum PageFetcher {
-    static let maximumBytes = 3_000_000
+    static let maximumBytes = 5_000_000
 
-    static func fetch(urlString: String, maxChars: Int = 8000) async throws -> FetchedPage {
+    static func fetch(
+        urlString: String,
+        maxChars: Int = 8000,
+        format: PageFetchFormat = .text,
+        timeoutSeconds: TimeInterval = 30
+    ) async throws -> FetchedPage {
         guard let url = URLSafety.normalizedPublicURL(from: urlString) else {
             if urlString.contains("://") {
                 throw PageFetchError.blockedURL
@@ -443,38 +485,58 @@ enum PageFetcher {
         }
         let limit = min(max(maxChars, 1000), 20_000)
         var request = URLRequest(url: url)
-        request.timeoutInterval = 20
+        request.timeoutInterval = min(max(timeoutSeconds, 1), 120)
         request.setValue(WebSearchService.mobileUserAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("text/html,application/xhtml+xml,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.5", forHTTPHeaderField: "Accept")
+        request.setValue(acceptHeader(for: format), forHTTPHeaderField: "Accept")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
         let redirectDelegate = SafeRedirectDelegate()
         do {
             let (data, response) = try await URLSession.shared.data(for: request, delegate: redirectDelegate)
-            guard let http = response as? HTTPURLResponse else {
-                throw PageFetchError.emptyResponse
+            guard !redirectDelegate.didExceedMaxRedirects else {
+                throw PageFetchError.tooManyRedirects
             }
             guard !redirectDelegate.didRejectRedirect else {
                 throw PageFetchError.unsafeRedirect
+            }
+            guard let http = response as? HTTPURLResponse else {
+                throw PageFetchError.emptyResponse
             }
             guard let finalString = http.url?.absoluteString,
                   let finalURL = URLSafety.normalizedPublicURL(from: finalString) else {
                 throw PageFetchError.unsafeRedirect
             }
-            return try process(data: data, http: http, finalURL: finalURL, rawText: decodeText(data), limit: limit)
+            return try process(data: data, http: http, finalURL: finalURL, rawText: decodeText(data), limit: limit, format: format)
         } catch let error as PageFetchError {
             throw error
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            if redirectDelegate.didExceedMaxRedirects {
+                throw PageFetchError.tooManyRedirects
+            }
             if redirectDelegate.didRejectRedirect {
                 throw PageFetchError.unsafeRedirect
+            }
+            if let urlError = error as? URLError, urlError.code == .timedOut {
+                throw PageFetchError.timeout
             }
             throw error
         }
     }
 
-    private static func process(data: Data, http: HTTPURLResponse, finalURL: URL, rawText: String, limit: Int) throws -> FetchedPage {
+    private static func acceptHeader(for format: PageFetchFormat) -> String {
+        switch format {
+        case .markdown:
+            return "text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1"
+        case .text:
+            return "text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1"
+        case .html:
+            return "text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, text/markdown;q=0.7, */*;q=0.1"
+        }
+    }
+
+    private static func process(data: Data, http: HTTPURLResponse, finalURL: URL, rawText: String, limit: Int, format: PageFetchFormat) throws -> FetchedPage {
         guard (200...299).contains(http.statusCode) else {
             throw PageFetchError.httpStatus(http.statusCode)
         }
@@ -487,18 +549,42 @@ enum PageFetcher {
         let looksLikeHTML = mime.contains("html") || rawText.prefix(600).lowercased().contains("<html") || rawText.prefix(600).lowercased().contains("<!doctype html")
 
         if looksLikeHTML || mime.isEmpty {
-            let extracted = HTMLText.extractReadableText(from: rawText, maxLength: limit)
             let fallbackTitle = finalURL.host ?? "Web page"
-            let title = (extracted.title?.trimmed.isEmpty == false ? extracted.title! : fallbackTitle)
-            let truncated = extracted.text.contains("[Content truncated at")
-            return FetchedPage(
-                title: title,
-                url: finalURL,
-                text: extracted.text,
-                contentType: "text/html",
-                truncated: truncated,
-                publishedDate: HTMLText.extractPublishedDate(from: rawText)
-            )
+            let extractedTitle = HTMLText.extractTitle(from: rawText)?.trimmed ?? ""
+            let title = extractedTitle.isEmpty ? fallbackTitle : extractedTitle
+            let publishedDate = HTMLText.extractPublishedDate(from: rawText)
+            switch format {
+            case .html:
+                let text = HTMLText.truncateForAgent(rawText, maxLength: limit)
+                return FetchedPage(
+                    title: title,
+                    url: finalURL,
+                    text: text,
+                    contentType: "text/html",
+                    truncated: rawText.count > limit,
+                    publishedDate: publishedDate
+                )
+            case .markdown:
+                let extracted = HTMLText.extractMarkdown(from: rawText, maxLength: limit)
+                return FetchedPage(
+                    title: title,
+                    url: finalURL,
+                    text: extracted.text,
+                    contentType: "text/html",
+                    truncated: extracted.text.contains("[Content truncated at"),
+                    publishedDate: publishedDate
+                )
+            case .text:
+                let extracted = HTMLText.extractReadableText(from: rawText, maxLength: limit)
+                return FetchedPage(
+                    title: title,
+                    url: finalURL,
+                    text: extracted.text,
+                    contentType: "text/html",
+                    truncated: extracted.text.contains("[Content truncated at"),
+                    publishedDate: publishedDate
+                )
+            }
         }
 
         if mime.contains("json") || mime.contains("+json") {

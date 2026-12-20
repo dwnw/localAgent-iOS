@@ -1894,6 +1894,7 @@ actor ResearchCache {
         let page: FetchedPage
         let date: Date
         let maxChars: Int
+        let format: PageFetchFormat
     }
 
     private var searches: [String: SearchEntry] = [:]
@@ -1910,16 +1911,17 @@ actor ResearchCache {
         searches[key] = SearchEntry(results: results, date: now)
     }
 
-    func page(for url: String, maxChars: Int, now: Date = Date()) -> FetchedPage? {
-        let key = url.lowercased()
+    func page(for url: String, maxChars: Int, format: PageFetchFormat = .text, now: Date = Date()) -> FetchedPage? {
+        let key = "\(url.lowercased())|\(format.rawValue)"
         guard let entry = pages[key],
               entry.maxChars >= maxChars,
+              entry.format == format,
               now.timeIntervalSince(entry.date) < 21_600 else { return nil }
         return entry.page
     }
 
-    func storePage(_ page: FetchedPage, for url: String, maxChars: Int, now: Date = Date()) {
-        let key = url.lowercased()
-        pages[key] = PageEntry(page: page, date: now, maxChars: maxChars)
+    func storePage(_ page: FetchedPage, for url: String, maxChars: Int, format: PageFetchFormat = .text, now: Date = Date()) {
+        let key = "\(url.lowercased())|\(format.rawValue)"
+        pages[key] = PageEntry(page: page, date: now, maxChars: maxChars, format: format)
     }
 }

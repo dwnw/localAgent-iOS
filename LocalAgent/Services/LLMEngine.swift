@@ -608,8 +608,7 @@ final class LLMEngine {
     func streamTurn(
         chat: ChatSession,
         prompt: String,
-        settings: SettingsStore,
-        research: ResearchResult? = nil
+        settings: SettingsStore
     ) -> AsyncThrowingStream<LLMStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task { @MainActor [weak self] in
@@ -652,7 +651,7 @@ final class LLMEngine {
                         lastFlush = now
                     }
 
-                    let modelPrompt = AgentHarness.modelPrompt(prompt: prompt, research: research)
+                    let modelPrompt = prompt
                     let promptTokensEstimate = Self.estimatedTokens(streamedBytes: modelPrompt.utf8.count)
                     var nextMessage = Message(modelPrompt)
                     var turnHistory: [Message] = []
@@ -1582,133 +1581,6 @@ final class LLMEngine {
         value.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "|" })
             .map { stripQuotes(String($0)) }
             .filter { !$0.isEmpty }
-    }
-
-    /// Model-based answer verification. Judges whether the draft satisfies every
-    /// part of the user's question and is grounded in the evidence, without
-    /// relying on keyword checklists. Also detects when the evidence itself has
-    /// gaps and suggests follow-up searches.
-    func critiqueAnswer(
-        question: String,
-        draft: String,
-        research: ResearchResult
-    ) async -> AgentHarness.AnswerCritique? {
-        guard isReady else { return nil }
-        let evidence = AgentHarness.evidenceText(for: research)
-        let system = """
-        You are the verification module of a research agent. Check whether the draft answer fully and faithfully answers the user's actual question using ONLY facts present in the supplied evidence, with correct source citations like [1]. Judge the question on its own terms: if the user asked for specific details (such as numbers, dates, prices, specifications, measurements, names, comparisons, or reviews), verify those details are actually present and supported by the evidence. For comparison questions, verify the answer compares the items concretely using facts from the evidence; flag vague statements like "better", "improved", or "new" that replace specific models, numbers, or features available in the evidence. Do not apply a fixed checklist to unrelated questions. Also check that claims, numbers, and attribution are supported by the evidence and that nothing important was invented. Return ONLY JSON with keys: "satisfied" (boolean), "issues" (array of concise strings, empty when satisfied), "needs_more_research" (boolean, true only when the evidence itself lacks information needed to answer, not merely because the draft needs rewriting), and "suggested_queries" (array of 0-3 targeted web search queries that would fill missing evidence).
-        """
-        let userPrompt = """
-        User question:
-        \(question)
-
-        Draft answer:
-        \(draft)
-
-        <research_evidence>
-        \(evidence)
-        </research_evidence>
-
-        Verification JSON:
-        """
-        return await temporaryJSONCompletion(
-            system: system,
-            userPrompt: userPrompt,
-            maxOutputTokens: 300,
-            retryPrompt: "Your previous reply was not valid JSON. Reply with ONLY the compact JSON object now, with no markdown or explanation.",
-            parse: { Self.parseAnswerCritique($0) }
-        )
-    }
-
-    nonisolated static func parseAnswerCritique(_ raw: String) -> AgentHarness.AnswerCritique? {
-        guard let payload = extractJSONPayload(from: raw),
-              let object = payload as? [String: Any] else { return nil }
-        let hasKey = object["satisfied"] != nil || object["issues"] != nil
-            || object["needs_more_research"] != nil || object["needs_research"] != nil
-        guard hasKey else { return nil }
-        let satisfied = flexibleBool(firstValue(in: object, keys: ["satisfied", "valid", "ok", "pass"])) ?? false
-        let issues = flexibleStringList(firstValue(in: object, keys: ["issues", "problems", "errors", "missing"]))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let needsMore = flexibleBool(firstValue(in: object, keys: ["needs_more_research", "needs_research", "more_research", "insufficient_evidence"])) ?? false
-        let suggested = flexibleStringList(firstValue(in: object, keys: ["suggested_queries", "search_queries", "queries", "follow_up_queries"]))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        return AgentHarness.AnswerCritique(
-            satisfied: satisfied,
-            issues: issues,
-            needsMoreResearch: needsMore,
-            suggestedQueries: suggested
-        )
-    }
-
-    /// Repairs a draft answer that failed verification. Returns `nil` on failure
-    /// so the original draft is kept with a warning.
-    func repairAnswer(
-        question: String,
-        draft: String,
-        research: ResearchResult,
-        issues: [String],
-        settings: SettingsStore
-    ) async -> String? {
-        guard let engine, isReady, !issues.isEmpty else { return nil }
-        let evidence = AgentHarness.evidenceText(for: research)
-        let issueList = issues.map { "- \($0)" }.joined(separator: "\n")
-        let system = """
-        You revise a draft answer using the supplied research evidence. Fix every listed issue: use only facts, numbers, quotes, and URLs found in the evidence, cite claims with source numbers like [1], answer every part of the user's question, and remove unsupported details. Replace vague claims like "better", "improved", or "new" with the concrete names, numbers, capacities, sizes, prices, features, and differences found in the evidence. For comparisons, compare each item point by point using evidence details, and say "not available in the sources" for anything genuinely missing rather than using vague claims. Keep the answer concise, direct, and well structured. Output only the revised Markdown answer.
-        """
-        let userPrompt = """
-        User question:
-        \(question)
-
-        Issues to fix:
-        \(issueList)
-
-        Draft answer:
-        \(draft)
-
-        <research_evidence>
-        \(evidence)
-        </research_evidence>
-
-        Revised answer:
-        """
-        do {
-            let sampler = try SamplerConfig(topK: 40, topP: 0.9, temperature: 0.2)
-            let noThinking = ThinkingConfig(enableThinking: false, thinkingTokenBudget: 0)
-            let config = ConversationConfig(
-                systemMessage: Message(system, role: .system),
-                initialMessages: [],
-                tools: [],
-                samplerConfig: sampler,
-                enableToolCallStreaming: false,
-                thinkingConfig: noThinking,
-                automaticToolCalling: false,
-                enableResponseFormat: false
-            )
-            let temporary = try await engine.createConversation(with: config)
-            let responseText: String
-            do {
-                let response = try await temporary.sendMessage(
-                    Message(userPrompt),
-                    maxOutputTokens: max(256, effectiveMaxOutputTokens(settings: settings)),
-                    thinkingConfig: noThinking
-                )
-                responseText = response.toString
-            } catch {
-                await Task.detached(priority: .userInitiated) {
-                    temporary.close()
-                }.value
-                return nil
-            }
-            await Task.detached(priority: .userInitiated) {
-                temporary.close()
-            }.value
-            let cleaned = responseText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return cleaned.isEmpty ? nil : cleaned
-        } catch {
-            return nil
-        }
     }
 
     nonisolated static func cleanedRewrittenQuery(_ raw: String) -> String? {
