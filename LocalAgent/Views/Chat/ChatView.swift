@@ -419,9 +419,25 @@ struct ChatView: View {
 
     private var topBar: some View {
         HStack(spacing: 8) {
-            TopBarIconButton(systemName: "line.3.horizontal", accessibilityLabel: "Chats, models and settings") {
+            Button {
                 app.openChats()
+            } label: {
+                VStack(spacing: 5) {
+                    Capsule()
+                        .fill(Theme.label)
+                        .frame(width: 18, height: 2.2)
+                    Capsule()
+                        .fill(Theme.label)
+                        .frame(width: 18, height: 2.2)
+                }
+                .frame(width: 44, height: 44)
+                .background {
+                    GlassBackdrop(shape: Circle())
+                }
+                .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Chats, models and settings")
 
             Spacer(minLength: 4)
 
@@ -463,18 +479,18 @@ struct ChatView: View {
 
             HStack(spacing: 0) {
                 topBarPillButton(
-                    systemName: "gearshape",
-                    accessibilityLabel: "\(app.selectedModel.shortName) settings"
-                ) {
-                    activeSheet = .modelSettings
-                }
-
-                topBarPillButton(
                     systemName: "square.and.pencil",
                     accessibilityLabel: "New chat",
                     isEnabled: !app.isBusy
                 ) {
                     app.newChat()
+                }
+
+                topBarPillButton(
+                    systemName: "ellipsis",
+                    accessibilityLabel: "\(app.selectedModel.shortName) settings"
+                ) {
+                    activeSheet = .modelSettings
                 }
             }
             .background {
