@@ -4,13 +4,15 @@ import Foundation
 
 enum ModelFamily: String, Codable, Hashable, Sendable {
     case gemma
+    case bonsai
     case qwen
     case custom
 
     var displayName: String {
         switch self {
-        case .gemma: return "Gemma 4"
-        case .qwen: return "Qwen3"
+        case .gemma: return "Gemma"
+        case .bonsai: return "Ternary Bonsai"
+        case .qwen: return "Qwen"
         case .custom: return "Imported"
         }
     }
@@ -18,9 +20,24 @@ enum ModelFamily: String, Codable, Hashable, Sendable {
     var iconName: String {
         switch self {
         case .gemma: return "sparkles"
+        case .bonsai: return "leaf.fill"
         case .qwen: return "bolt.fill"
         case .custom: return "shippingbox.fill"
         }
+    }
+
+    /// Brand artwork bundled in Assets.xcassets for preset model families.
+    var iconAssetName: String? {
+        switch self {
+        case .gemma: return "GemmaIcon"
+        case .bonsai: return "BonsaiIcon"
+        case .qwen: return "QwenIcon"
+        case .custom: return nil
+        }
+    }
+
+    var usesTemplateIcon: Bool {
+        self == .bonsai
     }
 }
 
@@ -166,7 +183,7 @@ enum ModelCatalog {
             id: "bonsai-2-9b-8k",
             name: "Ternary Bonsai 2 9B",
             shortName: "Bonsai 2 9B",
-            family: .qwen,
+            family: .bonsai,
             tagline: "Efficient 9B reasoning",
             details: "A text-only Qwen3.5-9B-based ternary model quantized to INT2 per-channel with fp32 activations and an 8K context window. Thinking mode is included; tool calling is not supported by the bundle. The publisher verified CPU inference with LiteRT-LM 0.21.0; GPU behavior is untested.",
             repo: "dwnw/Ternary-Bonsai-2-9B-litert-lm",
@@ -185,7 +202,7 @@ enum ModelCatalog {
             id: "bonsai-2-9b-32k-sdpa",
             name: "Ternary Bonsai 2 9B SDPA",
             shortName: "Bonsai 2 9B SDPA",
-            family: .qwen,
+            family: .bonsai,
             tagline: "Experimental 32K context",
             details: "Experimental text-only INT2 build with INT2 embeddings, fp16 activations and fused SDPA attention, with a dynamic context window up to 32K tokens. Thinking mode is included; tool calling is not supported by the bundle. The publisher verified CPU inference with LiteRT-LM 0.21.0 but did not test GPU or iOS; if GPU loading fails, switch to CPU and keep context modest to avoid memory pressure.",
             repo: "dwnw/Ternary-Bonsai-2-9B-litert-lm",

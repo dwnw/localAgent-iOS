@@ -81,13 +81,14 @@ extension ModelFamily {
     var tint: Color {
         switch self {
         case .gemma: return Color.adaptive(light: 0x3558CC, dark: 0x93A8FF)
+        case .bonsai: return Color.adaptive(light: 0x2D7A5B, dark: 0x7BD4AE)
         case .qwen: return Color.adaptive(light: 0x7A4BCF, dark: 0xC3A6FF)
         case .custom: return Color(.systemGray)
         }
     }
 }
 
-/// A quiet, tinted icon for a model family. Replaces the earlier gradient badges.
+/// A quiet, tinted icon for a model family with bundled brand artwork.
 struct ModelIcon: View {
     let family: ModelFamily
     var size: CGFloat = 38
@@ -96,9 +97,19 @@ struct ModelIcon: View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
                 .fill(family.tint.opacity(0.13))
-            Image(systemName: family.iconName)
-                .font(.system(size: size * 0.4, weight: .semibold))
-                .foregroundStyle(family.tint)
+            if let assetName = family.iconAssetName {
+                Image(assetName)
+                    .resizable()
+                    .renderingMode(family.usesTemplateIcon ? .template : .original)
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .foregroundStyle(family.usesTemplateIcon ? Theme.label : family.tint)
+                    .frame(width: size * 0.64, height: size * 0.64)
+            } else {
+                Image(systemName: family.iconName)
+                    .font(.system(size: size * 0.4, weight: .semibold))
+                    .foregroundStyle(family.tint)
+            }
         }
         .frame(width: size, height: size)
     }
@@ -170,19 +181,80 @@ struct TopBarIconButton: View {
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        GlassButton(isEnabled: isEnabled, action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(Theme.label)
-                .frame(width: 48, height: 48)
-                .background {
-                    GlassBackdrop(shape: Circle())
-                }
-                .contentShape(Circle())
+                .frame(width: 24, height: 24)
         }
-        .buttonStyle(.plain)
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.35)
         .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+/// Button wrapper that uses Apple's native Liquid Glass button styles on
+/// iOS 26+, with the custom glass fallback on earlier systems.
+struct GlassButton<Label: View>: View {
+    var prominent: Bool = false
+    var isEnabled: Bool = true
+    let action: () -> Void
+    let label: () -> Label
+
+    init(
+        prominent: Bool = false,
+        isEnabled: Bool = true,
+        action: @escaping () -> Void,
+        @ViewBuilder label: @escaping () -> Label
+    ) {
+        self.prominent = prominent
+        self.isEnabled = isEnabled
+        self.action = action
+        self.label = label
+    }
+
+    var body: some View {
+        Group {
+            if #available(iOS 26.0, *) {
+                if prominent {
+                    Button(action: action) {
+                        label().contentShape(Rectangle())
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.large)
+                } else {
+                    Button(action: action) {
+                        label().contentShape(Rectangle())
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.large)
+                }
+            } else {
+                Button(action: action) {
+                    label()
+                        .frame(minWidth: 48, minHeight: 48)
+                        .background {
+                            GlassBackdrop(shape: Capsule(style: .continuous), prominent: prominent)
+                        }
+                        .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.45)
+    }
+}
+
+extension View {
+    /// Applies Apple's native Liquid Glass material to a surface such as the
+    /// message input or search field, falling back on earlier iOS versions.
+    @ViewBuilder
+    func glassSurface<S: InsettableShape>(_ shape: S) -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular, in: shape)
+        } else {
+            self.background {
+                GlassBackdrop(shape: shape)
+            }
+        }
     }
 }

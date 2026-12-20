@@ -92,7 +92,7 @@ struct HistoryView: View {
 
             Spacer(minLength: 6)
 
-            HStack(spacing: 0) {
+            HStack(spacing: 6) {
                 DrawerToolbarButton(
                     systemName: "magnifyingglass",
                     accessibilityLabel: "Search chats"
@@ -107,9 +107,6 @@ struct HistoryView: View {
                     app.closeChats()
                 }
             }
-            .background {
-                GlassBackdrop(shape: Capsule(style: .continuous))
-            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
@@ -118,43 +115,24 @@ struct HistoryView: View {
 
     private var bottomBar: some View {
         HStack(spacing: 12) {
-            Button {
+            DrawerToolbarButton(
+                systemName: "gearshape",
+                accessibilityLabel: "Settings"
+            ) {
                 app.openSettings()
-            } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Theme.label)
-                    .frame(width: 52, height: 52)
-                    .background {
-                        GlassBackdrop(shape: Circle())
-                    }
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Settings")
 
             Spacer(minLength: 4)
 
-            Button {
-                app.newChat()
-            } label: {
-                HStack(spacing: 9) {
+            GlassButton(prominent: true, isEnabled: !app.isBusy, action: { app.newChat() }) {
+                HStack(spacing: 8) {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 18, weight: .semibold))
                     Text("Chat")
                         .font(.system(size: 16.5, weight: .semibold))
                 }
                 .foregroundStyle(Color.white)
-                .padding(.horizontal, 22)
-                .frame(height: 52)
-                .background {
-                    GlassBackdrop(shape: Capsule(style: .continuous), prominent: true)
-                }
-                .contentShape(Capsule(style: .continuous))
             }
-            .buttonStyle(.plain)
-            .disabled(app.isBusy)
-            .opacity(app.isBusy ? 0.45 : 1)
             .accessibilityLabel("New chat")
         }
         .padding(.horizontal, 16)
@@ -189,9 +167,7 @@ struct HistoryView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background {
-            GlassBackdrop(shape: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        }
+        .glassSurface(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
     }
@@ -359,16 +335,12 @@ private struct DrawerToolbarButton: View {
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        GlassButton(isEnabled: isEnabled, action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 18.5, weight: .semibold))
                 .foregroundStyle(Theme.label)
-                .frame(width: 48, height: 48)
-                .contentShape(Rectangle())
+                .frame(width: 24, height: 24)
         }
-        .buttonStyle(.plain)
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.35)
         .accessibilityLabel(accessibilityLabel)
     }
 }

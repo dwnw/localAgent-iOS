@@ -696,7 +696,7 @@ final class StateTests: XCTestCase {
         XCTAssertTrue(compatibility.warning?.contains("GPU-only") ?? false)
 
         let bonsai = ModelCatalog.model(withID: "bonsai-2-9b-8k")!
-        XCTAssertEqual(bonsai.family, .qwen)
+        XCTAssertEqual(bonsai.family, .bonsai)
         XCTAssertEqual(bonsai.maxContextTokens, 8_192)
         XCTAssertTrue(bonsai.supportsThinking)
         XCTAssertFalse(bonsai.supportsTools)

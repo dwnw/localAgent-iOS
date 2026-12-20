@@ -454,10 +454,8 @@ struct ChatView: View {
 
     private var topBar: some View {
         HStack(spacing: 8) {
-            Button {
-                app.openChats()
-            } label: {
-                VStack(spacing: 6) {
+            GlassButton(action: { app.openChats() }) {
+                VStack(spacing: 5) {
                     Capsule()
                         .fill(Theme.label)
                         .frame(width: 20, height: 2.4)
@@ -465,13 +463,8 @@ struct ChatView: View {
                         .fill(Theme.label)
                         .frame(width: 20, height: 2.4)
                 }
-                .frame(width: 48, height: 48)
-                .background {
-                    GlassBackdrop(shape: Circle())
-                }
-                .contentShape(Circle())
+                .frame(width: 24, height: 24)
             }
-            .buttonStyle(.plain)
             .accessibilityLabel("Chats, models and settings")
 
             Spacer(minLength: 4)
@@ -509,7 +502,7 @@ struct ChatView: View {
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 0) {
+            HStack(spacing: 6) {
                 topBarPillButton(
                     systemName: "square.and.pencil",
                     accessibilityLabel: "New chat",
@@ -525,9 +518,6 @@ struct ChatView: View {
                     activeSheet = .modelSettings
                 }
             }
-            .background {
-                GlassBackdrop(shape: Capsule(style: .continuous))
-            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
@@ -540,16 +530,12 @@ struct ChatView: View {
         isEnabled: Bool = true,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        GlassButton(isEnabled: isEnabled, action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 18.5, weight: .semibold))
                 .foregroundStyle(Theme.label)
-                .frame(width: 48, height: 48)
-                .contentShape(Rectangle())
+                .frame(width: 24, height: 24)
         }
-        .buttonStyle(.plain)
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.35)
         .accessibilityLabel(accessibilityLabel)
     }
 
@@ -616,20 +602,15 @@ struct ChatView: View {
         }
         .overlay(alignment: .bottomTrailing) {
             if !isNearBottom {
-                Button {
+                GlassButton(action: {
                     isNearBottom = true
                     scrollController.startFollowing(animated: true)
-                } label: {
+                }) {
                     Image(systemName: "arrow.down")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Theme.label)
-                        .frame(width: 44, height: 44)
-                        .background {
-                            GlassBackdrop(shape: Circle())
-                        }
-                        .contentShape(Circle())
+                        .frame(width: 22, height: 22)
                 }
-                .buttonStyle(.plain)
                 .padding(.trailing, 14)
                 .padding(.bottom, 10)
                 .accessibilityLabel("Scroll to latest")
@@ -653,16 +634,6 @@ struct ChatView: View {
         return !canSend
     }
 
-    private var sendCircleColor: Color {
-        if app.isBusy { return Theme.label }
-        return canSend ? Theme.accent : Theme.fill
-    }
-
-    private var sendIconColor: Color {
-        if app.isBusy { return Theme.background }
-        return canSend ? Color.white : Theme.tertiaryLabel
-    }
-
     private var composer: some View {
         VStack(spacing: 5) {
             statusLine
@@ -682,33 +653,26 @@ struct ChatView: View {
                     .padding(.vertical, 12)
                     .padding(.trailing, 2)
 
-                Button(action: primaryAction) {
-                    ZStack {
-                        Circle()
-                            .fill(sendCircleColor)
-                            .frame(width: 38, height: 38)
-                        if app.isStopping {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(Theme.background)
-                        } else {
-                            Image(systemName: app.isBusy ? "stop.fill" : "arrow.up")
-                                .font(.system(size: 15, weight: .bold))
-                                .foregroundStyle(sendIconColor)
-                        }
+                GlassButton(
+                    prominent: canSend && !app.isBusy,
+                    isEnabled: !primaryDisabled,
+                    action: primaryAction
+                ) {
+                    if app.isStopping {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: app.isBusy ? "stop.fill" : "arrow.up")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(canSend && !app.isBusy ? Color.white : Theme.label)
+                            .frame(width: 22, height: 22)
                     }
-                    .frame(width: 46, height: 46)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .disabled(primaryDisabled)
                 .padding(.trailing, 2)
                 .padding(.bottom, 1)
                 .accessibilityLabel(app.isBusy ? "Stop" : "Send message")
             }
-            .background {
-                GlassBackdrop(shape: RoundedRectangle(cornerRadius: 27, style: .continuous))
-            }
+            .glassSurface(RoundedRectangle(cornerRadius: 27, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 27, style: .continuous)
                     .stroke(composerFocused ? Theme.accent.opacity(0.55) : Color.clear, lineWidth: 1.3)
