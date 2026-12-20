@@ -503,8 +503,7 @@ struct ChatView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 6) {
-                topBarPillButton(
-                    systemName: "square.and.pencil",
+                topBarComposeButton(
                     accessibilityLabel: "New chat",
                     isEnabled: !app.isBusy
                 ) {
@@ -535,6 +534,23 @@ struct ChatView: View {
                 .font(.system(size: 18.5, weight: .semibold))
                 .foregroundStyle(Theme.label)
                 .frame(width: 24, height: 24)
+        }
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private func topBarComposeButton(
+        accessibilityLabel: String,
+        isEnabled: Bool = true,
+        action: @escaping () -> Void
+    ) -> some View {
+        GlassButton(isEnabled: isEnabled, action: action) {
+            Image("ComposeIcon")
+                .renderingMode(.template)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .foregroundStyle(Theme.label)
+                .frame(width: 26, height: 26)
         }
         .accessibilityLabel(accessibilityLabel)
     }

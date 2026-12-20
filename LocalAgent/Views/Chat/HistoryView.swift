@@ -126,8 +126,12 @@ struct HistoryView: View {
 
             GlassButton(prominent: true, isEnabled: !app.isBusy, action: { app.newChat() }) {
                 HStack(spacing: 8) {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 18, weight: .semibold))
+                    Image("ComposeIcon")
+                        .renderingMode(.template)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: 26, height: 26)
                     Text("Chat")
                         .font(.system(size: 16.5, weight: .semibold))
                 }
