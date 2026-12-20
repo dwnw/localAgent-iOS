@@ -306,20 +306,38 @@ private struct ScrollInteractionObserver: UIViewRepresentable {
 struct ChatView: View {
     @Environment(AppModel.self) private var app
 
-    private enum ChatSheet: String, Identifiable {
+    private enum ChatSheet: Identifiable {
         case modelPicker
-        case modelSettings
-        var id: String { rawValue }
+        case modelSettings(LocalModel)
+        case editMessage(ChatMessage)
+
+        var id: String {
+            switch self {
+            case .modelPicker:
+                return "modelPicker"
+            case .modelSettings(let model):
+                return "modelSettings-\(model.id)"
+            case .editMessage(let message):
+                return "editMessage-\(message.id)"
+            }
+        }
     }
 
     @State private var composerText = ""
     @State private var activeSheet: ChatSheet?
+    @State private var showRenameAlert = false
+    @State private var renameText = ""
+    @State private var showDeleteConfirmation = false
     @State private var isNearBottom = true
     @State private var scrollController = ChatScrollController()
     @State private var expandedReasoningIDs: Set<UUID> = []
     @State private var expandedToolIDs: Set<UUID> = []
     @State private var viewportWidth: CGFloat = 390
     @FocusState private var composerFocused: Bool
+
+    private var isNewChat: Bool {
+        app.currentChat?.messages.isEmpty ?? true
+    }
 
     var body: some View {
         // Read the streaming state directly in ChatView.body so SwiftUI
@@ -398,10 +416,40 @@ struct ChatView: View {
             case .modelPicker:
                 ModelPickerSheet()
                     .environment(app)
-            case .modelSettings:
-                ModelSettingsView(model: app.selectedModel)
+            case .modelSettings(let model):
+                ModelSettingsView(model: model)
                     .environment(app)
+            case .editMessage(let message):
+                EditMessageSheet(initialText: message.text) { newText in
+                    app.editUserMessage(messageID: message.id, text: newText)
+                }
+                .environment(app)
             }
+        }
+        .alert("Rename chat", isPresented: $showRenameAlert) {
+            TextField("Chat title", text: $renameText)
+            Button("Save") {
+                if let id = app.chatStore.currentChatID {
+                    app.renameChat(id, title: renameText)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Enter a new title for this conversation.")
+        }
+        .confirmationDialog(
+            "Delete chat?",
+            isPresented: $showDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                if let id = app.currentChat?.id {
+                    app.deleteChat(id)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently removes this conversation from this device.")
         }
         .onChange(of: app.chatStore.currentChatID) { _, _ in
             isNearBottom = true
@@ -503,19 +551,58 @@ struct ChatView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 0) {
-                topBarComposeButton(
-                    accessibilityLabel: "New chat",
-                    isEnabled: !app.isBusy
-                ) {
-                    app.newChat()
+                if !isNewChat {
+                    topBarComposeButton(
+                        accessibilityLabel: "New chat",
+                        isEnabled: !app.isBusy
+                    ) {
+                        app.newChat()
+                    }
                 }
 
-                topBarPillButton(
-                    systemName: "ellipsis",
-                    accessibilityLabel: "\(app.selectedModel.shortName) settings"
-                ) {
-                    activeSheet = .modelSettings
+                Menu {
+                    Button {
+                        beginRenameCurrentChat()
+                    } label: {
+                        Label("Rename", systemImage: "pencil")
+                    }
+                    .disabled(isNewChat || app.isBusy)
+
+                    Button {
+                        if let id = app.currentChat?.id {
+                            app.togglePin(id)
+                        }
+                    } label: {
+                        if app.currentChat?.isPinned ?? false {
+                            Label("Unpin", systemImage: "pin.slash")
+                        } else {
+                            Label("Pin", systemImage: "pin")
+                        }
+                    }
+                    .disabled(isNewChat || app.isBusy)
+
+                    Button(role: .destructive) {
+                        showDeleteConfirmation = true
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                    .disabled(isNewChat || app.isBusy)
+
+                    Divider()
+
+                    Button {
+                        activeSheet = .modelSettings(app.selectedModel)
+                    } label: {
+                        Label("Model settings", systemImage: "gearshape")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 18.5, weight: .semibold))
+                        .foregroundStyle(Theme.label)
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("Conversation options")
             }
             .glassControlSurface(Capsule(style: .continuous))
         }
@@ -524,23 +611,10 @@ struct ChatView: View {
         .frame(height: 60)
     }
 
-    private func topBarPillButton(
-        systemName: String,
-        accessibilityLabel: String,
-        isEnabled: Bool = true,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 18.5, weight: .semibold))
-                .foregroundStyle(Theme.label)
-                .frame(width: 48, height: 48)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.35)
-        .accessibilityLabel(accessibilityLabel)
+    private func beginRenameCurrentChat() {
+        guard let chat = app.currentChat, !chat.messages.isEmpty else { return }
+        renameText = chat.displayTitle
+        showRenameAlert = true
     }
 
     private func topBarComposeButton(
@@ -598,7 +672,10 @@ struct ChatView: View {
                             message: message,
                             expandedReasoningIDs: $expandedReasoningIDs,
                             expandedToolIDs: $expandedToolIDs,
-                            onSectionToggle: { scrollController.pauseAutoFollow() }
+                            onSectionToggle: { scrollController.pauseAutoFollow() },
+                            onEditMessage: { target in
+                                activeSheet = .editMessage(target)
+                            }
                         )
                         .id(message.id)
                     }
@@ -859,5 +936,70 @@ struct ChatView: View {
             scrollController.startFollowing()
         }
         return sent
+    }
+}
+
+private struct EditMessageSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+    let onSave: (String) -> Void
+    @FocusState private var focused: Bool
+
+    init(initialText: String, onSave: @escaping (String) -> Void) {
+        _text = State(initialValue: initialText)
+        self.onSave = onSave
+    }
+
+    private var trimmedText: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Editing this message removes the replies after it and generates a new response.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .padding(.horizontal, 4)
+
+                TextEditor(text: $text)
+                    .font(.system(size: 16))
+                    .foregroundStyle(Theme.label)
+                    .focused($focused)
+                    .scrollContentBackground(.hidden)
+                    .padding(10)
+                    .frame(minHeight: 190)
+                    .background(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Theme.secondaryBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(Theme.separator.opacity(0.6), lineWidth: 0.5)
+                    )
+
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .background(Theme.background)
+            .navigationTitle("Edit message")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        guard !trimmedText.isEmpty else { return }
+                        onSave(trimmedText)
+                        dismiss()
+                    }
+                    .disabled(trimmedText.isEmpty)
+                }
+            }
+        }
+        .onAppear {
+            focused = true
+        }
     }
 }

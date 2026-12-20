@@ -114,6 +114,64 @@ struct OutputBudgetOption: Identifiable, Hashable {
     ]
 }
 
+/// A quick combined preset for response length and thinking depth. Individual
+/// controls in model settings can still fine-tune the resulting values.
+enum ModelEffort: String, CaseIterable, Identifiable {
+    case low
+    case medium
+    case high
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .low: return "Low"
+        case .medium: return "Medium"
+        case .high: return "High"
+        }
+    }
+
+    var maxOutputTokens: Int {
+        switch self {
+        case .low: return 1024
+        case .medium: return 2048
+        case .high: return 4096
+        }
+    }
+
+    var thinkingEnabled: Bool {
+        self != .low
+    }
+
+    var thinkingBudget: Int {
+        switch self {
+        case .low: return 512
+        case .medium: return 1024
+        case .high: return 4096
+        }
+    }
+
+    func apply(to settings: inout PerModelSettings, supportsThinking: Bool) {
+        settings.maxOutputTokens = maxOutputTokens
+        if supportsThinking {
+            settings.thinkingEnabled = thinkingEnabled
+            settings.thinkingBudget = thinkingBudget
+        } else {
+            settings.thinkingEnabled = false
+        }
+    }
+
+    static func current(for settings: PerModelSettings, supportsThinking: Bool) -> ModelEffort {
+        if supportsThinking && !settings.thinkingEnabled { return .low }
+        if settings.maxOutputTokens <= 1024 { return .low }
+        if settings.maxOutputTokens <= 2048 {
+            if !supportsThinking || settings.thinkingBudget <= 2048 { return .medium }
+            return .high
+        }
+        return .high
+    }
+}
+
 // MARK: - Per-model settings
 
 /// Everything that affects how a particular model runs and generates. Each model

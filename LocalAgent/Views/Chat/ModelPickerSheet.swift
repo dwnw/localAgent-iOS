@@ -6,14 +6,65 @@ import SwiftUI
 struct ModelPickerSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
+    @State private var settingsModel: LocalModel?
 
     private var installedModels: [LocalModel] {
         app.allModels.filter { app.modelManager.isDownloaded($0) }
     }
 
+    private func supportsThinking(for model: LocalModel) -> Bool {
+        app.supportsThinking(for: model)
+    }
+
+    private var effortBinding: Binding<ModelEffort> {
+        Binding(
+            get: {
+                let model = app.selectedModel
+                return ModelEffort.current(
+                    for: app.settings.settings(for: model),
+                    supportsThinking: supportsThinking(for: model)
+                )
+            },
+            set: { effort in
+                let model = app.selectedModel
+                let thinkingSupported = supportsThinking(for: model)
+                app.settings.updateSettings(for: model) { value in
+                    effort.apply(to: &value, supportsThinking: thinkingSupported)
+                }
+            }
+        )
+    }
+
+    private var effortFooter: String {
+        let model = app.selectedModel
+        let effort = effortBinding.wrappedValue
+        if supportsThinking(for: model) {
+            if effort.thinkingEnabled {
+                return "\(effort.title): up to \(effort.maxOutputTokens.formatted()) response tokens with \(effort.thinkingBudget.formatted()) thinking tokens."
+            }
+            return "\(effort.title): up to \(effort.maxOutputTokens.formatted()) response tokens with thinking off."
+        }
+        return "\(effort.title): up to \(effort.maxOutputTokens.formatted()) response tokens. \(model.shortName) does not support thinking."
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                if !installedModels.isEmpty {
+                    Section {
+                        Picker("Effort", selection: effortBinding) {
+                            ForEach(ModelEffort.allCases) { effort in
+                                Text(effort.title).tag(effort)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                    } header: {
+                        Text("Generation")
+                    } footer: {
+                        Text(effortFooter)
+                    }
+                }
+
                 Section {
                     if installedModels.isEmpty {
                         VStack(spacing: 8) {
@@ -33,33 +84,47 @@ struct ModelPickerSheet: View {
                         .listRowBackground(Color.clear)
                     } else {
                         ForEach(installedModels) { model in
-                            Button {
-                                select(model)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    ModelIcon(family: model.family, size: 34)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(model.name)
-                                            .font(.system(size: 16, weight: .medium))
-                                            .foregroundStyle(Theme.label)
-                                            .lineLimit(1)
-                                        Text(subtitle(for: model))
-                                            .font(.caption)
-                                            .foregroundStyle(Theme.secondaryLabel)
-                                            .lineLimit(1)
+                            HStack(spacing: 8) {
+                                Button {
+                                    select(model)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        ModelIcon(family: model.family, size: 34)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(model.name)
+                                                .font(.system(size: 16, weight: .medium))
+                                                .foregroundStyle(Theme.label)
+                                                .lineLimit(1)
+                                            Text(subtitle(for: model))
+                                                .font(.caption)
+                                                .foregroundStyle(Theme.secondaryLabel)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 6)
+                                        if app.settings.selectedModelID == model.id {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 14, weight: .semibold))
+                                                .foregroundStyle(Theme.accent)
+                                        }
                                     }
-                                    Spacer(minLength: 6)
-                                    if app.settings.selectedModelID == model.id {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(Theme.accent)
-                                    }
+                                    .padding(.vertical, 2)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.vertical, 2)
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
+                                .disabled(app.isBusy)
+
+                                Button {
+                                    settingsModel = model
+                                } label: {
+                                    Image(systemName: "gearshape")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(Theme.secondaryLabel)
+                                        .frame(width: 30, height: 36)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(model.name) settings")
                             }
-                            .buttonStyle(.plain)
-                            .disabled(app.isBusy)
                         }
                     }
                 } header: {
@@ -89,6 +154,10 @@ struct ModelPickerSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+        .sheet(item: $settingsModel) { model in
+            ModelSettingsView(model: model)
+                .environment(app)
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)

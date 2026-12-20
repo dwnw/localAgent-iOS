@@ -203,6 +203,13 @@ final class AppModel {
         settings.settings(for: selectedModel).thinkingEnabled
     }
 
+    func supportsThinking(for model: LocalModel) -> Bool {
+        if engine.readyModelID == model.id, let caps = engine.capabilities {
+            return caps.supportsThinking
+        }
+        return model.supportsThinking
+    }
+
     /// The context window currently in effect for the selected model.
     var contextLimit: Int {
         if engine.readyModelID == selectedModel.id, engine.contextLimit > 0 {
@@ -544,7 +551,7 @@ final class AppModel {
     // MARK: Sending a message
 
     @discardableResult
-    func sendMessage(_ raw: String) -> Bool {
+    func sendMessage(_ raw: String, updateTitleIfNew: Bool = true) -> Bool {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isGenerating, !isCompacting else { return false }
 
@@ -562,7 +569,7 @@ final class AppModel {
         }
         guard let snapshot = chatStore.currentChat else { return false }
         let chatID = snapshot.id
-        if snapshot.messages.isEmpty {
+        if snapshot.messages.isEmpty, updateTitleIfNew {
             chatStore.setTitle(ChatSession.makeTitle(from: text), for: chatID)
         }
         let assistantID = UUID()
@@ -903,6 +910,37 @@ final class AppModel {
         chatStore.removeMessages(chatID: chatID, ids: [previous.id, failed.id])
         scheduleEngineReset()
         _ = sendMessage(prompt)
+    }
+
+    /// Replaces a previous user message, removes the replies after it, resets
+    /// the native conversation, and asks the model again with the edited text.
+    @discardableResult
+    func editUserMessage(messageID: UUID, text raw: String) -> Bool {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        guard !isBusy else {
+            alert = AppAlert(title: "Busy right now", message: "Stop the current response before editing a message.")
+            return false
+        }
+        guard let chat = chatStore.currentChat,
+              let message = chat.messages.first(where: { $0.id == messageID }),
+              message.role == .user else { return false }
+        let model = selectedModel
+        guard modelManager.isDownloaded(model) else {
+            alert = AppAlert(
+                title: "No model installed",
+                message: "Download \(model.name) in the Models tab to edit and resend this message.",
+                showsModelsButton: true
+            )
+            return false
+        }
+        let messageIndex = chat.messages.firstIndex(where: { $0.id == messageID }) ?? 0
+        let oldTitle = chat.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldUpdateTitle = messageIndex == 0
+            && (oldTitle.isEmpty || oldTitle == ChatSession.makeTitle(from: message.text))
+        guard chatStore.truncateFromMessage(chatID: chat.id, messageID: messageID) else { return false }
+        scheduleEngineReset()
+        return sendMessage(text, updateTitleIfNew: shouldUpdateTitle)
     }
 
     // MARK: Context compaction

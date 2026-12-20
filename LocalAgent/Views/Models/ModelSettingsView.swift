@@ -9,7 +9,7 @@ struct ModelSettingsView: View {
 
     let model: LocalModel
 
-    @State private var showAdvanced = false
+    @State private var showAdvanced = true
     @State private var isDraggingContext = false
 
     private var runtime: PerModelSettings {
@@ -21,10 +21,7 @@ struct ModelSettingsView: View {
     }
 
     private var supportsThinking: Bool {
-        if app.engine.readyModelID == model.id, let caps = app.engine.capabilities {
-            return caps.supportsThinking
-        }
-        return model.supportsThinking
+        app.supportsThinking(for: model)
     }
 
     private var huggingFaceURL: URL? {

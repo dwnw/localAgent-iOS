@@ -7,11 +7,12 @@ struct MessageRow: View {
     @Binding var expandedReasoningIDs: Set<UUID>
     @Binding var expandedToolIDs: Set<UUID>
     let onSectionToggle: () -> Void
+    let onEditMessage: (ChatMessage) -> Void
 
     var body: some View {
         switch message.role {
         case .user:
-            UserMessageRow(message: message)
+            UserMessageRow(message: message, onEdit: onEditMessage)
         case .assistant:
             AssistantMessageRow(
                 message: message,
@@ -28,7 +29,9 @@ struct MessageRow: View {
 // MARK: - User
 
 struct UserMessageRow: View {
+    @Environment(AppModel.self) private var app
     let message: ChatMessage
+    let onEdit: (ChatMessage) -> Void
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 0) {
@@ -45,6 +48,13 @@ struct UserMessageRow: View {
                     in: RoundedRectangle(cornerRadius: 20, style: .continuous)
                 )
                 .contextMenu {
+                    Button {
+                        onEdit(message)
+                    } label: {
+                        Label("Edit", systemImage: "pencil")
+                    }
+                    .disabled(app.isBusy)
+
                     Button {
                         UIPasteboard.general.string = message.text
                         Haptics.impact(.light)

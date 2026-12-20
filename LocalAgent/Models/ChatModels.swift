@@ -529,6 +529,29 @@ final class ChatStore {
         scheduleSave()
     }
 
+    /// Removes a user message and everything after it so the message can be
+    /// edited and regenerated. If the removed range was covered by the chat's
+    /// memory summary, the summary is cleared too.
+    @discardableResult
+    func truncateFromMessage(chatID: UUID, messageID: UUID) -> Bool {
+        guard let chatIndex = chats.firstIndex(where: { $0.id == chatID }),
+              let messageIndex = chats[chatIndex].messages.firstIndex(where: { $0.id == messageID }),
+              chats[chatIndex].messages[messageIndex].role == .user else { return false }
+        var chat = chats[chatIndex]
+        if chat.compactedThroughCount > messageIndex {
+            chat.compactedThroughCount = 0
+            chat.memorySummary = nil
+            chat.memoryUpdatedAt = nil
+        }
+        chat.messages.removeSubrange(messageIndex...)
+        chat.contextTokens = 0
+        chat.updatedAt = Date()
+        chats[chatIndex] = chat
+        revision &+= 1
+        saveNow()
+        return true
+    }
+
     /// Deletes a chat. Returns true when the active conversation changed (so the
     /// native engine conversation should be reset).
     @discardableResult

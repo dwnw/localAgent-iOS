@@ -13,6 +13,10 @@ struct HistoryView: View {
     @State private var showRenameAlert = false
     @FocusState private var searchFocused: Bool
 
+    private var isNewChat: Bool {
+        app.currentChat?.messages.isEmpty ?? true
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             toolbar
@@ -127,23 +131,25 @@ struct HistoryView: View {
 
             Spacer(minLength: 4)
 
-            GlassButton(prominent: true, isEnabled: !app.isBusy, action: { app.newChat() }) {
-                HStack(spacing: 9) {
-                    Image("ComposeIcon")
-                        .renderingMode(.template)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                        .frame(width: 26, height: 26)
-                    Text("Chat")
-                        .font(.system(size: 16.5, weight: .semibold))
+            if !isNewChat {
+                GlassButton(prominent: true, isEnabled: !app.isBusy, action: { app.newChat() }) {
+                    HStack(spacing: 9) {
+                        Image("ComposeIcon")
+                            .renderingMode(.template)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .frame(width: 26, height: 26)
+                        Text("Chat")
+                            .font(.system(size: 16.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 22)
+                    .frame(height: 52)
+                    .contentShape(Capsule(style: .continuous))
                 }
-                .foregroundStyle(Color.white)
-                .padding(.horizontal, 22)
-                .frame(height: 52)
-                .contentShape(Capsule(style: .continuous))
+                .accessibilityLabel("New chat")
             }
-            .accessibilityLabel("New chat")
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)

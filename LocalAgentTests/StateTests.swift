@@ -159,6 +159,66 @@ final class StateTests: XCTestCase {
     }
 
     @MainActor
+    func testTruncatingForEditRemovesLaterTurnsAndCoveredMemory() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalAgentTests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ChatStore(fileURL: directory.appendingPathComponent("chats.json"))
+        let chatID = store.currentChat!.id
+        let firstUser = ChatMessage.user("First")
+        let firstAnswer = ChatMessage(role: .assistant, text: "First answer")
+        let secondUser = ChatMessage.user("Second")
+        let secondAnswer = ChatMessage(role: .assistant, text: "Second answer")
+        store.appendMessages([firstUser, firstAnswer, secondUser, secondAnswer], to: chatID)
+        store.mutateChat(chatID) { chat in
+            chat.memorySummary = "Earlier memory"
+            chat.compactedThroughCount = 2
+            chat.contextTokens = 512
+        }
+
+        XCTAssertTrue(store.truncateFromMessage(chatID: chatID, messageID: secondUser.id))
+        XCTAssertEqual(store.currentChat?.messages.map(\.id), [firstUser.id, firstAnswer.id])
+        XCTAssertEqual(store.currentChat?.memorySummary, "Earlier memory")
+        XCTAssertEqual(store.currentChat?.compactedThroughCount, 2)
+        XCTAssertEqual(store.currentChat?.contextTokens, 0)
+        XCTAssertFalse(store.truncateFromMessage(chatID: chatID, messageID: firstAnswer.id))
+
+        XCTAssertTrue(store.truncateFromMessage(chatID: chatID, messageID: firstUser.id))
+        XCTAssertTrue(store.currentChat?.messages.isEmpty ?? false)
+        XCTAssertNil(store.currentChat?.memorySummary)
+        XCTAssertEqual(store.currentChat?.compactedThroughCount, 0)
+    }
+
+    func testModelEffortMapsOutputAndThinking() {
+        let e2b = ModelCatalog.model(withID: "gemma-4-e2b")!
+        var settings = PerModelSettings.defaults(for: e2b)
+        XCTAssertEqual(ModelEffort.current(for: settings, supportsThinking: true), .medium)
+
+        ModelEffort.low.apply(to: &settings, supportsThinking: true)
+        XCTAssertEqual(settings.maxOutputTokens, 1024)
+        XCTAssertFalse(settings.thinkingEnabled)
+        XCTAssertEqual(settings.thinkingBudget, 512)
+        XCTAssertEqual(ModelEffort.current(for: settings, supportsThinking: true), .low)
+
+        ModelEffort.medium.apply(to: &settings, supportsThinking: true)
+        XCTAssertEqual(settings.maxOutputTokens, 2048)
+        XCTAssertTrue(settings.thinkingEnabled)
+        XCTAssertEqual(settings.thinkingBudget, 1024)
+        XCTAssertEqual(ModelEffort.current(for: settings, supportsThinking: true), .medium)
+
+        ModelEffort.high.apply(to: &settings, supportsThinking: true)
+        XCTAssertEqual(settings.maxOutputTokens, 4096)
+        XCTAssertTrue(settings.thinkingEnabled)
+        XCTAssertEqual(settings.thinkingBudget, 4096)
+        XCTAssertEqual(ModelEffort.current(for: settings, supportsThinking: true), .high)
+
+        ModelEffort.high.apply(to: &settings, supportsThinking: false)
+        XCTAssertEqual(settings.maxOutputTokens, 4096)
+        XCTAssertFalse(settings.thinkingEnabled)
+        XCTAssertEqual(ModelEffort.current(for: settings, supportsThinking: false), .high)
+    }
+
+    @MainActor
     func testPinningAndRenamingChatsSortAndPersist() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalAgentTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
