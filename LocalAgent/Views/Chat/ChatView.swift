@@ -418,7 +418,13 @@ struct ChatView: View {
     }
 
     private var topBar: some View {
-        ZStack {
+        HStack(spacing: 8) {
+            TopBarIconButton(systemName: "line.3.horizontal", accessibilityLabel: "Chats, models and settings") {
+                app.openChats()
+            }
+
+            Spacer(minLength: 4)
+
             Button {
                 if app.modelManager.downloadedModels.isEmpty {
                     app.openModels()
@@ -434,41 +440,36 @@ struct ChatView: View {
                             .frame(width: 10, height: 10)
                     }
                     Text(modelTitle)
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 15.5, weight: .semibold))
                         .foregroundStyle(Theme.label)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                        .minimumScaleFactor(0.75)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Theme.tertiaryLabel)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .contentShape(Rectangle())
+                .padding(.horizontal, 14)
+                .frame(height: 40)
+                .background {
+                    GlassBackdrop(shape: Capsule(style: .continuous))
+                }
+                .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(.plain)
+            .layoutPriority(1)
             .accessibilityLabel("Model: \(modelTitle). Tap to change.")
 
+            Spacer(minLength: 4)
+
             HStack(spacing: 0) {
-                TopBarIconButton(systemName: "line.3.horizontal", accessibilityLabel: "Chats, models and settings") {
-                    app.openChats()
-                }
-
-                Spacer(minLength: 4)
-
-                Button {
+                topBarPillButton(
+                    systemName: "gearshape",
+                    accessibilityLabel: "\(app.selectedModel.shortName) settings"
+                ) {
                     activeSheet = .modelSettings
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(Theme.label)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(app.selectedModel.shortName) settings")
 
-                TopBarIconButton(
+                topBarPillButton(
                     systemName: "square.and.pencil",
                     accessibilityLabel: "New chat",
                     isEnabled: !app.isBusy
@@ -476,9 +477,32 @@ struct ChatView: View {
                     app.newChat()
                 }
             }
+            .background {
+                GlassBackdrop(shape: Capsule(style: .continuous))
+            }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 50)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(height: 56)
+    }
+
+    private func topBarPillButton(
+        systemName: String,
+        accessibilityLabel: String,
+        isEnabled: Bool = true,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(Theme.label)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.35)
+        .accessibilityLabel(accessibilityLabel)
     }
 
     // MARK: Conversation
@@ -551,10 +575,11 @@ struct ChatView: View {
                     Image(systemName: "arrow.down")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(Theme.label)
-                        .frame(width: 36, height: 36)
-                        .background(Circle().fill(Theme.secondaryBackground))
-                        .overlay(Circle().stroke(Theme.separator.opacity(0.35), lineWidth: 0.5))
-                        .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 2)
+                        .frame(width: 40, height: 40)
+                        .background {
+                            GlassBackdrop(shape: Circle())
+                        }
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 14)
@@ -633,24 +658,18 @@ struct ChatView: View {
                 .padding(.bottom, 1)
                 .accessibilityLabel(app.isBusy ? "Stop" : "Send message")
             }
-            .background(
+            .background {
+                GlassBackdrop(shape: RoundedRectangle(cornerRadius: 25, style: .continuous))
+            }
+            .overlay {
                 RoundedRectangle(cornerRadius: 25, style: .continuous)
-                    .fill(Theme.secondaryBackground)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 25, style: .continuous)
-                    .stroke(composerFocused ? Theme.accent.opacity(0.45) : Theme.separator.opacity(0.3), lineWidth: composerFocused ? 1.2 : 0.8)
-            )
+                    .stroke(composerFocused ? Theme.accent.opacity(0.55) : Color.clear, lineWidth: 1.3)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 6)
         .background(Theme.background)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(Theme.separator.opacity(0.3))
-                .frame(height: 0.5)
-        }
     }
 
     private var statusLine: some View {

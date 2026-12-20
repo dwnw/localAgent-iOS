@@ -48,6 +48,7 @@ enum Theme {
     static let green = Color(.systemGreen)
     static let orange = Color(.systemOrange)
     static let red = Color(.systemRed)
+    static let actionBlue = Color.adaptive(light: 0x007AFF, dark: 0x0A84FF)
 
     static var brandGradient: LinearGradient {
         LinearGradient(
@@ -103,7 +104,65 @@ struct ModelIcon: View {
     }
 }
 
-/// A plain icon button used in the chat top bar.
+/// Translucent "liquid glass" backdrop matching the iOS floating control style.
+struct GlassBackdrop<S: InsettableShape>: View {
+    let shape: S
+    var prominent: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(shape: S, prominent: Bool = false) {
+        self.shape = shape
+        self.prominent = prominent
+    }
+
+    var body: some View {
+        ZStack {
+            if prominent {
+                shape.fill(
+                    LinearGradient(
+                        colors: [Theme.actionBlue, Theme.actionBlue.opacity(0.82)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                shape.fill(Color.white.opacity(colorScheme == .dark ? 0.08 : 0.12))
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.5), Color.white.opacity(0.08)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.9
+                )
+            } else {
+                shape.fill(.ultraThinMaterial)
+                shape.fill(colorScheme == .dark ? Color.white.opacity(0.07) : Color.white.opacity(0.18))
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(colorScheme == .dark ? 0.28 : 0.85),
+                            Color.white.opacity(colorScheme == .dark ? 0.05 : 0.18)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.9
+                )
+            }
+        }
+        .compositingGroup()
+        .shadow(
+            color: prominent
+                ? Theme.actionBlue.opacity(0.28)
+                : Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10),
+            radius: prominent ? 10 : 8,
+            x: 0,
+            y: 4
+        )
+    }
+}
+
+/// A circular glass icon button used in the chat top bar.
 struct TopBarIconButton: View {
     let systemName: String
     let accessibilityLabel: String
@@ -113,14 +172,17 @@ struct TopBarIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 17, weight: .medium))
+                .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(Theme.label)
-                .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
+                .frame(width: 44, height: 44)
+                .background {
+                    GlassBackdrop(shape: Circle())
+                }
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.3)
+        .opacity(isEnabled ? 1 : 0.35)
         .accessibilityLabel(accessibilityLabel)
     }
 }

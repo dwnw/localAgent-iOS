@@ -16,9 +16,6 @@ struct HistoryView: View {
     var body: some View {
         VStack(spacing: 0) {
             toolbar
-            Rectangle()
-                .fill(Theme.separator.opacity(0.45))
-                .frame(height: 0.5)
             if isSearching {
                 searchBar
             }
@@ -33,6 +30,7 @@ struct HistoryView: View {
                     .frame(maxWidth: .infinity)
                     .background(Theme.secondaryBackground)
             }
+            bottomBar
         }
         .background(Theme.background)
         .offset(x: min(0, dragOffset))
@@ -81,44 +79,81 @@ struct HistoryView: View {
     // MARK: Compact toolbar
 
     private var toolbar: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 8) {
             Text("Chats")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(Theme.label)
-
-            DrawerToolbarButton(
-                systemName: "magnifyingglass",
-                accessibilityLabel: "Search chats"
-            ) {
-                isSearching.toggle()
-            }
 
             Spacer(minLength: 6)
 
-            DrawerToolbarButton(
-                systemName: "square.and.pencil",
-                accessibilityLabel: "New chat",
-                isEnabled: !app.isBusy
-            ) {
-                app.newChat()
-            }
+            HStack(spacing: 0) {
+                DrawerToolbarButton(
+                    systemName: "magnifyingglass",
+                    accessibilityLabel: "Search chats"
+                ) {
+                    isSearching.toggle()
+                }
 
-            DrawerToolbarButton(
-                systemName: "gearshape",
-                accessibilityLabel: "Settings"
-            ) {
-                app.openSettings()
+                DrawerToolbarButton(
+                    systemName: "xmark",
+                    accessibilityLabel: "Close chats"
+                ) {
+                    app.closeChats()
+                }
             }
-
-            DrawerToolbarButton(
-                systemName: "xmark",
-                accessibilityLabel: "Close chats"
-            ) {
-                app.closeChats()
+            .background {
+                GlassBackdrop(shape: Capsule(style: .continuous))
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .frame(height: 56)
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                app.openSettings()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(Theme.label)
+                    .frame(width: 48, height: 48)
+                    .background {
+                        GlassBackdrop(shape: Circle())
+                    }
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Settings")
+
+            Spacer(minLength: 4)
+
+            Button {
+                app.newChat()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 17, weight: .semibold))
+                    Text("Chat")
+                        .font(.system(size: 16, weight: .semibold))
+                }
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 20)
+                .frame(height: 48)
+                .background {
+                    GlassBackdrop(shape: Capsule(style: .continuous), prominent: true)
+                }
+                .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(app.isBusy)
+            .opacity(app.isBusy ? 0.45 : 1)
+            .accessibilityLabel("New chat")
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
     }
 
     private var searchBar: some View {
@@ -146,14 +181,13 @@ struct HistoryView: View {
                 .accessibilityLabel("Clear search")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Theme.secondaryBackground)
-        )
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
+        .background {
+            GlassBackdrop(shape: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
     }
 
     // MARK: Previous chats
@@ -321,14 +355,14 @@ private struct DrawerToolbarButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 15, weight: .medium))
+                .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(Theme.label)
-                .frame(width: 32, height: 32)
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.3)
+        .opacity(isEnabled ? 1 : 0.35)
         .accessibilityLabel(accessibilityLabel)
     }
 }
