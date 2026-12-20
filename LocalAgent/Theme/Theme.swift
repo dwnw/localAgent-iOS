@@ -48,7 +48,6 @@ enum Theme {
     static let green = Color(.systemGreen)
     static let orange = Color(.systemOrange)
     static let red = Color(.systemRed)
-    static let actionBlue = Color.adaptive(light: 0x007AFF, dark: 0x0A84FF)
 
     static var brandGradient: LinearGradient {
         LinearGradient(
@@ -131,7 +130,7 @@ struct GlassBackdrop<S: InsettableShape>: View {
             if prominent {
                 shape.fill(
                     LinearGradient(
-                        colors: [Theme.actionBlue.opacity(0.97), Theme.actionBlue],
+                        colors: [Theme.accent.opacity(0.97), Theme.accent],
                         startPoint: .top,
                         endPoint: .bottom
                     )
@@ -164,7 +163,7 @@ struct GlassBackdrop<S: InsettableShape>: View {
         .compositingGroup()
         .shadow(
             color: prominent
-                ? Theme.actionBlue.opacity(0.20)
+                ? Theme.accent.opacity(0.20)
                 : Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08),
             radius: prominent ? 8 : 7,
             x: 0,
@@ -219,6 +218,7 @@ struct GlassButton<Label: View>: View {
                         label().contentShape(Rectangle())
                     }
                     .buttonStyle(.glassProminent)
+                    .tint(Theme.accent)
                     .controlSize(.large)
                 } else {
                     Button(action: action) {
