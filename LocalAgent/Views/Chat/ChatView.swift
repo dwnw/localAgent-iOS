@@ -2,6 +2,13 @@ import Foundation
 import SwiftUI
 import UIKit
 
+private struct ChatViewportWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 /// Owns auto-follow and direct UIScrollView scrolling. Scrolling the underlying
 /// scroll view only when its content size grows avoids the per-token
 /// `ScrollViewReader` churn that made scrolling feel frozen and swallowed taps.
@@ -311,6 +318,7 @@ struct ChatView: View {
     @State private var scrollController = ChatScrollController()
     @State private var expandedReasoningIDs: Set<UUID> = []
     @State private var expandedToolIDs: Set<UUID> = []
+    @State private var viewportWidth: CGFloat = 390
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -330,21 +338,38 @@ struct ChatView: View {
         let _ = isNearBottom
 
         ZStack(alignment: .leading) {
+            HistoryView()
+                .environment(app)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.background.ignoresSafeArea())
+                .scaleEffect(app.isChatsOpen ? 1 : 0.96)
+                .offset(x: app.isChatsOpen ? 0 : -24)
+                .opacity(app.isChatsOpen ? 1 : 0)
+                .allowsHitTesting(app.isChatsOpen)
+                .accessibilityHidden(!app.isChatsOpen)
+                .zIndex(0)
+
             chatLayer
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     composer
                 }
-
-            if app.isChatsOpen {
-                HistoryView()
-                    .environment(app)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Theme.background.ignoresSafeArea())
-                    .transition(.move(edge: .leading))
-                    .zIndex(2)
-            }
+                .clipShape(
+                    RoundedRectangle(
+                        cornerRadius: app.isChatsOpen ? 24 : 0,
+                        style: .continuous
+                    )
+                )
+                .scaleEffect(app.isChatsOpen ? 0.97 : 1, anchor: .leading)
+                .offset(x: app.isChatsOpen ? viewportWidth + 20 : 0)
+                .shadow(
+                    color: Color.black.opacity(app.isChatsOpen ? 0.22 : 0),
+                    radius: 16,
+                    x: -6,
+                    y: 0
+                )
+                .zIndex(1)
         }
-        .animation(.easeOut(duration: 0.22), value: app.isChatsOpen)
+        .animation(.spring(response: 0.36, dampingFraction: 0.9), value: app.isChatsOpen)
         .simultaneousGesture(
             DragGesture(minimumDistance: 18)
                 .onEnded { value in
@@ -357,6 +382,16 @@ struct ChatView: View {
                 }
         )
         .background(Theme.background.ignoresSafeArea())
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: ChatViewportWidthKey.self, value: proxy.size.width)
+            }
+        )
+        .onPreferenceChange(ChatViewportWidthKey.self) { width in
+            if width > 0, abs(width - viewportWidth) > 0.5 {
+                viewportWidth = width
+            }
+        }
         .toolbar(.hidden, for: .navigationBar)
         .sheet(item: $activeSheet) { sheet in
             switch sheet {

@@ -60,6 +60,12 @@ struct HistoryView: View {
                 searchText = ""
             }
         }
+        .onChange(of: app.isChatsOpen) { _, open in
+            if !open {
+                isSearching = false
+                searchText = ""
+            }
+        }
         .alert("Rename chat", isPresented: $showRenameAlert) {
             TextField("Chat title", text: $renameText)
             Button("Save") {
