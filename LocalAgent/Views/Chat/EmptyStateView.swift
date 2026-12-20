@@ -175,7 +175,7 @@ struct EmptyStateView: View {
 
     private var setupMessage: String {
         let base = "Download a model once and it runs entirely on this device. You can switch models any time in the Models tab."
-        if let warning = compatibility.warning {
+        if let warning = compatibility.warning, compatibility.isSevere {
             return base + "\n\n" + warning
         }
         return base

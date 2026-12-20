@@ -189,15 +189,15 @@ struct ModelSettingsView: View {
                         .foregroundStyle(Theme.secondaryLabel)
                         .lineSpacing(2)
 
-                    if let warning = compatibility.warning {
+                    if let warning = compatibility.warning, compatibility.isSevere {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle")
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(compatibility.isSevere ? Theme.orange : Theme.secondaryLabel)
+                                .foregroundStyle(Theme.orange)
                                 .padding(.top, 1)
                             Text(warning)
                                 .font(.footnote)
-                                .foregroundStyle(compatibility.isSevere ? Theme.orange : Theme.secondaryLabel)
+                                .foregroundStyle(Theme.orange)
                                 .lineSpacing(2)
                                 .fixedSize(horizontal: false, vertical: true)
                         }

@@ -2,13 +2,6 @@ import Foundation
 import SwiftUI
 import UIKit
 
-private struct ChatContainerWidthKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
 /// Owns auto-follow and direct UIScrollView scrolling. Scrolling the underlying
 /// scroll view only when its content size grows avoids the per-token
 /// `ScrollViewReader` churn that made scrolling feel frozen and swallowed taps.
@@ -318,7 +311,6 @@ struct ChatView: View {
     @State private var scrollController = ChatScrollController()
     @State private var expandedReasoningIDs: Set<UUID> = []
     @State private var expandedToolIDs: Set<UUID> = []
-    @State private var containerWidth: CGFloat = 390
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -344,35 +336,10 @@ struct ChatView: View {
                 }
 
             if app.isChatsOpen {
-                Color.black.opacity(0.28)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        app.closeChats()
-                    }
-                    .transition(.opacity)
-                    .zIndex(1)
-
                 HistoryView()
                     .environment(app)
-                    .frame(width: drawerWidth(for: containerWidth))
-                    .frame(maxHeight: .infinity)
-                    .background(
-                        UnevenRoundedRectangle(
-                            bottomTrailingRadius: 16,
-                            topTrailingRadius: 16,
-                            style: .continuous
-                        )
-                        .fill(Theme.background)
-                    )
-                    .clipShape(
-                        UnevenRoundedRectangle(
-                            bottomTrailingRadius: 16,
-                            topTrailingRadius: 16,
-                            style: .continuous
-                        )
-                    )
-                    .shadow(color: Color.black.opacity(0.16), radius: 14, x: 4, y: 0)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.background.ignoresSafeArea())
                     .transition(.move(edge: .leading))
                     .zIndex(2)
             }
@@ -390,16 +357,6 @@ struct ChatView: View {
                 }
         )
         .background(Theme.background.ignoresSafeArea())
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(key: ChatContainerWidthKey.self, value: proxy.size.width)
-            }
-        )
-        .onPreferenceChange(ChatContainerWidthKey.self) { width in
-            if width > 0, abs(width - containerWidth) > 0.5 {
-                containerWidth = width
-            }
-        }
         .toolbar(.hidden, for: .navigationBar)
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -431,10 +388,6 @@ struct ChatView: View {
                 scrollController.startFollowing()
             }
         }
-    }
-
-    private func drawerWidth(for totalWidth: CGFloat) -> CGFloat {
-        min(max(280, totalWidth * 0.84), 360)
     }
 
     private var chatLayer: some View {

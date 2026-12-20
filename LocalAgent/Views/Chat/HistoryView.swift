@@ -1,9 +1,7 @@
 import Foundation
 import SwiftUI
 
-/// A compact left-side slide-over with a toolbar for quick actions and the
-/// list of previous chats. It leaves the chat visible on the right instead of
-/// taking over the whole screen.
+/// Full-screen previous chats view with a toolbar for quick actions.
 struct HistoryView: View {
     @Environment(AppModel.self) private var app
 

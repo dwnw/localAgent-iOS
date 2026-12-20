@@ -677,13 +677,15 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(Set(ids).count, ids.count)
         XCTAssertEqual(ModelCatalog.builtIn.count, 6)
         XCTAssertEqual(ids, [
-            "gemma-4-e2b", "gemma-4-e4b", "qwen3-0.6b", "qwen3-1.7b",
-            "bonsai-2-9b-8k", "bonsai-2-9b-32k-sdpa"
+            "gemma-4-e2b", "gemma-4-e4b",
+            "bonsai-2-9b-8k", "bonsai-2-9b-32k-sdpa",
+            "qwen3-0.6b", "qwen3-1.7b"
         ])
         for model in ModelCatalog.builtIn {
             XCTAssertNotNil(model.downloadURL)
             XCTAssertGreaterThan(model.sizeBytes, 100_000_000)
             XCTAssertFalse(model.fileName.contains("/"))
+            XCTAssertFalse(model.tagline.isEmpty)
         }
     }
 

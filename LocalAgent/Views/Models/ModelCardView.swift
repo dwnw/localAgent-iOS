@@ -123,10 +123,6 @@ struct ModelRowView: View {
         app.engine.loadState == .loading(model.id)
     }
 
-    private var compatibility: ModelCompatibility {
-        DeviceCapabilities.compatibility(for: model)
-    }
-
     private var metaLine: String {
         var parts = [model.sizeLabel, "\(model.contextLabel) context"]
         if model.isRecommended { parts.append("Recommended") }
@@ -155,14 +151,11 @@ struct ModelRowView: View {
                                 .foregroundStyle(Theme.secondaryLabel)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
-                            if let warning = compatibility.warning, !isActive {
-                                Text(warning)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(compatibility.isSevere ? Theme.orange : Theme.secondaryLabel)
-                                    .lineSpacing(1.5)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .multilineTextAlignment(.leading)
-                            }
+                            Text(model.tagline)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(Theme.secondaryLabel)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
                         }
                         Spacer(minLength: 4)
                     }
