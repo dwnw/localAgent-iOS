@@ -27,7 +27,7 @@ struct ModelsView: View {
                     if let url = URL(string: "https://huggingface.co/litert-community") {
                         Link("Browse more models on Hugging Face", destination: url)
                     }
-                    Text("Gemma 4 and Qwen3 are Apache-2.0 licensed. Runtime: LiteRT-LM 0.21.0.")
+                    Text("Gemma 4, Qwen3 and Ternary Bonsai models are Apache-2.0 licensed. Runtime: LiteRT-LM 0.21.0.")
                 }
             }
 

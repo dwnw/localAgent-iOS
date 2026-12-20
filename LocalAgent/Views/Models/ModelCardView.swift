@@ -131,6 +131,7 @@ struct ModelRowView: View {
         var parts = [model.sizeLabel, "\(model.contextLabel) context"]
         if model.isRecommended { parts.append("Recommended") }
         if model.isGPUOnly { parts.append("GPU only") }
+        if model.isExperimental { parts.append("Experimental") }
         if model.isImported { parts.append("Imported") }
         return parts.joined(separator: " · ")
     }

@@ -200,7 +200,7 @@ struct AboutSettingsSection: View {
                     Text("LocalAgent")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Theme.label)
-                    Text("Version 1.4.0")
+                    Text("Version 2.1.1")
                         .font(.footnote)
                         .foregroundStyle(Theme.secondaryLabel)
                 }
@@ -225,7 +225,7 @@ struct AboutSettingsSection: View {
         } header: {
             Text("About")
         } footer: {
-            Text("LocalAgent never sends chats or prompts to a server. Search queries go to your selected provider and page requests go directly to those websites. Gemma 4 and Qwen3 are Apache-2.0 licensed; LiteRT-LM is Apache-2.0 licensed.")
+            Text("LocalAgent never sends chats or prompts to a server. Search queries go to your selected provider and page requests go directly to those websites. Gemma 4, Qwen3 and Ternary Bonsai models are Apache-2.0 licensed; LiteRT-LM is Apache-2.0 licensed.")
         }
     }
 }

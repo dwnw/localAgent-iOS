@@ -104,6 +104,7 @@ struct ModelPickerSheet: View {
     private func subtitle(for model: LocalModel) -> String {
         var parts = [model.sizeLabel, "\(model.contextLabel) context"]
         if model.isGPUOnly { parts.append("GPU only") }
+        if model.isExperimental { parts.append("Experimental") }
         if app.engine.readyModelID == model.id {
             parts.append("Active")
         } else if app.engine.loadState == .loading(model.id) {

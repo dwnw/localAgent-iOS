@@ -660,13 +660,30 @@ final class StateTests: XCTestCase {
         XCTAssertNotNil(compatibility.warning)
         XCTAssertTrue(compatibility.warning?.contains("GPU-only") ?? false)
 
+        let bonsai = ModelCatalog.model(withID: "bonsai-2-9b-8k")!
+        XCTAssertEqual(bonsai.family, .qwen)
+        XCTAssertEqual(bonsai.maxContextTokens, 8_192)
+        XCTAssertTrue(bonsai.supportsThinking)
+        XCTAssertFalse(bonsai.supportsTools)
+        XCTAssertFalse(bonsai.isExperimental)
+        XCTAssertFalse(bonsai.fileName.contains("/"))
+        let bonsaiExperimental = ModelCatalog.model(withID: "bonsai-2-9b-32k-sdpa")!
+        XCTAssertEqual(bonsaiExperimental.maxContextTokens, 32_768)
+        XCTAssertTrue(bonsaiExperimental.isExperimental)
+        XCTAssertTrue(bonsaiExperimental.downloadURL?.path.contains("/experimental/") ?? false)
+        XCTAssertFalse(bonsaiExperimental.fileName.contains("/"))
+
         let ids = ModelCatalog.builtIn.map { $0.id }
         XCTAssertEqual(Set(ids).count, ids.count)
-        XCTAssertEqual(ModelCatalog.builtIn.count, 4)
-        XCTAssertEqual(ids, ["gemma-4-e2b", "gemma-4-e4b", "qwen3-0.6b", "qwen3-1.7b"])
+        XCTAssertEqual(ModelCatalog.builtIn.count, 6)
+        XCTAssertEqual(ids, [
+            "gemma-4-e2b", "gemma-4-e4b", "qwen3-0.6b", "qwen3-1.7b",
+            "bonsai-2-9b-8k", "bonsai-2-9b-32k-sdpa"
+        ])
         for model in ModelCatalog.builtIn {
             XCTAssertNotNil(model.downloadURL)
             XCTAssertGreaterThan(model.sizeBytes, 100_000_000)
+            XCTAssertFalse(model.fileName.contains("/"))
         }
     }
 

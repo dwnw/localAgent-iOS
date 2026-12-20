@@ -171,7 +171,7 @@ struct ModelSettingsView: View {
                             Text(model.name)
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(Theme.label)
-                            Text("\(model.sizeLabel) · up to \(contextShortLabel(model.maxContextTokens)) context")
+                            Text("\(model.sizeLabel) · up to \(contextShortLabel(model.maxContextTokens)) context\(model.isExperimental ? " · Experimental" : "")")
                                 .font(.footnote)
                                 .foregroundStyle(Theme.secondaryLabel)
                         }

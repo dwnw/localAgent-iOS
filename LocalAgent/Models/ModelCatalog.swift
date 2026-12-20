@@ -57,6 +57,11 @@ struct LocalModel: Identifiable, Hashable, Codable, Sendable {
     /// The GPU-optimised Gemma 4 exports run on LiteRT-LM's GPU engine with a
     /// 128K context window and cannot fall back to CPU.
     var isGPUOnly: Bool { fileName.lowercased().contains("-gpu") }
+    /// Experimental bundles are hosted under the repository's `experimental/`
+    /// folder. Imported models downloaded from that path are tagged too.
+    var isExperimental: Bool {
+        downloadURL?.path.contains("/experimental/") == true
+    }
     var sizeLabel: String { ModelFormat.bytes(sizeBytes) }
     var contextLabel: String { ModelFormat.context(maxContextTokens) }
     var ramLabel: String { "\(minRAMGB) GB+ RAM" }
@@ -193,6 +198,44 @@ enum ModelCatalog {
             maxContextTokens: 32_768,
             supportsThinking: true,
             supportsTools: true,
+            isRecommended: false
+        ),
+        LocalModel(
+            id: "bonsai-2-9b-8k",
+            name: "Ternary Bonsai 2 9B",
+            shortName: "Bonsai 2 9B",
+            family: .qwen,
+            tagline: "9B-class ternary reasoning in about 3 GB.",
+            details: "A text-only Qwen3.5-9B-based ternary model quantized to INT2 per-channel with fp32 activations and an 8K context window. Thinking mode is included; tool calling is not supported by the bundle. The publisher verified CPU inference with LiteRT-LM 0.21.0; GPU behavior is untested.",
+            repo: "dwnw/Ternary-Bonsai-2-9B-litert-lm",
+            fileName: "Ternary-Bonsai-2-9B-text-int2pc-8k-fp32act.litertlm",
+            downloadURL: URL(string: "https://huggingface.co/dwnw/Ternary-Bonsai-2-9B-litert-lm/resolve/main/Ternary-Bonsai-2-9B-text-int2pc-8k-fp32act.litertlm?download=true"),
+            sizeBytes: 3_084_664_832,
+            minRAMGB: 6,
+            recommendedRAMGB: 8,
+            defaultContextTokens: 8_192,
+            maxContextTokens: 8_192,
+            supportsThinking: true,
+            supportsTools: false,
+            isRecommended: false
+        ),
+        LocalModel(
+            id: "bonsai-2-9b-32k-sdpa",
+            name: "Ternary Bonsai 2 9B SDPA",
+            shortName: "Bonsai 2 9B SDPA",
+            family: .qwen,
+            tagline: "Experimental 32K SDPA build in 2.4 GB.",
+            details: "Experimental text-only INT2 build with INT2 embeddings, fp16 activations and fused SDPA attention, with a dynamic context window up to 32K tokens. Thinking mode is included; tool calling is not supported by the bundle. The publisher verified CPU inference with LiteRT-LM 0.21.0 but did not test GPU or iOS; if GPU loading fails, switch to CPU and keep context modest to avoid memory pressure.",
+            repo: "dwnw/Ternary-Bonsai-2-9B-litert-lm",
+            fileName: "Ternary-Bonsai-2-9B-text-int2all-32k-sdpa-fp16.litertlm",
+            downloadURL: URL(string: "https://huggingface.co/dwnw/Ternary-Bonsai-2-9B-litert-lm/resolve/main/experimental/Ternary-Bonsai-2-9B-text-int2all-32k-sdpa-fp16.litertlm?download=true"),
+            sizeBytes: 2_394_816_512,
+            minRAMGB: 6,
+            recommendedRAMGB: 8,
+            defaultContextTokens: 8_192,
+            maxContextTokens: 32_768,
+            supportsThinking: true,
+            supportsTools: false,
             isRecommended: false
         )
     ]
