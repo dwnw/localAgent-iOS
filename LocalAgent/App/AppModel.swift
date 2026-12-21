@@ -773,18 +773,6 @@ final class AppModel {
                 message.notice = "This chat reached the model's context limit. Compact the conversation to condense earlier turns into memory, or start a new chat."
                 message.noticeKind = .contextFull
                 message.isError = trimmedText.isEmpty
-            } else if info.finishReason == "max_steps" {
-                message.notice = "The agent reached its maximum number of tool steps and stopped. Ask it to continue if needed."
-                message.noticeKind = .warning
-                message.isError = trimmedText.isEmpty
-            } else if info.finishReason == "tool_budget" {
-                message.notice = "The agent reached its tool-use budget for this turn and stopped. Ask it to continue if you need more research."
-                message.noticeKind = .warning
-                message.isError = trimmedText.isEmpty
-            } else if info.finishReason == "doom_loop" {
-                message.notice = "The agent stopped because it repeated the same tool call too many times."
-                message.noticeKind = .warning
-                message.isError = trimmedText.isEmpty
             } else if trimmedText.isEmpty {
                 message.isError = true
                 message.noticeKind = .warning
@@ -1242,8 +1230,7 @@ final class AppModel {
         let config = ToolRuntimeConfig(
             provider: settings.searchProvider,
             braveAPIKey: settings.braveAPIKey,
-            tavilyAPIKey: settings.tavilyAPIKey,
-            compactModel: compact
+            tavilyAPIKey: settings.tavilyAPIKey
         )
         let service = ResearchService(config: config)
         let engineRef = self.engine

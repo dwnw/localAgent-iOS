@@ -28,7 +28,8 @@ struct SourceReference: Codable, Hashable, Identifiable, Sendable {
     let url: URL
     let domain: String
     let snippet: String?
-    /// Stable citation number assigned when the page was fetched.
+    /// Legacy citation number preserved for older saved transcripts; current
+    /// opencode tools do not assign citation numbers.
     let number: Int?
 
     var id: String { url.absoluteString }

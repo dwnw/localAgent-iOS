@@ -9,7 +9,7 @@ No account, no API proxy, no cloud inference. Only search queries and page reque
 ## What it does
 
 - **Local models, downloaded in-app** — one entry each for Gemma 4 E2B, Gemma 4 E4B, Qwen3 0.6B and Qwen3 1.7B as public, ungated `.litertlm` bundles from `litert-community` on Hugging Face. Gemma 4 uses the GPU-optimised bundles so a single download supports every context size from 1K to 128K. You can also import any compatible `.litertlm` file from Files.
-- **Real agent tools** — `deep_research` and `current_datetime` are native LiteRT-LM tools. `deep_research` deterministically expands questions (including comparisons), searches multiple queries in parallel, fetches several independent pages, and returns a compact structured evidence packet with numbered sources; the model then synthesizes a cited answer.
+- **Real agent tools** — `websearch`, `webfetch`, and `todowrite` are native LiteRT-LM tools following opencode v2.6.7's harness. The model searches the web, fetches pages as Markdown/text/HTML with opencode's HTML converter, and tracks multi-step work; same-step tool calls run in parallel and results use opencode's 2000-line / 50 KiB truncation.
 - **Web search out of the box** — keyless DuckDuckGo HTML search by default, plus optional Brave Search and Tavily API providers in Settings.
 - **Readable page fetch** — downloads public pages concurrently, strips scripts/styles/navigation, extracts the main article text, selects relevant evidence passages, and blocks localhost/private-network URLs.
 - **Long context** — context window picker up to the bundle maximum. Standard Gemma 4 and Qwen3 mobile bundles support 32K tokens; the dedicated **Gemma 4 128K GPU editions** advertise up to 128K tokens and unlock 64K/128K choices when the runtime reports that limit. Start modest and raise it as needed. A live token meter shows how much of the KV cache is used.
@@ -86,7 +86,7 @@ The IPA is unsigned, so install it with a sideloading tool such as AltStore, Sid
 1. Tap the **menu** (top-left) → **Models** and download a model. Gemma 4 E2B is the default recommendation. You can also import any `.litertlm` file downloaded from Hugging Face via **Import from Files**. Each model row links to its settings page and Hugging Face page.
 2. Tap the **gear next to New chat** to open settings for the current model, or tap a model row / its gear in Models. Drag the context slider to any size in 1K steps up to 128K for Gemma 4, and change backend, MTP, thinking, response length and sampling for that model only. Model reloads when you let go of the context slider (or change backend/MTP) if it is active.
 3. Return to **Chat** (back button). The selected model loads automatically on the first message (or tap **Load**).
-4. Ask something that needs live information. The model calls `deep_research`, which searches multiple sources and reads several pages, then streams a cited answer. Tap any compact tool step to see the queries, sources and evidence.
+4. Ask something that needs live information. The model calls `websearch` and `webfetch` as needed, reads the results, and streams an answer. Tap any compact tool step to see its input, output, and page sources.
 5. Watch the context indicator above the composer. At 50% a **Compact** button appears; you can also compact from a context-full notice. Compaction summarizes older turns into memory, keeps the transcript visible, and lets the chat continue.
 6. Use **menu → Settings → Agent** to switch search provider, enter an API key, test the provider, or customize the system prompt. **General** holds auto-load, theme and haptics.
 
@@ -121,7 +121,10 @@ LocalAgent/
     ModelCatalog.swift       Model catalog, RAM gating, formatting
     ChatModels.swift         Transcript/chat models and ChatStore persistence
   Utilities/
-    HTMLText.swift           Entity decoding, tag stripping, readability, truncation
+    OpenCodeHTML.swift       Opencode HTML→Markdown converter and text extractor
+    OpenCodeHTMLEntities.swift HTML5 entity table for the converter
+    ToolOutput.swift         Opencode tool-output head/tail truncation
+    HTMLText.swift           Entity/tag helpers used by search parsing
     MarkdownParser.swift     Markdown block parser for model output
   Views/                     Chat (message stream, model picker, full-screen history/menu), Models (+ per-model settings), Settings
   Theme/Theme.swift          System semantic colors, brand mark, model icons
@@ -130,7 +133,7 @@ LocalAgentTests/             Parser, tool schema, persistence, prompt and replay
 
 ### How tool calling works
 
-LiteRT-LM's `Conversation` API supports automatic tool calling. LocalAgent creates lightweight `OpenApiTool` values from `AgentToolSpec`s. When the model emits a tool call, the runtime decodes arguments, calls our tool, appends the tool response to the conversation and asks the model to continue. Our wrapper emits start/finish `ToolActivity` events on a thread-safe bus; the active stream forwards them to the UI, which shows live progress and sources. Tool failures are returned to the model as JSON errors so it can recover gracefully.
+LiteRT-LM's `Conversation` API supports automatic tool calling, but LocalAgent mirrors opencode's manual loop: it creates a conversation with `automaticToolCalling: false`, streams one model round, executes any tool calls (the same step's calls run in parallel), appends plain-text tool responses, and repeats until the model answers without calling tools. Our wrapper emits start/finish `ToolActivity` events on a thread-safe bus; the active stream forwards them to the UI, which shows live progress and sources. Tool failures and outputs are truncated with opencode's `ToolOutput` logic and returned to the model so it can recover gracefully.
 
 ### How context compaction works
 
@@ -152,13 +155,13 @@ The native KV cache is fixed at engine load (`maxNumTokens`). LocalAgent never s
 
 ## Testing
 
-`LocalAgentTests` covers HTML entity/text extraction, truncation, DuckDuckGo HTML/Lite parsing, URL safety, tool argument decoding, runtime tool-schema construction via `ToolManager`, Markdown block parsing, chat persistence, settings persistence, prompt composition, initial-message replay, context choices, compaction limits and text chunking.
+`LocalAgentTests` covers opencode HTML→Markdown conversion, tool-output truncation, webfetch behavior, DuckDuckGo HTML/Lite parsing, URL safety, tool arguments/schemas, opencode prompt composition, Markdown block parsing, chat persistence, settings persistence, initial-message replay, context choices, compaction limits and text chunking.
 
 ## Privacy
 
 - Prompts, chat history and reasoning are processed and stored on-device only.
-- Search queries are sent only to the selected search provider when the model calls `deep_research`.
-- Page URLs found by `deep_research` are fetched directly from the device; localhost, link-local and private-network targets are blocked. Public HTTP and HTTPS pages can be read, which is why App Transport Security allows arbitrary loads for this read-only fetcher.
+- Search queries are sent only to the selected search provider when the model calls `websearch`.
+- Page URLs requested by `webfetch` or `websearch` follow-up fetches are fetched directly from the device; localhost, link-local and private-network targets are blocked. Public HTTP and HTTPS pages can be read, which is why App Transport Security allows arbitrary loads for this read-only fetcher.
 - Downloads come from Hugging Face (`litert-community` repositories).
 - Chat transcripts are stored in Application Support on-device. Downloaded models are excluded from backups.
 

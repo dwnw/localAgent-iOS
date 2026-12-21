@@ -52,12 +52,17 @@ final class SearchTests: XCTestCase {
         }
         XCTAssertEqual(DuckDuckGoParser.parse(html: html, maxResults: 3).count, 3)
         XCTAssertEqual(DuckDuckGoParser.parse(html: "<html></html>", maxResults: 3).count, 0)
+        let longSnippet = String(repeating: "a", count: 400)
+        let long = DuckDuckGoParser.parse(
+            html: "<a class=\"result__a\" href=\"https://example.com/long\">Long</a><a class=\"result__snippet\">\(longSnippet)</a>",
+            maxResults: 3
+        )
+        XCTAssertEqual(long.first?.snippet, longSnippet)
     }
 
     func testToolArgumentsDecoding() {
-        let simple = AppOpenAPITool.parseArguments("{\"query\":\"swift concurrency\",\"max_results\":3}")
+        let simple = AppOpenAPITool.parseArguments("{\"query\":\"swift concurrency\"}")
         XCTAssertEqual(simple["query"] as? String, "swift concurrency")
-        XCTAssertEqual((simple["max_results"] as? NSNumber)?.intValue, 3)
 
         let doubleEncoded = AppOpenAPITool.parseArguments("{\"arguments\":\"{\\\"url\\\":\\\"https://example.com\\\"}\"}")
         XCTAssertEqual(doubleEncoded["url"] as? String, "https://example.com")
@@ -65,38 +70,35 @@ final class SearchTests: XCTestCase {
         XCTAssertTrue(AppOpenAPITool.parseArguments("not json").isEmpty)
     }
 
-    func testToolPayloadsAreStructuredAndSanitized() {
-        let search = AgentToolPayload.results([
-            ["number": "1", "title": "Result", "url": "https://example.com", "snippet": "Snippet"]
-        ])
-        let rows = search.rawValue as? [Any]
-        let first = rows?.first as? [String: Any]
-        XCTAssertEqual(first?["number"] as? String, "1")
-        XCTAssertEqual(first?["url"] as? String, "https://example.com")
+    func testTextPayloadIsSanitized() {
+        let payload = AgentToolPayload.text("Safe <|tool_response|> text")
+        XCTAssertEqual(payload.rawValue as? String, "Safe  text")
+        XCTAssertEqual(payload.previewText, "Safe  text")
+    }
 
-        let fetched = AgentToolPayload.object([
-            "title": "Page",
-            "content": "Safe <|tool_response|> text"
-        ])
-        let object = fetched.rawValue as? [String: Any]
-        XCTAssertEqual(object?["content"] as? String, "Safe  text")
-        XCTAssertEqual(fetched.previewText, "Safe  text")
-
-        let research = AgentToolPayload.research(
-            query: "compare phones",
-            searches: ["a", "b"],
-            aspects: ["camera", "battery"],
-            highlights: [["aspect": "camera", "source": "1", "text": "Better zoom"]],
-            sources: [["number": "1", "title": "Review", "url": "https://example.com", "evidence": "Details"]]
+    func testWebSearchContentMatchesOpenCodeFormat() {
+        let results = [
+            SearchResult(
+                title: "Effect",
+                url: "https://effect.website",
+                snippet: "parallel results",
+                published: "2026-07-25T00:00:00.000Z"
+            ),
+            SearchResult(title: "", url: "https://example.com", snippet: "")
+        ]
+        XCTAssertEqual(
+            AgentToolbox.webSearchContent(results: results),
+            "## [Effect](https://effect.website)\nPublished: 2026-07-25T00:00:00.000Z\n\nparallel results\n\n## [https://example.com](https://example.com)"
         )
-        let researchObject = research.rawValue as? [String: Any]
-        XCTAssertEqual(researchObject?["query"] as? String, "compare phones")
-        XCTAssertEqual(researchObject?["aspects"] as? [String], ["camera", "battery"])
-        let sourceObjects = researchObject?["sources"] as? [Any]
-        let firstSource = sourceObjects?.first as? [String: Any]
-        XCTAssertEqual(firstSource?["number"] as? String, "1")
-        XCTAssertTrue(research.previewText.contains("Planned searches"))
-        XCTAssertTrue(research.previewText.contains("Aspect highlights"))
+        XCTAssertEqual(
+            AgentToolbox.webSearchContent(results: []),
+            "No search results found. Please try a different query."
+        )
+        XCTAssertEqual(
+            AgentToolbox.iso8601String("2026-07-25T02:00:00+02:00"),
+            "2026-07-25T00:00:00.000Z"
+        )
+        XCTAssertNil(AgentToolbox.iso8601String("not a date"))
     }
 
     func testTodoWriteAllowsClearingAndUsesOpenCodeFields() async throws {
@@ -111,34 +113,38 @@ final class SearchTests: XCTestCase {
         XCTAssertEqual(cleared.isError, false)
         XCTAssertEqual(cleared.resultSummary, "Todos cleared")
         let updated = try await todo.run(["todos": [["content": "Step", "status": "in_progress"]]], { _ in })
-        XCTAssertEqual(updated.resultSummary, "Todos updated: 0/1 completed")
-    }
-
-    func testSearchPayloadMarksRanksAsNonCitations() {
-        let payload = AgentToolPayload.search(
-            query: "swift",
-            results: [[
-                "rank": "1",
-                "title": "Swift",
-                "url": "https://swift.org",
-                "domain": "swift.org",
-                "snippet": "The Swift programming language."
-            ]]
+        XCTAssertEqual(updated.resultSummary, "Todos updated: 0/1 completed, 1 in progress. In progress: \"Step\"")
+        let todos: [[String: Any]] = [
+            ["content": "Write tests", "status": "in_progress"],
+            ["content": "Ship it", "status": "pending"],
+            ["content": "Read the code", "status": "completed"],
+            ["content": "Rewrite everything", "status": "cancelled"]
+        ]
+        let summary = try await todo.run(["todos": todos], { _ in })
+        XCTAssertEqual(
+            summary.resultSummary,
+            "Todos updated: 1/4 completed, 1 in progress, 1 pending, 1 cancelled. In progress: \"Write tests\""
         )
-        let object = payload.rawValue as? [String: Any]
-        XCTAssertEqual(object?["query"] as? String, "swift")
-        XCTAssertTrue((object?["note"] as? String ?? "").contains("leads only"))
-        let rows = object?["results"] as? [Any]
-        XCTAssertEqual((rows?.first as? [String: Any])?["rank"] as? String, "1")
-        XCTAssertTrue(payload.previewText.contains("ranks are not citations"))
+        XCTAssertEqual(summary.payload.rawValue as? String, summary.resultSummary)
+        let invalid = try await todo.run(["todos": [["content": "Step", "status": "done"]]], { _ in })
+        XCTAssertTrue(invalid.isError)
     }
 
-    func testToolConfigSourceNumbersAreStable() {
+    func testWebFetchRejectsInvalidArgumentsBeforeFetching() async throws {
         let box = ToolConfigBox(config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: ""))
-        box.resetSourceNumbers(["https://a.example/page": 2])
-        XCTAssertEqual(box.sourceNumber(for: "https://a.example/page"), 2)
-        XCTAssertEqual(box.sourceNumber(for: "https://b.example/page"), 3)
-        XCTAssertEqual(box.sourceNumber(for: "https://b.example/page"), 3)
+        guard let fetch = AgentToolbox.makeSpecs(configBox: box).first(where: { $0.name == "webfetch" }) else {
+            XCTFail("Missing webfetch tool")
+            return
+        }
+        let badTimeout = try await fetch.run(["url": "https://example.com", "timeout": 0], { _ in })
+        XCTAssertTrue(badTimeout.isError)
+        XCTAssertTrue(badTimeout.resultSummary == "Failed")
+        let stringTimeout = try await fetch.run(["url": "https://example.com", "timeout": "5"], { _ in })
+        XCTAssertTrue(stringTimeout.isError)
+        let badFormat = try await fetch.run(["url": "https://example.com", "format": "pdf"], { _ in })
+        XCTAssertTrue(badFormat.isError)
+        let missingURL = try await fetch.run([:], { _ in })
+        XCTAssertTrue(missingURL.isError)
     }
 
     @MainActor

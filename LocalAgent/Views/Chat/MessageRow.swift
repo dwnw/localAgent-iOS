@@ -413,7 +413,6 @@ struct ToolActivitySection: View {
             case "websearch", "web_search": return "Searching the web…"
             case "webfetch", "fetch_url": return "Reading page…"
             case "todowrite": return "Updating plan…"
-            case "current_datetime": return "Checking the time…"
             default: return "\(activity.displayName)…"
             }
         }
@@ -442,7 +441,6 @@ struct AgentToolCallCard: View {
         case "websearch": return "magnifyingglass"
         case "webfetch": return "doc.text.magnifyingglass"
         case "todowrite": return "checklist"
-        case "current_datetime": return "clock"
         case "plan_research": return "sparkles"
         case "fetch_url": return "doc.text.magnifyingglass"
         case "read_more": return "plus.magnifyingglass"

@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import LiteRTLM
 
 // MARK: - Thread-safe bridges
@@ -9,47 +10,21 @@ struct ToolRuntimeConfig: Sendable {
     var provider: SearchProvider
     var braveAPIKey: String
     var tavilyAPIKey: String
-    var compactModel: Bool
-    var contextLimit: Int
-    var maxOutputTokens: Int
-    var thinkingBudget: Int
-    var thinkingEnabled: Bool
-    /// Recent conversation context used by page extraction to keep relevant
-    /// columns/sections and prioritize matching table rows.
-    var focusQuery: String
-    /// Remaining tool-output characters available in the current turn.
-    var remainingToolCharacters: Int
 
     init(
         provider: SearchProvider,
         braveAPIKey: String,
-        tavilyAPIKey: String,
-        compactModel: Bool = false,
-        contextLimit: Int = 16_384,
-        maxOutputTokens: Int = 2048,
-        thinkingBudget: Int = 1024,
-        thinkingEnabled: Bool = false,
-        focusQuery: String = "",
-        remainingToolCharacters: Int = 0
+        tavilyAPIKey: String
     ) {
         self.provider = provider
         self.braveAPIKey = braveAPIKey
         self.tavilyAPIKey = tavilyAPIKey
-        self.compactModel = compactModel
-        self.contextLimit = contextLimit
-        self.maxOutputTokens = maxOutputTokens
-        self.thinkingBudget = thinkingBudget
-        self.thinkingEnabled = thinkingEnabled
-        self.focusQuery = focusQuery
-        self.remainingToolCharacters = remainingToolCharacters
     }
 }
 
 final class ToolConfigBox: @unchecked Sendable {
     private let lock = NSLock()
     private var config: ToolRuntimeConfig
-    private var sourceNumbers: [String: Int] = [:]
-    private var sourceCounter = 0
 
     init(config: ToolRuntimeConfig) {
         self.config = config
@@ -65,38 +40,6 @@ final class ToolConfigBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return config
-    }
-
-    func updateFocusQuery(_ query: String) {
-        lock.lock()
-        config.focusQuery = query
-        lock.unlock()
-    }
-
-    func updateRemainingToolCharacters(_ count: Int) {
-        lock.lock()
-        config.remainingToolCharacters = max(0, count)
-        lock.unlock()
-    }
-
-    /// Seeds source numbering from earlier messages so the same URL keeps its
-    /// citation number and new pages continue monotonically.
-    func resetSourceNumbers(_ seeded: [String: Int]) {
-        lock.lock()
-        sourceNumbers = seeded
-        sourceCounter = seeded.values.max() ?? 0
-        lock.unlock()
-    }
-
-    func sourceNumber(for url: String) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        if let existing = sourceNumbers[url] {
-            return existing
-        }
-        sourceCounter += 1
-        sourceNumbers[url] = sourceCounter
-        return sourceCounter
     }
 }
 
@@ -122,82 +65,13 @@ final class ToolEventBus: @unchecked Sendable {
 
 // MARK: - Tool definitions
 
-/// A structured value returned to the model. Gemma 4's template renders
-/// mappings and arrays as `response:tool{key:value,...}`, so returning real
-/// dictionaries/lists is read far more reliably by small models than a JSON
-/// string wrapped inside a single quoted `value` field.
+/// The model-facing value returned by a LocalAgent tool. Opencode tools return
+/// a single text content part, so every tool payload is plain text.
 enum AgentToolPayload: Sendable {
-    case object([String: String])
-    case results([[String: String]])
-    case search(query: String, results: [[String: String]])
-    case research(
-        query: String,
-        searches: [String],
-        aspects: [String],
-        highlights: [[String: String]],
-        sources: [[String: String]]
-    )
     case text(String)
 
     var rawValue: Any {
         switch self {
-        case .object(let object):
-            var dictionary: [String: Any] = [:]
-            for (key, value) in object {
-                dictionary[key] = Self.sanitize(value)
-            }
-            return dictionary
-        case .results(let rows):
-            var array: [Any] = []
-            for row in rows {
-                var dictionary: [String: Any] = [:]
-                for (key, value) in row {
-                    dictionary[key] = Self.sanitize(value)
-                }
-                array.append(dictionary)
-            }
-            return array
-        case .search(let query, let results):
-            var rows: [Any] = []
-            for row in results {
-                var dictionary: [String: Any] = [:]
-                for (key, value) in row {
-                    dictionary[key] = Self.sanitize(value)
-                }
-                rows.append(dictionary)
-            }
-            return [
-                "query": Self.sanitize(query),
-                "note": "Search results are leads only and have no citable source numbers. Use webfetch on a result URL to read it and receive a citable source_number like [1].",
-                "results": rows
-            ]
-        case .research(let query, let searches, let aspects, let highlights, let sources):
-            var dictionary: [String: Any] = [
-                "query": Self.sanitize(query),
-                "searches": searches.map { Self.sanitize($0) },
-                "aspects": aspects.map { Self.sanitize($0) }
-            ]
-            if !highlights.isEmpty {
-                var highlightArray: [Any] = []
-                for highlight in highlights {
-                    var entry: [String: Any] = [:]
-                    for (key, value) in highlight {
-                        entry[key] = Self.sanitize(value)
-                    }
-                    highlightArray.append(entry)
-                }
-                dictionary["highlights"] = highlightArray
-            }
-            var sourceArray: [Any] = []
-            for source in sources {
-                var entry: [String: Any] = [:]
-                for (key, value) in source {
-                    entry[key] = Self.sanitize(value)
-                }
-                sourceArray.append(entry)
-            }
-            dictionary["sources"] = sourceArray
-            return dictionary
         case .text(let text):
             return Self.sanitize(text)
         }
@@ -207,61 +81,6 @@ enum AgentToolPayload: Sendable {
         switch self {
         case .text(let text):
             return Self.sanitize(text)
-        case .object(let object):
-            if let error = object["error"] { return Self.sanitize(error) }
-            if let content = object["content"] { return Self.sanitize(content) }
-            return object
-                .sorted { $0.key < $1.key }
-                .map { "\($0.key): \(Self.sanitize($0.value))" }
-                .joined(separator: "\n")
-        case .results(let rows):
-            return rows.enumerated().map { index, row in
-                let number = row["number"] ?? "\(index + 1)"
-                let title = Self.sanitize(row["title"] ?? "")
-                let url = Self.sanitize(row["url"] ?? "")
-                let snippet = Self.sanitize(row["snippet"] ?? "")
-                return "\(number). \(title)\n\(url)\n\(snippet)"
-            }.joined(separator: "\n\n")
-        case .search(let query, let results):
-            let lines = results.enumerated().map { index, row in
-                let rank = row["rank"] ?? "\(index + 1)"
-                let title = Self.sanitize(row["title"] ?? "")
-                let url = Self.sanitize(row["url"] ?? "")
-                let snippet = Self.sanitize(row["snippet"] ?? "")
-                return "\(rank). \(title)\n\(url)\n\(snippet)"
-            }.joined(separator: "\n\n")
-            return "Search results for \"\(Self.sanitize(query))\" (ranks are not citations):\n\(lines)"
-        case .research(_, let searches, let aspects, let highlights, let sources):
-            var parts: [String] = []
-            if !searches.isEmpty {
-                let lines = searches.enumerated().map { index, query in
-                    "\(index + 1). \(Self.sanitize(query))"
-                }.joined(separator: "\n")
-                parts.append("Planned searches:\n\(lines)")
-            }
-            if !aspects.isEmpty {
-                parts.append("Aspects: \(aspects.map { Self.sanitize($0) }.joined(separator: ", "))")
-            }
-            if !highlights.isEmpty {
-                let lines = highlights.map { highlight in
-                    let aspect = Self.sanitize(highlight["aspect"] ?? "")
-                    let source = Self.sanitize(highlight["source"] ?? "?")
-                    let text = Self.sanitize(highlight["text"] ?? "")
-                    return "[\(source)] \(aspect): \(text)"
-                }.joined(separator: "\n")
-                parts.append("Aspect highlights:\n\(lines)")
-            }
-            if !sources.isEmpty {
-                let lines = sources.enumerated().map { index, source in
-                    let number = source["number"] ?? "\(index + 1)"
-                    let title = Self.sanitize(source["title"] ?? "")
-                    let url = Self.sanitize(source["url"] ?? "")
-                    let evidence = Self.sanitize(source["evidence"] ?? "")
-                    return "\(number). \(title)\n\(url)\n\(evidence)"
-                }.joined(separator: "\n\n")
-                parts.append("Sources:\n\(lines)")
-            }
-            return parts.joined(separator: "\n\n")
         }
     }
 
@@ -295,7 +114,7 @@ struct AgentToolResult: Sendable {
 
     static func error(_ message: String) -> AgentToolResult {
         AgentToolResult(
-            payload: .object(["error": message]),
+            payload: .text(message),
             resultSummary: "Failed",
             resultPreview: message,
             sources: [],
@@ -331,9 +150,7 @@ struct AgentToolSpec: Sendable {
 }
 
 /// Adapts an `AgentToolSpec` to LiteRT-LM's `ToolProtocol` and emits
-/// start/finish activity events for the UI. Returning a structured result
-/// (instead of JSON text) lets the Gemma 4 template render proper tool-response
-/// fields like `response:fetch_url{title:...,url:...,content:...}`.
+/// start/finish activity events for the UI.
 struct AppOpenAPITool: ToolProtocol, Sendable {
     let spec: AgentToolSpec
     let bus: ToolEventBus
@@ -415,9 +232,8 @@ enum AgentToolbox {
         [
             webSearchSpec(configBox: configBox),
             webFetchSpec(configBox: configBox),
-            todoWriteSpec(),
-            currentDateTimeSpec()
-        ]
+            todoWriteSpec()
+        ].sorted { $0.name < $1.name }
     }
 
     static func makeTools(configBox: ToolConfigBox, bus: ToolEventBus) -> [any ToolProtocol] {
@@ -425,7 +241,26 @@ enum AgentToolbox {
     }
 
     static var toolNames: [String] {
-        ["websearch", "webfetch", "todowrite", "current_datetime"]
+        ["todowrite", "webfetch", "websearch"]
+    }
+
+    static let webSearchNoResults = "No search results found. Please try a different query."
+
+    /// Opencode's websearch text output: markdown sections with an optional
+    /// ISO-8601 Published line and the result content.
+    static func webSearchContent(results: [SearchResult]) -> String {
+        guard !results.isEmpty else { return webSearchNoResults }
+        return results.map { result in
+            let title = result.title.isEmpty ? result.url : result.title
+            let published: String
+            if let raw = result.published, let iso = iso8601String(raw) {
+                published = "\nPublished: \(iso)"
+            } else {
+                published = ""
+            }
+            let body = result.snippet.isEmpty ? "" : "\n\n\(result.snippet)"
+            return "## [\(title)](\(result.url))\(published)\(body)"
+        }.joined(separator: "\n\n")
     }
 
     /// Builds the tools and runs them through LiteRT-LM's own `ToolManager` so
@@ -437,42 +272,63 @@ enum AgentToolbox {
     }
 
     private static func stringArgument(_ args: [String: Any], _ key: String) -> String? {
-        if let value = args[key] as? String {
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }
-        if let value = args[key] as? NSNumber {
-            return value.stringValue
-        }
-        return nil
+        args[key] as? String
     }
 
-    private static func intArgument(_ args: [String: Any], _ key: String) -> Int? {
-        if let number = args[key] as? NSNumber { return number.intValue }
-        if let string = args[key] as? String { return Int(string.trimmingCharacters(in: .whitespaces)) }
-        return nil
+    private static func numberArgument(_ args: [String: Any], _ key: String) -> Double? {
+        guard let number = args[key] as? NSNumber else { return nil }
+        // JSON booleans bridge to NSNumber; opencode's Finite schema rejects them.
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        return number.doubleValue
     }
 
-    // MARK: websearch (opencode-style web search)
+    private static func prettyJSON(_ value: Any) -> String {
+        if JSONSerialization.isValidJSONObject(value),
+           let data = try? JSONSerialization.data(
+               withJSONObject: value,
+               options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+           ),
+           let string = String(data: data, encoding: .utf8) {
+            return string
+        }
+        return String(describing: value)
+    }
+
+    private static func invalidArguments(tool: String, issues: [String], args: [String: Any]) -> AgentToolResult {
+        let message = """
+        Invalid arguments for tool "\(tool)":
+        \(issues.map { "- \($0)" }.joined(separator: "\n"))
+
+        Arguments provided:
+        \(prettyJSON(args))
+
+        Update the arguments and call the tool again.
+        """
+        return .error(message)
+    }
+
+    // MARK: websearch (opencode)
 
     private static func webSearchSpec(configBox: ToolConfigBox) -> AgentToolSpec {
-        let currentYear = Calendar(identifier: .gregorian).component(.year, from: Date())
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone.current
+        let currentYear = calendar.component(.year, from: Date())
         return AgentToolSpec(
             name: "websearch",
             displayName: "Web search",
             iconName: "magnifyingglass",
-            description: "Search the web using the user's selected search integration. Use this for current information beyond knowledge cutoff.\n\nThe current year is \(currentYear). Use this year when searching for recent information or current events. Returns ranked results with titles, URLs, domains and snippets; use webfetch to read the most promising URLs.",
+            description: """
+            Search the web using the user's selected search integration. Use this for current information beyond knowledge cutoff.
+
+            The current year is \(currentYear). Use this year when searching for recent information or current events.
+            """,
             parametersJSON: """
             {
               "type": "object",
               "properties": {
                 "query": {
                   "type": "string",
-                  "description": "The search query."
-                },
-                "max_results": {
-                  "type": "integer",
-                  "description": "How many results to return, from 1 to 8. Defaults to 5."
+                  "description": "Websearch query"
                 }
               },
               "required": ["query"]
@@ -484,9 +340,12 @@ enum AgentToolbox {
             },
             run: { args, progress in
                 guard let query = Self.stringArgument(args, "query") else {
-                    return .error("websearch requires a non-empty \"query\" argument.")
+                    return Self.invalidArguments(
+                        tool: "websearch",
+                        issues: ["query: Expected string"],
+                        args: args
+                    )
                 }
-                let maxResults = min(max(Self.intArgument(args, "max_results") ?? 5, 1), 8)
                 let config = configBox.current()
                 let service = WebSearchService(
                     provider: config.provider,
@@ -495,80 +354,124 @@ enum AgentToolbox {
                 )
                 progress("Searching the web…")
                 do {
-                    let cache = ResearchCache.shared
-                    let results: [SearchResult]
-                    if let cached = await cache.searchResults(for: query, maxResults: maxResults) {
-                        results = cached
-                    } else {
-                        results = try await service.search(query: query, maxResults: maxResults)
-                        if !results.isEmpty {
-                            await cache.storeSearch(results, for: query, maxResults: maxResults)
-                        }
-                    }
-                    guard !results.isEmpty else {
-                        return .error("No search results were found for \"\(query)\". Try a shorter or rephrased query.")
-                    }
-                    let rows: [[String: String]] = results.enumerated().map { index, result in
-                        let host = URL(string: result.url)?.host?
-                            .replacingOccurrences(of: "www.", with: "") ?? ""
-                        return [
-                            "rank": "\(index + 1)",
-                            "title": result.title,
-                            "url": result.url,
-                            "domain": host,
-                            "snippet": result.snippet
-                        ]
-                    }
-                    let preview = rows.map { row in
-                        let rank = row["rank"] ?? ""
-                        let title = row["title"] ?? ""
-                        let url = row["url"] ?? ""
-                        let snippet = row["snippet"] ?? ""
-                        return "\(rank). \(title)\n\(url)\n\(snippet)"
-                    }.joined(separator: "\n\n")
-                    let count = results.count
+                    let results = try await service.search(query: query, maxResults: 5)
+                    let content = Self.webSearchContent(results: results)
+                    let sources = results.compactMap(\.sourceReference)
                     return AgentToolResult(
-                        payload: .search(query: query, results: rows),
-                        resultSummary: "\(count) result\(count == 1 ? "" : "s")",
-                        resultPreview: preview + "\n\nSearch results are leads only. Fetch a page with webfetch to get a citable source number.",
+                        payload: .text(content),
+                        resultSummary: results.isEmpty ? "No results" : "\(results.count) result\(results.count == 1 ? "" : "s")",
+                        resultPreview: content,
+                        sources: sources,
+                        isError: false
+                    )
+                } catch WebSearchError.noResults {
+                    let content = Self.webSearchNoResults
+                    return AgentToolResult(
+                        payload: .text(content),
+                        resultSummary: "No results",
+                        resultPreview: content,
                         sources: [],
                         isError: false
                     )
+                } catch let error as WebSearchError {
+                    if case .httpStatus(_, let status) = error {
+                        let message: String
+                        switch status {
+                        case 429:
+                            message = "Web search rate limited (HTTP 429)"
+                        case 401:
+                            message = "Web search authentication failed (HTTP 401)"
+                        default:
+                            message = "Web search request failed (HTTP \(status))"
+                        }
+                        return .error(message)
+                    }
+                    return .error(error.localizedDescription)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
                     throw CancellationError()
                 } catch {
-                    return .error("Web search failed: \(error.localizedDescription)")
+                    return .error(error.localizedDescription)
                 }
             }
         )
     }
 
-    // MARK: webfetch (opencode-style page reader)
+    /// Formats a provider timestamp the way JavaScript's `new Date(...).toISOString()` does.
+    static func iso8601String(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parsers: [ISO8601DateFormatter] = {
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let plain = ISO8601DateFormatter()
+            plain.formatOptions = [.withInternetDateTime]
+            return [fractional, plain]
+        }()
+        var parsed: Date?
+        for parser in parsers {
+            if let date = parser.date(from: trimmed) {
+                parsed = date
+                break
+            }
+        }
+        if parsed == nil {
+            let fallback = DateFormatter()
+            fallback.locale = Locale(identifier: "en_US_POSIX")
+            fallback.calendar = Calendar(identifier: .gregorian)
+            // JavaScript treats date-only forms as UTC and date-time forms
+            // without an offset as local time.
+            let formats: [(String, TimeZone)] = [
+                ("yyyy-MM-dd", TimeZone(secondsFromGMT: 0) ?? .current),
+                ("yyyy-MM-dd'T'HH:mm:ss", .current),
+                ("yyyy-MM-dd HH:mm:ss", .current)
+            ]
+            for (format, timeZone) in formats {
+                fallback.timeZone = timeZone
+                fallback.dateFormat = format
+                if let date = fallback.date(from: trimmed) {
+                    parsed = date
+                    break
+                }
+            }
+        }
+        guard let date = parsed else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"
+        return formatter.string(from: date)
+    }
+
+    // MARK: webfetch (opencode)
 
     private static func webFetchSpec(configBox: ToolConfigBox) -> AgentToolSpec {
         AgentToolSpec(
             name: "webfetch",
             displayName: "Fetch URL",
             iconName: "doc.text.magnifyingglass",
-            description: "Fetch content from an HTTP or HTTPS URL and return cleaned main content as markdown (default), text, or HTML. Markdown preserves headings, lists, tables and comparison columns and prioritizes the parts relevant to the conversation.\n\nUse a more targeted tool when one is available. This tool is read-only. Results include a source_number for citing fetched pages like [1].",
+            description: "Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML. Markdown is the default.\n\nUse a more targeted tool when there is one available. This tool is read-only. Large text results may be replaced with a preview while the complete output is retained in managed storage.",
             parametersJSON: """
             {
               "type": "object",
               "properties": {
                 "url": {
                   "type": "string",
-                  "description": "The HTTP or HTTPS URL to fetch content from."
+                  "description": "The HTTP or HTTPS URL to fetch content from"
                 },
                 "format": {
                   "type": "string",
                   "enum": ["text", "markdown", "html"],
+                  "default": "markdown",
                   "description": "The format to return the content in. Defaults to markdown."
                 },
                 "timeout": {
                   "type": "number",
-                  "description": "Optional timeout in seconds (maximum: 120)."
+                  "exclusiveMinimum": 0,
+                  "maximum": 120,
+                  "description": "Optional timeout in seconds (maximum: 120)"
                 }
               },
               "required": ["url"]
@@ -578,68 +481,49 @@ enum AgentToolbox {
                 Self.stringArgument(args, "url") ?? "Reading page…"
             },
             run: { args, progress in
-                guard let urlString = Self.stringArgument(args, "url") else {
-                    return .error("webfetch requires a non-empty \"url\" argument.")
+                var issues: [String] = []
+                let urlString = Self.stringArgument(args, "url") ?? ""
+                if Self.stringArgument(args, "url") == nil {
+                    issues.append("url: Expected string")
                 }
-                let format = PageFetchFormat(rawValue: (Self.stringArgument(args, "format") ?? "markdown").lowercased()) ?? .markdown
-                let timeout = min(max(Self.intArgument(args, "timeout") ?? 30, 1), 120)
-                progress("Fetching \(urlString.truncated(to: 80))…")
-                let config = configBox.current()
-                let contextLimit = max(2048, config.contextLimit)
-                let baseMaxChars = min(14_000, max(3_000, contextLimit * 3 / 2))
-                let remainingCharacters = config.remainingToolCharacters
-                let maxChars = remainingCharacters > 0
-                    ? max(1_200, min(baseMaxChars, remainingCharacters - 140))
-                    : baseMaxChars
-                let focusQuery = config.focusQuery
-                let cache = ResearchCache.shared
-                do {
-                    let page: FetchedPage
-                    if let cached = await cache.page(
-                        for: urlString,
-                        maxChars: maxChars,
-                        format: format,
-                        focusQuery: focusQuery
-                    ) {
-                        page = cached
+                let format: PageFetchFormat?
+                if args["format"] == nil {
+                    format = .markdown
+                } else if let rawFormat = Self.stringArgument(args, "format"),
+                          let parsed = PageFetchFormat(rawValue: rawFormat) {
+                    format = parsed
+                } else {
+                    format = nil
+                    issues.append("format: Expected \"text\" | \"markdown\" | \"html\"")
+                }
+                var timeout = PageFetcher.defaultTimeoutSeconds
+                if args["timeout"] != nil {
+                    if let value = Self.numberArgument(args, "timeout"), value.isFinite,
+                       value > 0, value <= PageFetcher.maxTimeoutSeconds {
+                        timeout = value
                     } else {
-                        page = try await PageFetcher.fetch(
-                            urlString: urlString,
-                            maxChars: maxChars,
-                            format: format,
-                            timeoutSeconds: TimeInterval(timeout),
-                            focusQuery: focusQuery
-                        )
-                        await cache.storePage(
-                            page,
-                            for: urlString,
-                            maxChars: maxChars,
-                            format: format,
-                            focusQuery: focusQuery
-                        )
+                        issues.append("timeout: Expected a finite number greater than 0 and less than or equal to 120")
                     }
-                    let sourceNumber = configBox.sourceNumber(for: page.url.absoluteString)
-                    let content = page.text
-                    let snippet = content.truncated(to: 180)
+                }
+                guard issues.isEmpty, let format else {
+                    return Self.invalidArguments(tool: "webfetch", issues: issues, args: args)
+                }
+                progress("Fetching \(urlString.truncated(to: 80))…")
+                do {
+                    let page = try await PageFetcher.fetch(
+                        urlString: urlString,
+                        format: format,
+                        timeoutSeconds: timeout
+                    )
                     let source = SourceReference(
                         title: page.title,
                         url: page.url,
-                        snippet: snippet.isEmpty ? nil : snippet,
-                        number: sourceNumber
+                        snippet: nil
                     )
-                    let payload = AgentToolPayload.object([
-                        "source_number": "\(sourceNumber)",
-                        "citation": "[\(sourceNumber)]",
-                        "title": page.title,
-                        "url": page.url.absoluteString,
-                        "published": page.publishedDate ?? "",
-                        "content_type": page.contentType,
-                        "content": content
-                    ])
                     return AgentToolResult(
-                        payload: payload,
-                        resultSummary: "\(page.title.truncated(to: 80)) · \(content.count) chars",
-                        resultPreview: content,
+                        payload: .text(page.text),
+                        resultSummary: "\(page.title.truncated(to: 80)) · \(page.text.count) chars",
+                        resultPreview: page.text,
                         sources: [source],
                         isError: false
                     )
@@ -648,32 +532,32 @@ enum AgentToolbox {
                 } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
                     throw CancellationError()
                 } catch {
-                    return .error("Could not fetch \(urlString): \(error.localizedDescription)")
+                    return .error(error.localizedDescription)
                 }
             }
         )
     }
 
-    // MARK: todowrite (opencode-style task list)
+    // MARK: todowrite (opencode)
 
     private static func todoWriteSpec() -> AgentToolSpec {
         AgentToolSpec(
             name: "todowrite",
             displayName: "Update plan",
             iconName: "checklist",
-            description: "Create and update a todo list for the current session. The user sees it as your working plan.\n\nUse it proactively when a task has 3 or more distinct steps, or when the user gives several tasks or asks for a todo list. Skip it for a single simple task or a purely conversational request. When in doubt, use it.\n\n- Send the full list on every call; it replaces the previous one.\n- Mark items in_progress when you start them and completed as soon as they are actually done.\n- Only call it when the list changes.",
+            description: "Create and update a todo list for the current session. The user sees it as your working plan.\n\nUse it proactively when a task has 3 or more distinct steps, or when the user gives several tasks or asks for a todo list. Skip it for a single simple task or a purely conversational request. When in doubt, use it.\n\n- Send the full list on every call; it replaces the previous one.\n- Mark items `in_progress` when you start them and `completed` as soon as they're actually done.\n- Only call it when the list changes.\n",
             parametersJSON: """
             {
               "type": "object",
               "properties": {
                 "todos": {
                   "type": "array",
-                  "description": "The updated todo list.",
+                  "description": "The updated todo list",
                   "items": {
                     "type": "object",
                     "properties": {
-                      "content": { "type": "string", "description": "Brief description of the task." },
-                      "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"], "description": "Current status of the task: pending, in_progress, completed, cancelled." }
+                      "content": { "type": "string", "description": "Brief description of the task" },
+                      "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"], "description": "Current status of the task: pending, in_progress, completed, cancelled" }
                     },
                     "required": ["content", "status"]
                   }
@@ -689,17 +573,36 @@ enum AgentToolbox {
                 return "\(count) task\(count == 1 ? "" : "s") · \(first.truncated(to: 60))"
             },
             run: { args, _ in
-                let rows = Self.todoRows(from: args["todos"])
-                if rows.isEmpty {
-                    return AgentToolResult(
-                        payload: .results([]),
-                        resultSummary: "Todos cleared",
-                        resultPreview: "Todos cleared",
-                        sources: [],
-                        isError: false
+                var issues: [String] = []
+                guard let rawTodos = args["todos"] as? [Any] else {
+                    return Self.invalidArguments(
+                        tool: "todowrite",
+                        issues: ["todos: Expected array"],
+                        args: args
                     )
                 }
-                let preview = rows.map { row in
+                var rows: [[String: String]] = []
+                for (index, item) in rawTodos.enumerated() {
+                    guard let dict = item as? [String: Any] else {
+                        issues.append("todos[\(index)]: Expected object")
+                        continue
+                    }
+                    guard let content = dict["content"] as? String else {
+                        issues.append("todos[\(index)].content: Expected string")
+                        continue
+                    }
+                    guard let status = dict["status"] as? String,
+                          ["pending", "in_progress", "completed", "cancelled"].contains(status) else {
+                        issues.append("todos[\(index)].status: Expected \"pending\" | \"in_progress\" | \"completed\" | \"cancelled\"")
+                        continue
+                    }
+                    rows.append(["content": content, "status": status])
+                }
+                guard issues.isEmpty else {
+                    return Self.invalidArguments(tool: "todowrite", issues: issues, args: args)
+                }
+                let summary = Self.todoSummary(rows)
+                let preview = rows.isEmpty ? "Todos cleared" : rows.map { row in
                     let status = row["status"] ?? "pending"
                     let marker: String
                     switch status {
@@ -710,113 +613,68 @@ enum AgentToolbox {
                     }
                     return "\(marker) \(row["content"] ?? "") (\(status))"
                 }.joined(separator: "\n")
-                let count = rows.count
-                let completed = rows.filter { $0["status"] == "completed" }.count
                 return AgentToolResult(
-                    payload: .results(rows),
-                    resultSummary: "Todos updated: \(completed)/\(count) completed",
+                    payload: .text(summary),
+                    resultSummary: summary,
                     resultPreview: preview,
                     sources: [],
                     isError: false
                 )
             }
         )
+    }
+
+    private static func todoSummary(_ rows: [[String: String]]) -> String {
+        if rows.isEmpty { return "Todos cleared" }
+        func count(_ status: String) -> Int {
+            rows.filter { $0["status"] == status }.count
+        }
+        var pieces = ["\(count("completed"))/\(rows.count) completed"]
+        for status in ["in_progress", "pending", "cancelled"] {
+            let value = count(status)
+            if value > 0 {
+                pieces.append("\(value) \(status.replacingOccurrences(of: "_", with: " "))")
+            }
+        }
+        let counts = pieces.joined(separator: ", ")
+        let active = rows.filter { $0["status"] == "in_progress" }.map { row in
+            jsonString(row["content"] ?? "")
+        }
+        let activeSuffix = active.isEmpty ? "" : ". In progress: \(active.joined(separator: ", "))"
+        return "Todos updated: \(counts)\(activeSuffix)"
+    }
+
+    private static func jsonString(_ value: String) -> String {
+        var result = "\""
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 0x22: result += "\\\""
+            case 0x5C: result += "\\\\"
+            case 0x08: result += "\\b"
+            case 0x0C: result += "\\f"
+            case 0x0A: result += "\\n"
+            case 0x0D: result += "\\r"
+            case 0x09: result += "\\t"
+            case 0x00...0x1F:
+                result += String(format: "\\u%04x", scalar.value)
+            default:
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        result += "\""
+        return result
     }
 
     private static func todoRows(from value: Any?) -> [[String: String]] {
-        var items: [Any] = []
-        if let list = value as? [Any] {
-            items = list
-        } else if let dict = value as? [String: Any] {
-            items = [dict]
-        } else if let string = value as? String {
-            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let data = trimmed.data(using: .utf8),
-               let parsed = try? JSONSerialization.jsonObject(with: data) as? [Any] {
-                items = parsed
-            } else if !trimmed.isEmpty {
-                items = [trimmed]
-            }
-        }
+        guard let items = value as? [Any] else { return [] }
         return items.compactMap { item -> [String: String]? in
-            if let string = item as? String {
-                let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return nil }
-                return ["content": trimmed, "status": "pending"]
+            guard let dict = item as? [String: Any],
+                  let content = dict["content"] as? String,
+                  let status = dict["status"] as? String,
+                  ["pending", "in_progress", "completed", "cancelled"].contains(status) else {
+                return nil
             }
-            guard let dict = item as? [String: Any] else { return nil }
-            let content = (dict["content"] as? String)
-                ?? (dict["task"] as? String)
-                ?? (dict["title"] as? String)
-                ?? ""
-            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            let rawStatus = ((dict["status"] as? String) ?? "pending")
-                .lowercased()
-                .replacingOccurrences(of: " ", with: "_")
-            let status: String
-            switch rawStatus {
-            case "completed", "done": status = "completed"
-            case "in_progress", "active", "doing": status = "in_progress"
-            case "cancelled", "canceled": status = "cancelled"
-            default: status = "pending"
-            }
-            return ["content": trimmed, "status": status]
+            return ["content": content, "status": status]
         }
-    }
-
-    // MARK: current_datetime
-
-    private static func currentDateTimeSpec() -> AgentToolSpec {
-        AgentToolSpec(
-            name: "current_datetime",
-            displayName: "Clock",
-            iconName: "clock",
-            description: "Get the current local date, time, weekday and time zone on the user's device. Use this whenever an answer depends on today's date or the current time.",
-            parametersJSON: """
-            {
-              "type": "object",
-              "properties": {}
-            }
-            """,
-            describe: { _ in "Checking the local clock" },
-            run: { _, _ in
-                let now = Date()
-                let timeZone = TimeZone.current
-                let locale = Locale(identifier: "en_US_POSIX")
-
-                let longFormatter = DateFormatter()
-                longFormatter.locale = locale
-                longFormatter.timeZone = timeZone
-                longFormatter.dateFormat = "EEEE, MMMM d, yyyy 'at' h:mm:ss a (zzzz)"
-
-                let isoFormatter = ISO8601DateFormatter()
-                isoFormatter.timeZone = timeZone
-                isoFormatter.formatOptions = [.withInternetDateTime, .withColonSeparatorInTimeZone]
-
-                let localTime = longFormatter.string(from: now)
-                let isoTime = isoFormatter.string(from: now)
-                let zone = "\(timeZone.identifier) (UTC\(timeZone.secondsFromGMT() >= 0 ? "+" : "-")\(abs(timeZone.secondsFromGMT()) / 3600)h)"
-                let payload: [String: String] = [
-                    "local_time": localTime,
-                    "iso8601": isoTime,
-                    "time_zone": zone,
-                    "unix_timestamp": "\(Int(now.timeIntervalSince1970))"
-                ]
-                let preview = """
-                Local date and time: \(localTime)
-                ISO 8601: \(isoTime)
-                Time zone: \(zone)
-                Unix timestamp: \(Int(now.timeIntervalSince1970))
-                """
-                return AgentToolResult(
-                    payload: .object(payload),
-                    resultSummary: now.formatted(date: .abbreviated, time: .shortened),
-                    resultPreview: preview,
-                    sources: [],
-                    isError: false
-                )
-            }
-        )
     }
 }

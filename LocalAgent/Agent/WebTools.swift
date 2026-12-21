@@ -13,6 +13,14 @@ struct SearchResult: Codable, Hashable, Sendable {
     let title: String
     let url: String
     let snippet: String
+    let published: String?
+
+    init(title: String, url: String, snippet: String, published: String? = nil) {
+        self.title = title
+        self.url = url
+        self.snippet = snippet
+        self.published = published
+    }
 
     var sourceReference: SourceReference? {
         guard let parsed = URLSafety.normalizedPublicURL(from: url) else { return nil }
@@ -23,6 +31,7 @@ struct SearchResult: Codable, Hashable, Sendable {
 enum WebSearchError: LocalizedError {
     case emptyQuery
     case missingKey(String)
+    case httpStatus(provider: String, status: Int)
     case requestFailed(String)
     case noResults(String)
 
@@ -32,6 +41,8 @@ enum WebSearchError: LocalizedError {
             return "The search query was empty."
         case .missingKey(let provider):
             return "\(provider) needs an API key. Add one in Settings → Agent, or switch to DuckDuckGo."
+        case .httpStatus(_, let status):
+            return "Web search request failed (HTTP \(status))"
         case .requestFailed(let message):
             return message
         case .noResults(let provider):
@@ -91,7 +102,7 @@ enum DuckDuckGoParser {
                   let url = normalizedResultURL(href) else { continue }
             guard !seen.contains(url) else { continue }
             seen.insert(url)
-            results.append(SearchResult(title: title, url: url, snippet: snippet.truncated(to: 320)))
+            results.append(SearchResult(title: title, url: url, snippet: snippet))
         }
         return results
     }
@@ -151,12 +162,28 @@ struct WebSearchService {
     // MARK: DuckDuckGo (keyless)
 
     private func searchDuckDuckGo(query: String, limit: Int) async throws -> [SearchResult] {
-        if let results = try? await fetchDuckDuckGoHTML(query: query, limit: limit), !results.isEmpty {
-            return results
+        var lastError: Error?
+        do {
+            let results = try await fetchDuckDuckGoHTML(query: query, limit: limit)
+            if !results.isEmpty { return results }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
+        } catch {
+            lastError = error
         }
-        if let results = try? await fetchDuckDuckGoLite(query: query, limit: limit), !results.isEmpty {
-            return results
+        do {
+            let results = try await fetchDuckDuckGoLite(query: query, limit: limit)
+            if !results.isEmpty { return results }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
+        } catch {
+            if lastError == nil { lastError = error }
         }
+        if let lastError { throw lastError }
         throw WebSearchError.noResults("DuckDuckGo")
     }
 
@@ -185,12 +212,14 @@ struct WebSearchService {
     private static func fetchHTML(url: URL) async throws -> String {
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
         request.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw WebSearchError.requestFailed("DuckDuckGo returned HTTP \(http.statusCode).")
+            throw WebSearchError.httpStatus(provider: "DuckDuckGo", status: http.statusCode)
         }
         return PageFetcher.decodeText(data)
     }
@@ -205,6 +234,7 @@ struct WebSearchService {
             let title: String?
             let url: String?
             let description: String?
+            let page_age: String?
         }
         let web: Web?
     }
@@ -220,19 +250,15 @@ struct WebSearchService {
         guard let url = components?.url else { throw WebSearchError.requestFailed("Could not build the Brave Search URL.") }
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
         request.setValue(key, forHTTPHeaderField: "X-Subscription-Token")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw WebSearchError.requestFailed("Brave Search did not return an HTTP response.") }
         guard (200...299).contains(http.statusCode) else {
-            if http.statusCode == 401 || http.statusCode == 403 {
-                throw WebSearchError.requestFailed("Brave Search rejected the API key (HTTP \(http.statusCode)). Check it in Settings → Agent.")
-            }
-            if http.statusCode == 429 {
-                throw WebSearchError.requestFailed("Brave Search rate limit reached (HTTP 429). Wait a moment and try again.")
-            }
-            throw WebSearchError.requestFailed("Brave Search failed with HTTP \(http.statusCode).")
+            throw WebSearchError.httpStatus(provider: "Brave Search", status: http.statusCode)
         }
         guard let decoded = try? JSONDecoder().decode(BraveResponse.self, from: data) else {
             throw WebSearchError.requestFailed("Brave Search returned an unexpected response.")
@@ -246,7 +272,12 @@ struct WebSearchService {
             seen.insert(normalized)
             let title = HTMLText.stripTags(item.title ?? "").replacingOccurrences(of: "\n", with: " ").trimmed
             let snippet = HTMLText.stripTags(item.description ?? "").replacingOccurrences(of: "\n", with: " ").trimmed
-            results.append(SearchResult(title: title.isEmpty ? normalized : title, url: normalized, snippet: snippet.truncated(to: 320)))
+            results.append(SearchResult(
+                title: title.isEmpty ? normalized : title,
+                url: normalized,
+                snippet: snippet,
+                published: item.page_age
+            ))
         }
         guard !results.isEmpty else { throw WebSearchError.noResults("Brave Search") }
         return results
@@ -259,6 +290,7 @@ struct WebSearchService {
             let title: String?
             let url: String?
             let content: String?
+            let published_date: String?
         }
         let results: [Item]?
     }
@@ -270,6 +302,8 @@ struct WebSearchService {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 30
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
@@ -285,13 +319,7 @@ struct WebSearchService {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw WebSearchError.requestFailed("Tavily did not return an HTTP response.") }
         guard (200...299).contains(http.statusCode) else {
-            if http.statusCode == 401 || http.statusCode == 403 {
-                throw WebSearchError.requestFailed("Tavily rejected the API key (HTTP \(http.statusCode)). Check it in Settings → Agent.")
-            }
-            if http.statusCode == 429 {
-                throw WebSearchError.requestFailed("Tavily rate limit reached (HTTP 429). Wait a moment and try again.")
-            }
-            throw WebSearchError.requestFailed("Tavily failed with HTTP \(http.statusCode).")
+            throw WebSearchError.httpStatus(provider: "Tavily", status: http.statusCode)
         }
         guard let decoded = try? JSONDecoder().decode(TavilyResponse.self, from: data) else {
             throw WebSearchError.requestFailed("Tavily returned an unexpected response.")
@@ -305,7 +333,12 @@ struct WebSearchService {
             seen.insert(normalized)
             let title = HTMLText.stripTags(item.title ?? "").replacingOccurrences(of: "\n", with: " ").trimmed
             let snippet = HTMLText.stripTags(item.content ?? "").replacingOccurrences(of: "\n", with: " ").trimmed
-            results.append(SearchResult(title: title.isEmpty ? normalized : title, url: normalized, snippet: snippet.truncated(to: 320)))
+            results.append(SearchResult(
+                title: title.isEmpty ? normalized : title,
+                url: normalized,
+                snippet: snippet,
+                published: item.published_date
+            ))
         }
         guard !results.isEmpty else { throw WebSearchError.noResults("Tavily") }
         return results
@@ -560,120 +593,134 @@ enum PageFetchFormat: String, Equatable, Sendable {
 
 enum PageFetchError: LocalizedError {
     case invalidURL
+    case credentials
     case blockedURL
     case unresolvedHost
-    case unsafeRedirect
     case tooManyRedirects
     case emptyResponse
     case tooLarge
     case timeout
-    case httpStatus(Int)
+    case requestFailed(String)
+    case unsupportedImage(String)
     case unsupportedContentType(String)
+    case httpStatus(Int)
 
     var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "That is not a valid http(s) URL."
+            return "URL must use http:// or https://"
+        case .credentials:
+            return "URL must not include credentials"
         case .blockedURL:
             return "LocalAgent only fetches public web pages. Localhost, private-network and link-local addresses are blocked."
         case .unresolvedHost:
             return "Could not resolve that website's address."
-        case .unsafeRedirect:
-            return "The page redirected to a blocked or non-web address."
         case .tooManyRedirects:
-            return "Too many redirects."
+            return "Too many redirects (more than \(PageFetcher.maxRedirects))"
         case .emptyResponse:
             return "The page returned an empty response."
         case .tooLarge:
-            return "The page is too large to read (over 5 MB)."
+            return "Response too large (exceeds \(PageFetcher.maximumBytes) byte limit)"
         case .timeout:
-            return "Request timed out."
+            return "Request timed out"
+        case .requestFailed(let message):
+            return message
+        case .unsupportedImage(let mime):
+            return "Unsupported fetched image content type: \(mime)"
+        case .unsupportedContentType(let mime):
+            return "Unsupported fetched file content type: \(mime)"
         case .httpStatus(let code):
-            return "The page returned HTTP \(code)."
-        case .unsupportedContentType(let type):
-            return "This content type is not readable as text (\(type)). LocalAgent can read web pages, plain text and JSON."
+            return "StatusCode: non 2xx status code (\(code))"
         }
     }
 }
 
+private enum OpenCodeFetchError: Error {
+    case cloudflareChallenge
+}
+
+struct FetchHTTPResult: @unchecked Sendable {
+    let data: Data
+    let response: HTTPURLResponse
+}
+
+/// Streams a response into memory up to the opencode 5 MiB response limit
+/// without following redirects; opencode follows and validates them itself.
 final class SafeRedirectDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
-    private let maxRedirects: Int
     private let maximumBytes: Int
-    private let resolveHost: @Sendable (String) async -> [String]
-    private var rejected = false
-    private var exceeded = false
-    private var tooLarge = false
-    private var redirects = 0
+    private let responseValidator: ((HTTPURLResponse) -> Error?)?
     private var buffer = Data()
     private var httpResponse: HTTPURLResponse?
-    private var completion: ((Result<(Data, HTTPURLResponse), Error>) -> Void)?
+    private var completion: ((Result<FetchHTTPResult, Error>) -> Void)?
     private var session: URLSession?
     private var task: URLSessionDataTask?
+    private var timeoutTask: Task<Void, Never>?
     private var finished = false
+    private var tooLarge = false
+    private var pendingError: Error?
+    private var ignoreBody = false
 
     init(
-        maxRedirects: Int = 10,
         maximumBytes: Int = PageFetcher.maximumBytes,
-        resolveHost: @escaping @Sendable (String) async -> [String] = { host in
-            await NetworkHostResolver.addresses(for: host)
-        }
+        responseValidator: ((HTTPURLResponse) -> Error?)? = nil
     ) {
-        self.maxRedirects = maxRedirects
         self.maximumBytes = maximumBytes
-        self.resolveHost = resolveHost
-    }
-
-    var didRejectRedirect: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return rejected
-    }
-
-    var didExceedMaxRedirects: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return exceeded
+        self.responseValidator = responseValidator
     }
 
     func perform(
         request: URLRequest,
-        configuration: URLSessionConfiguration
-    ) async throws -> (Data, HTTPURLResponse) {
+        configuration: URLSessionConfiguration,
+        timeout: TimeInterval
+    ) async throws -> FetchHTTPResult {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                if Task.isCancelled {
+                lock.lock()
+                if finished || Task.isCancelled {
+                    finished = true
+                    lock.unlock()
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                lock.lock()
-                completion = { result in continuation.resume(with: result) }
+                completion = { result in
+                    switch result {
+                    case .success(let value):
+                        continuation.resume(returning: value)
+                    case .failure(let error):
+                        continuation.resume(throwing: error)
+                    }
+                }
                 let newSession = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
                 session = newSession
                 let newTask = newSession.dataTask(with: request)
                 task = newTask
+                let nanoseconds = UInt64(min(max(timeout, 0) * 1_000_000_000, Double(UInt64.max)))
+                timeoutTask = Task { [weak self] in
+                    do {
+                        try await Task.sleep(nanoseconds: nanoseconds)
+                    } catch {
+                        return
+                    }
+                    self?.timeoutCurrentRequest()
+                }
                 lock.unlock()
                 newTask.resume()
             }
         } onCancel: {
-            self.cancelCurrentTask()
+            self.cancelCurrentRequest()
         }
     }
 
-    private func cancelCurrentTask() {
-        lock.lock()
-        let currentTask = task
-        lock.unlock()
-        currentTask?.cancel()
+    private func timeoutCurrentRequest() {
+        fail(PageFetchError.timeout)
     }
 
-    private func markRejected() {
-        lock.lock()
-        rejected = true
-        lock.unlock()
+    private func cancelCurrentRequest() {
+        fail(CancellationError())
     }
 
-    private func finish(_ result: Result<(Data, HTTPURLResponse), Error>) {
+    private func finish(_ result: Result<FetchHTTPResult, Error>) {
         lock.lock()
         guard !finished else {
             lock.unlock()
@@ -682,20 +729,27 @@ final class SafeRedirectDelegate: NSObject, URLSessionDataDelegate, @unchecked S
         finished = true
         let callback = completion
         let activeSession = session
+        let activeTimeout = timeoutTask
         completion = nil
         session = nil
         task = nil
+        timeoutTask = nil
         lock.unlock()
+        activeTimeout?.cancel()
         activeSession?.finishTasksAndInvalidate()
         callback?(result)
     }
 
     private func fail(_ error: Error) {
         lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
         let currentTask = task
         lock.unlock()
-        currentTask?.cancel()
         finish(.failure(error))
+        currentTask?.cancel()
     }
 
     func urlSession(
@@ -705,28 +759,43 @@ final class SafeRedirectDelegate: NSObject, URLSessionDataDelegate, @unchecked S
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         guard let http = response as? HTTPURLResponse else {
-            completionHandler(.cancel)
-            fail(PageFetchError.emptyResponse)
-            return
-        }
-        guard (200...299).contains(http.statusCode) else {
-            completionHandler(.cancel)
-            fail(PageFetchError.httpStatus(http.statusCode))
-            return
-        }
-        if http.expectedContentLength > Int64(maximumBytes) {
-            completionHandler(.cancel)
-            fail(PageFetchError.tooLarge)
+            failBeforeResponse(PageFetchError.emptyResponse, completionHandler: completionHandler)
             return
         }
         lock.lock()
         httpResponse = http
+        ignoreBody = !(200...299).contains(http.statusCode)
         lock.unlock()
+        if (200...299).contains(http.statusCode) {
+            if let error = responseValidator?(http) {
+                failBeforeResponse(error, completionHandler: completionHandler)
+                return
+            }
+            if http.expectedContentLength > Int64(maximumBytes) {
+                failBeforeResponse(PageFetchError.tooLarge, completionHandler: completionHandler)
+                return
+            }
+        }
         completionHandler(.allow)
+    }
+
+    private func failBeforeResponse(
+        _ error: Error,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        pendingError = error
+        lock.unlock()
+        completionHandler(.cancel)
+        fail(error)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
+        if ignoreBody {
+            lock.unlock()
+            return
+        }
         if buffer.count + data.count > maximumBytes {
             tooLarge = true
             lock.unlock()
@@ -739,10 +808,13 @@ final class SafeRedirectDelegate: NSObject, URLSessionDataDelegate, @unchecked S
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
-            if let urlError = error as? URLError, urlError.code == .cancelled {
-                lock.lock()
-                let hitLimit = tooLarge
-                lock.unlock()
+            lock.lock()
+            let early = pendingError
+            let hitLimit = tooLarge
+            lock.unlock()
+            if let early {
+                finish(.failure(early))
+            } else if let urlError = error as? URLError, urlError.code == .cancelled {
                 finish(.failure(hitLimit ? PageFetchError.tooLarge : CancellationError()))
             } else {
                 finish(.failure(error))
@@ -757,7 +829,7 @@ final class SafeRedirectDelegate: NSObject, URLSessionDataDelegate, @unchecked S
             finish(.failure(PageFetchError.emptyResponse))
             return
         }
-        finish(.success((data, response)))
+        finish(.success(FetchHTTPResult(data: data, response: response)))
     }
 
     func urlSession(
@@ -767,121 +839,187 @@ final class SafeRedirectDelegate: NSObject, URLSessionDataDelegate, @unchecked S
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        lock.lock()
-        redirects += 1
-        let exceededNow = redirects > maxRedirects
-        if exceededNow { exceeded = true }
-        lock.unlock()
-        if exceededNow {
-            completionHandler(nil)
-            finish(.failure(PageFetchError.tooManyRedirects))
-            return
-        }
-        guard let target = request.url,
-              let normalized = URLSafety.normalizedPublicURL(from: target.absoluteString) else {
-            markRejected()
-            completionHandler(nil)
-            finish(.failure(PageFetchError.unsafeRedirect))
-            return
-        }
-        var safeRequest = request
-        safeRequest.url = normalized
-        let host = normalized.host ?? ""
-        if URLSafety.isIPLiteral(host) {
-            completionHandler(safeRequest)
-            return
-        }
-        let resolver = resolveHost
-        Task { [weak self] in
-            let addresses = await resolver(host)
-            let allowed = !addresses.isEmpty && !addresses.contains(where: { URLSafety.isBlockedHost($0) })
-            if allowed {
-                completionHandler(safeRequest)
-                return
-            }
-            self?.markRejected()
-            completionHandler(nil)
-            self?.finish(.failure(PageFetchError.unsafeRedirect))
-        }
+        completionHandler(nil)
     }
 }
 
 enum PageFetcher {
-    static let maximumBytes = 5_000_000
+    static let maximumBytes = OpenCodeHTML.maxMarkdownBytes
+    static let defaultTimeoutSeconds: TimeInterval = 30
+    static let maxTimeoutSeconds: TimeInterval = 120
+    static let maxRedirects = 10
+
+    static let openCodeUserAgent =
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; OpenCode-User/1.0; +https://opencode.ai"
+
+    private static let redirectStatuses: Set<Int> = [301, 302, 303, 307, 308]
 
     static func fetch(
         urlString: String,
-        maxChars: Int = 8000,
-        format: PageFetchFormat = .text,
-        timeoutSeconds: TimeInterval = 30,
-        focusQuery: String = "",
+        format: PageFetchFormat = .markdown,
+        timeoutSeconds: TimeInterval = PageFetcher.defaultTimeoutSeconds,
         session: URLSession = .shared,
         resolveHost: (@Sendable (String) async -> [String])? = nil
     ) async throws -> FetchedPage {
-        guard let url = URLSafety.normalizedPublicURL(from: urlString) else {
-            if urlString.contains("://") {
-                throw PageFetchError.blockedURL
-            }
+        let withoutFragment = urlString.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? urlString
+        let stripped = withoutFragment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: stripped),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
             throw PageFetchError.invalidURL
+        }
+        guard url.user == nil, url.password == nil else {
+            throw PageFetchError.credentials
         }
         let resolver: @Sendable (String) async -> [String] = resolveHost ?? { host in
             await NetworkHostResolver.addresses(for: host)
         }
-        if let host = url.host, !URLSafety.isIPLiteral(host) {
-            let addresses = await resolver(host)
-            if Task.isCancelled {
+        guard timeoutSeconds.isFinite, timeoutSeconds > 0 else {
+            throw PageFetchError.timeout
+        }
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+
+        func execute(current: URL, userAgent: String, redirects: Int) async throws -> (Data, HTTPURLResponse, URL) {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { throw PageFetchError.timeout }
+            try await validateHost(current, resolver: resolver)
+            var request = URLRequest(url: current)
+            request.timeoutInterval = max(0.05, remaining)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.httpShouldHandleCookies = false
+            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue(acceptHeader(for: format), forHTTPHeaderField: "Accept")
+            request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+
+            let delegate = SafeRedirectDelegate(responseValidator: { response in
+                let contentType = header("content-type", response: response) ?? ""
+                let mime = essence(contentType)
+                if isImageAttachment(mime) {
+                    return PageFetchError.unsupportedImage(mime)
+                }
+                if !isTextual(mime) {
+                    return PageFetchError.unsupportedContentType(mime)
+                }
+                return nil
+            })
+            let fetched: FetchHTTPResult
+            do {
+                fetched = try await delegate.perform(
+                    request: request,
+                    configuration: session.configuration,
+                    timeout: remaining
+                )
+            } catch let error as PageFetchError {
+                throw error
+            } catch is CancellationError {
                 throw CancellationError()
+            } catch let error as URLError where error.code == .timedOut {
+                throw PageFetchError.timeout
+            } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+                throw CancellationError()
+            } catch {
+                throw PageFetchError.requestFailed(error.localizedDescription)
             }
-            if addresses.isEmpty {
-                throw PageFetchError.unresolvedHost
+
+            let data = fetched.data
+            let response = fetched.response
+            let status = response.statusCode
+            if redirectStatuses.contains(status), let location = header("location", response: response) {
+                guard redirects < maxRedirects else {
+                    throw PageFetchError.tooManyRedirects
+                }
+                guard let target = URL(string: location, relativeTo: current)?.absoluteURL else {
+                    throw PageFetchError.invalidURL
+                }
+                guard let targetScheme = target.scheme?.lowercased(),
+                      targetScheme == "http" || targetScheme == "https" else {
+                    throw PageFetchError.invalidURL
+                }
+                guard target.user == nil, target.password == nil else {
+                    throw PageFetchError.credentials
+                }
+                var components = URLComponents(url: target, resolvingAgainstBaseURL: false)
+                components?.fragment = nil
+                let next = components?.url ?? target
+                return try await execute(current: next, userAgent: userAgent, redirects: redirects + 1)
             }
+            if status == 403, header("cf-mitigated", response: response) == "challenge" {
+                throw OpenCodeFetchError.cloudflareChallenge
+            }
+            guard (200...299).contains(status) else {
+                throw PageFetchError.requestFailed(
+                    "StatusCode: non 2xx status code (\(status) GET \(current.absoluteString))"
+                )
+            }
+            return (data, response, current)
+        }
+
+        let result: (Data, HTTPURLResponse, URL)
+        do {
+            result = try await execute(current: url, userAgent: openCodeUserAgent, redirects: 0)
+        } catch OpenCodeFetchError.cloudflareChallenge {
+            result = try await execute(current: url, userAgent: "opencode", redirects: 0)
+        }
+
+        let (data, response, finalURL) = result
+        let contentTypeHeader = header("content-type", response: response) ?? ""
+        let rawText = String(decoding: data, as: UTF8.self)
+        let output: String
+        if contentTypeHeader.contains("text/html") {
+            switch format {
+            case .markdown:
+                output = OpenCodeHTML.convertHTMLToMarkdown(rawText)
+            case .text:
+                output = OpenCodeHTML.extractTextFromHTML(rawText)
+            case .html:
+                output = rawText
+            }
+        } else {
+            output = rawText
+        }
+        return FetchedPage(
+            title: finalURL.host ?? "Web page",
+            url: finalURL,
+            text: output,
+            contentType: contentTypeHeader,
+            truncated: false,
+            publishedDate: nil
+        )
+    }
+
+    private static func validateHost(
+        _ url: URL,
+        resolver: @Sendable (String) async -> [String]
+    ) async throws {
+        guard let host = url.host, !host.isEmpty else {
+            throw PageFetchError.invalidURL
+        }
+        if URLSafety.isBlockedHost(host) {
+            throw PageFetchError.blockedURL
+        }
+        if !URLSafety.isIPLiteral(host) {
+            let addresses = await resolver(host)
+            if Task.isCancelled { throw CancellationError() }
+            if addresses.isEmpty { throw PageFetchError.unresolvedHost }
             if addresses.contains(where: { URLSafety.isBlockedHost($0) }) {
                 throw PageFetchError.blockedURL
             }
         }
-        let limit = min(max(maxChars, 1000), 20_000)
-        var request = URLRequest(url: url)
-        request.timeoutInterval = min(max(timeoutSeconds, 1), 120)
-        request.setValue(WebSearchService.mobileUserAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(acceptHeader(for: format), forHTTPHeaderField: "Accept")
-        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+    }
 
-        let delegate = SafeRedirectDelegate(resolveHost: resolver)
-        do {
-            let (data, http) = try await delegate.perform(
-                request: request,
-                configuration: session.configuration
-            )
-            guard let finalString = http.url?.absoluteString,
-                  let finalURL = URLSafety.normalizedPublicURL(from: finalString) else {
-                throw PageFetchError.unsafeRedirect
-            }
-            let effectiveFocus = effectiveFocusQuery(base: focusQuery, url: finalURL)
-            return try process(
-                data: data,
-                http: http,
-                finalURL: finalURL,
-                rawText: decodeText(data),
-                limit: limit,
-                format: format,
-                focusQuery: effectiveFocus
-            )
-        } catch let error as PageFetchError {
-            throw error
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            if delegate.didExceedMaxRedirects {
-                throw PageFetchError.tooManyRedirects
-            }
-            if delegate.didRejectRedirect {
-                throw PageFetchError.unsafeRedirect
-            }
-            if let urlError = error as? URLError, urlError.code == .timedOut {
-                throw PageFetchError.timeout
-            }
-            throw error
+    private static func header(_ name: String, response: HTTPURLResponse) -> String? {
+        if let value = response.value(forHTTPHeaderField: name) {
+            return value
         }
+        let lower = name.lowercased()
+        for (key, value) in response.allHeaderFields {
+            if let key = key as? String, key.lowercased() == lower {
+                return "\(value)"
+            }
+        }
+        return nil
     }
 
     private static func acceptHeader(for format: PageFetchFormat) -> String {
@@ -895,131 +1033,28 @@ enum PageFetcher {
         }
     }
 
-    private static func effectiveFocusQuery(base: String, url: URL) -> String {
-        var parts: [String] = []
-        let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { parts.append(trimmed) }
-        if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
-            for item in items where ["modellist", "models", "model"].contains(item.name.lowercased()) {
-                if let value = item.value, !value.isEmpty {
-                    parts.append(
-                        value
-                            .replacingOccurrences(of: ",", with: " ")
-                            .replacingOccurrences(of: "-", with: " ")
-                    )
-                }
-            }
-        }
-        return parts.joined(separator: " ")
+    private static func essence(_ mime: String) -> String {
+        String(mime.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
     }
 
-    private static func process(
-        data: Data,
-        http: HTTPURLResponse,
-        finalURL: URL,
-        rawText: String,
-        limit: Int,
-        format: PageFetchFormat,
-        focusQuery: String
-    ) throws -> FetchedPage {
-        guard (200...299).contains(http.statusCode) else {
-            throw PageFetchError.httpStatus(http.statusCode)
-        }
-        guard !data.isEmpty else { throw PageFetchError.emptyResponse }
-        guard data.count <= maximumBytes else { throw PageFetchError.tooLarge }
+    private static func isImageAttachment(_ mime: String) -> Bool {
+        mime.hasPrefix("image/") && mime != "image/svg+xml" && mime != "image/vnd.fastbidsheet"
+    }
 
-        let contentTypeHeader = http.value(forHTTPHeaderField: "Content-Type") ?? ""
-        let headerType = String(contentTypeHeader.split(separator: ";").first ?? "").trimmingCharacters(in: .whitespaces).lowercased()
-        let mime = (http.mimeType ?? headerType).lowercased()
-        let looksLikeHTML = mime.contains("html") || rawText.prefix(600).lowercased().contains("<html") || rawText.prefix(600).lowercased().contains("<!doctype html")
-
-        if looksLikeHTML || mime.isEmpty {
-            let fallbackTitle = finalURL.host ?? "Web page"
-            let extractedTitle = HTMLText.extractTitle(from: rawText)?.trimmed ?? ""
-            let title = extractedTitle.isEmpty ? fallbackTitle : extractedTitle
-            let publishedDate = HTMLText.extractPublishedDate(from: rawText)
-            switch format {
-            case .html:
-                let text = HTMLText.truncateForAgent(rawText, maxLength: limit)
-                return FetchedPage(
-                    title: title,
-                    url: finalURL,
-                    text: text,
-                    contentType: "text/html",
-                    truncated: rawText.count > limit,
-                    publishedDate: publishedDate
-                )
-            case .markdown:
-                let extracted = HTMLText.extractMarkdown(
-                    from: rawText,
-                    maxLength: limit,
-                    focusQuery: focusQuery
-                )
-                return FetchedPage(
-                    title: title,
-                    url: finalURL,
-                    text: extracted.text,
-                    contentType: "text/html",
-                    truncated: extracted.text.contains("[Content truncated at")
-                        || extracted.text.contains("[Content trimmed to"),
-                    publishedDate: publishedDate
-                )
-            case .text:
-                let extracted = HTMLText.extractReadableText(
-                    from: rawText,
-                    maxLength: limit,
-                    focusQuery: focusQuery
-                )
-                return FetchedPage(
-                    title: title,
-                    url: finalURL,
-                    text: extracted.text,
-                    contentType: "text/html",
-                    truncated: extracted.text.contains("[Content truncated at")
-                        || extracted.text.contains("[Content trimmed to"),
-                    publishedDate: publishedDate
-                )
-            }
-        }
-
-        if mime.contains("json") || mime.contains("+json") {
-            var pretty = rawText
-            if let object = try? JSONSerialization.jsonObject(with: data),
-               let formatted = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
-               let string = String(data: formatted, encoding: .utf8) {
-                pretty = string
-            }
-            let text = HTMLText.truncateForAgent(pretty, maxLength: limit)
-            let title = "JSON document from \(finalURL.host ?? "web")"
-            return FetchedPage(
-                title: title,
-                url: finalURL,
-                text: text,
-                contentType: "application/json",
-                truncated: pretty.count > limit
-            )
-        }
-
-        if mime.hasPrefix("text/") || mime.contains("xml") || mime.contains("markdown") || mime.isEmpty {
-            let normalized = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-            let text = HTMLText.truncateForAgent(normalized, maxLength: limit)
-            let title = finalURL.host ?? "Text document"
-            return FetchedPage(
-                title: title,
-                url: finalURL,
-                text: text,
-                contentType: mime.isEmpty ? "text/plain" : mime,
-                truncated: normalized.count > limit
-            )
-        }
-
-        throw PageFetchError.unsupportedContentType(mime.isEmpty ? "unknown" : mime)
+    private static func isTextual(_ mime: String) -> Bool {
+        if mime.isEmpty { return true }
+        return mime.hasPrefix("text/")
+            || mime == "application/json"
+            || mime.hasSuffix("+json")
+            || mime == "application/xml"
+            || mime.hasSuffix("+xml")
+            || mime == "application/javascript"
+            || mime == "application/x-javascript"
     }
 
     static func decodeText(_ data: Data) -> String {
-        if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
-        if let latin1 = String(data: data, encoding: .isoLatin1) { return latin1 }
-        if let windows = String(data: data, encoding: .windowsCP1252) { return windows }
-        return String(decoding: data, as: UTF8.self)
+        String(decoding: data, as: UTF8.self)
     }
 }

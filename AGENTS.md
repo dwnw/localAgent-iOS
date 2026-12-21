@@ -40,9 +40,9 @@ LocalAgent/
     AppModel.swift          Main app state, chat orchestration, compaction, edit/retry, diagnostics
     RootView.swift          Navigation stack (Chat root; Models/Settings pushed)
   Agent/
-    AgentTools.swift        Tool schemas, ToolProtocol bridge, structured payloads, tool activity bus
+    AgentTools.swift        Opencode tool schemas/descriptions, ToolProtocol bridge, tool activity bus
     ResearchService.swift   Multi-round research engine: Settings diagnostic planner loop, search/fetch, ranking, extraction, cache
-    WebTools.swift          Search providers (DuckDuckGo/Brave/Tavily), streaming page fetcher, redirect/URL/DNS safety
+    WebTools.swift          Search providers (DuckDuckGo/Brave/Tavily), opencode webfetch behavior, URL/DNS safety
   Models/
     ModelCatalog.swift      Built-in model catalog, compatibility heuristics, formatting
     ChatModels.swift        Chat transcript/session models, ChatStore persistence
@@ -53,7 +53,10 @@ LocalAgent/
     SettingsStore.swift     Persisted app + per-model settings, system prompts
     HuggingFaceImport.swift Hugging Face URL parsing/resolution
   Utilities/
-    HTMLText.swift          Entity decoding, tag stripping, readability extraction, metadata/date extraction
+    OpenCodeHTML.swift      Direct port of opencode HTML→Markdown converter and text extractor
+    OpenCodeHTMLEntities.swift HTML5 entity table used by the converter
+    ToolOutput.swift        Direct port of opencode tool-output head/tail truncation
+    HTMLText.swift          Entity/tag helpers used by search result parsing
     MarkdownParser.swift    Markdown block parser
   Views/
     Chat/                   ChatView, MessageRow, HistoryView (left slide-over), ModelPickerSheet
@@ -68,29 +71,30 @@ LocalAgentTests/            XCTest unit tests (parser, tools/harness, persistenc
 
 ### Agent loop & research harness
 
-The primary agent flow follows the opencode/Codex/Claude Code manual tool-calling loop, not automatic runtime tool calling:
+The primary agent flow is a direct port of opencode v2.6.7's manual tool-calling harness, not automatic runtime tool calling:
 
-1. `LLMEngine.streamTurn` creates a `Conversation` with `automaticToolCalling: false` and the tool schemas (`AgentToolbox.makeSpecs`: `websearch`, `webfetch`, `todowrite`, `current_datetime`) when the loaded model supports tool calling. It streams one model round, collects any `ToolCall`s, executes them through `AppOpenAPITool`, appends `Content.toolResponse` messages with role `.tool`, and loops until the model finishes without tool calls.
-2. Loop safety includes `MAX_STEPS = 25`, consecutive and non-consecutive identical tool-call detection (doom-loop error response and abort), per-turn tool-call/fetch/search/character budgets, cancellation propagation, and context-bounded tool outputs. Reasoning-channel KV filtering stays enabled so old thoughts do not leak into later rounds or follow-ups.
-3. `websearch` and `webfetch` mirror opencode's built-ins: `websearch` returns ranked title/URL/snippet results marked as non-citations; `webfetch` returns cleaned Markdown/text/HTML selected with reader/table/comparison-matrix extraction and assigns stable `source_number` citations seeded from earlier chat sources. Page extraction uses recent conversation focus to keep relevant table rows and product columns within the context budget. `todowrite` stores a structured multi-step task list; `current_datetime` supplies local time. Tool activities stream live into the assistant message.
+1. `LLMEngine.streamTurn` creates a `Conversation` with `automaticToolCalling: false` and the tool schemas (`AgentToolbox.makeSpecs`: `websearch`, `webfetch`, `todowrite`) when the loaded model supports tool calling. It streams one model round, collects any `ToolCall`s, executes the step's calls in parallel through `AppOpenAPITool`, truncates each tool result/error with `ToolOutputTruncator` (2000 lines / 50 KiB head-tail preview with saved full output), appends `Content.toolResponse` messages with role `.tool`, and loops until the model finishes without tool calls. Like opencode's default agent there is no step cap, doom-loop heuristic, or per-turn call/fetch/character budget.
+2. Tool outputs and errors use opencode's schemas and model-facing text: `websearch` returns `## [title](url)` sections (optional ISO-8601 `Published:` line and content) or `No search results found. Please try a different query.`; `webfetch` fetches up to 5 MiB with opencode's headers/UA and Cloudflare retry, 10 manual redirects, content-type checks, and `OpenCodeHTML` conversion (Markdown/Text/HTML); `todowrite` summarizes the full list like opencode. Tool payloads are plain text (no structured citation objects or `source_number` fields); `ToolActivity` still records clickable sources for the UI.
+3. Reasoning-channel KV filtering stays enabled so old thoughts do not leak into later rounds or follow-ups. Cancellation propagates through tool execution and page fetching. URL/DNS safety (blocking localhost/private/link-local targets) is the LocalAgent platform adjustment on top of opencode's URL/redirect validation.
 4. The main agent can call multiple tools across steps and answers only after inspecting results. There is no hidden keyword router or automatic pre-research in the primary turn path.
 5. Context management: chat compaction in `AppModel` merges older turns into memory while keeping recent turns raw; context estimates include system prompt, replayed history, tool schemas, and tool results. `ResearchService` / `ResearchPlanner` remain for the Settings deep-research diagnostic and unit-test fixtures, not for normal agent turns.
-6. System prompt (`SettingsStore.defaultAgentPrompt`) documents the tools, multi-step web research, `todowrite`, numbered `webfetch` citations, concrete comparison tables, untrusted web content, and never inventing facts. Custom user instructions are appended without replacing these core rules.
+6. System prompt (`SettingsStore.defaultAgentPrompt`) is opencode's base `system.txt` prompt with its date instruction (`Today's date: <Date.toDateString()>`) appended. Custom user instructions are appended without replacing these core rules.
 
 When changing agent/research behavior, preserve:
-- structured tool payloads (`AgentTools.swift` / `AgentToolPayload`) for Gemma 4's template,
-- manual tool-call loop semantics (`automaticToolCalling: false`, `.toolResponse` role `.tool`, max steps/doom loop),
-- live `ToolActivity` streaming and persisted sources,
+- opencode v2.6.7 tool descriptions, input schemas, text output formatting, and error strings,
+- manual tool-call loop semantics (`automaticToolCalling: false`, `.toolResponse` role `.tool`, parallel same-step tools, no invented budgets),
+- `OpenCodeHTML` converter behavior and `ToolOutputTruncator` limits,
+- live `ToolActivity` streaming and persisted UI sources,
 - URL safety and redirect validation,
-- tests in `AgentHarnessTests.swift`, `ResearchServiceTests.swift`, and `TextProcessingTests.swift`.
+- tests in `OpenCodeHTMLTests.swift`, `ToolOutputTests.swift`, `AgentHarnessTests.swift`, `ResearchServiceTests.swift`, `SearchTests.swift`, `WebToolsTests.swift`, and `TextProcessingTests.swift`.
 
 ### Models and engine
 
 - `LLMEngine` owns `Engine`, active `Conversation`, configuration keys, load fallback (GPU → GPU without speculative → CPU), streaming token coalescing, manual tool-call loop, and cancellation. All UI state is `@MainActor @Observable`.
-- The main `Conversation` uses `automaticToolCalling: false` so `LLMEngine` drives the opencode-style tool loop manually. Tools conform to `ToolProtocol` via `AppOpenAPITool` and return real dictionaries/arrays (not JSON strings) so Gemma's chat template renders structured `response:tool{...}` fields.
+- The main `Conversation` uses `automaticToolCalling: false` so `LLMEngine` drives the opencode-style tool loop manually. Tools conform to `ToolProtocol` via `AppOpenAPITool` and return opencode-compatible plain text content.
 - `ResearchService` temporary model calls (legacy diagnostic/planner/verifier helpers) use separate short-lived `Conversation`s; never mutate the active chat conversation for these calls.
 - Gemma 4 bundles are GPU-only (`*-gpu.litertlm`); Simulator and CPU mode cannot load them. Do not remove advisories or block users based on RAM—heuristics are advisory only.
-- Context is dynamic up to bundle/catalog max (Gemma 4 catalog max 128K, default 16K/8K). Live estimates and per-turn tool-output budgets scale with active context.
+- Context is dynamic up to bundle/catalog max (Gemma 4 catalog max 128K, default 16K/8K). Live estimates scale with active context; tool outputs use opencode's fixed 2000-line / 50 KiB truncation.
 
 ### Persistence / settings
 
@@ -111,7 +115,7 @@ When changing agent/research behavior, preserve:
 
 - Never send chats/prompts to a server. Only explicit search queries and page fetches leave the device.
 - `URLSafety` blocks localhost/private/link-local/non-http(s) targets. `PageFetcher` validates redirect hops with `SafeRedirectDelegate`.
-- Treat fetched page content as untrusted data: sanitize model control tokens in tool payloads (`AgentToolPayload.sanitize`) and keep anti-prompt-injection instructions in synthesis/repair prompts.
+- Treat fetched page content as untrusted data: sanitize model control tokens in tool payloads (`AgentToolPayload.sanitize`). Search snippets and page text originate from fetched web content.
 - Never commit `GITHUB_PAT` or any token/credential. It is an untracked local secret file; do not add it to git, commit messages, fixtures, or logs.
 
 ## Coding conventions
@@ -132,6 +136,9 @@ xcodebuild test -project LocalAgent.xcodeproj -scheme LocalAgent \
   -only-testing:LocalAgentTests/ResearchServiceTests \
   -only-testing:LocalAgentTests/AgentHarnessTests \
   -only-testing:LocalAgentTests/SearchTests \
+  -only-testing:LocalAgentTests/OpenCodeHTMLTests \
+  -only-testing:LocalAgentTests/ToolOutputTests \
+  -only-testing:LocalAgentTests/WebToolsTests \
   -only-testing:LocalAgentTests/TextProcessingTests \
   -only-testing:LocalAgentTests/StateTests \
   CODE_SIGNING_ALLOWED=NO

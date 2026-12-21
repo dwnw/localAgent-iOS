@@ -67,6 +67,19 @@ enum LLMEngineError: LocalizedError {
     }
 }
 
+private struct ToolCallInput: @unchecked Sendable {
+    let index: Int
+    let name: String
+    let id: String
+    let arguments: [String: Any]
+}
+
+private struct ToolExecutionOutcome: @unchecked Sendable {
+    let index: Int
+    let content: Content
+    let tokens: Int
+}
+
 // MARK: - Engine controller
 
 /// Owns the LiteRT-LM `Engine` and the active `Conversation`. All UI-facing
@@ -105,10 +118,9 @@ final class LLMEngine {
     )
 
     init() {
-        // Keep old reasoning-channel content out of the KV cache between model
-        // rounds and turns. Otherwise a previous "tool budget full" thought
-        // leaks into the next round/follow-up and consumes context or derails
-        // the next answer even though the visible assistant message is clean.
+        // Keep reasoning-channel content out of the KV cache between model
+        // rounds and turns so earlier reasoning does not leak into the next
+        // round/follow-up even though the visible assistant message is clean.
         ExperimentalFlags.optIntoExperimentalAPIs()
         ExperimentalFlags.filterChannelContentFromKvCache = true
     }
@@ -460,16 +472,10 @@ final class LLMEngine {
         additionalMessages: [Message] = [],
         forceFresh: Bool = false
     ) async throws -> Conversation {
-        let runtimeConfig = settings.settings(for: loadedModel ?? ModelCatalog.builtIn[0])
         configBox.update(ToolRuntimeConfig(
             provider: settings.searchProvider,
             braveAPIKey: settings.braveAPIKey,
-            tavilyAPIKey: settings.tavilyAPIKey,
-            compactModel: loadedModel?.id == "gemma-4-e2b",
-            contextLimit: contextLimit > 0 ? contextLimit : runtimeConfig.contextTokens,
-            maxOutputTokens: runtimeConfig.maxOutputTokens,
-            thinkingBudget: runtimeConfig.thinkingBudget,
-            thinkingEnabled: runtimeConfig.thinkingEnabled
+            tavilyAPIKey: settings.tavilyAPIKey
         ))
         let toolsEnabled = Self.toolsEnabled(
             agentModeEnabled: settings.agentModeEnabled,
@@ -479,7 +485,7 @@ final class LLMEngine {
         let runtime = runtimeSettings(settings)
         let specs = toolsEnabled ? AgentToolbox.makeSpecs(configBox: configBox) : []
         activeToolSpecs = Dictionary(uniqueKeysWithValues: specs.map { ($0.name, $0) })
-        let signature = "\(toolsEnabled)|\(runtime.topK)|\(runtime.topP)|\(runtime.temperature)|\(runtime.thinkingEnabled)|\(runtime.thinkingBudget)|\(settings.customSystemPrompt.hashValue)"
+        let signature = "\(toolsEnabled)|\(runtime.topK)|\(runtime.topP)|\(runtime.temperature)|\(runtime.thinkingEnabled)|\(runtime.thinkingBudget)|\(settings.customSystemPrompt.hashValue)|\(SettingsStore.dateInstruction())"
         if additionalMessages.isEmpty,
            !forceFresh,
            !requiresFreshConversationReplay,
@@ -619,9 +625,9 @@ final class LLMEngine {
 
     // MARK: Streaming a turn
 
-    /// Runs the opencode-style agent loop: stream model output, execute any
-    /// requested tool calls, append their tool responses, and repeat until the
-    /// model finishes without tool calls (or hits the step/doom-loop limit).
+    /// Runs the opencode-style agent loop: stream model output, execute the
+    /// step's tool calls in parallel, append their tool responses, and repeat
+    /// until the model finishes without tool calls.
     func streamTurn(
         chat: ChatSession,
         prompt: String,
@@ -634,10 +640,7 @@ final class LLMEngine {
                     return
                 }
                 do {
-                    let turnFocusQuery = Self.focusQuery(for: chat, prompt: prompt)
-                    self.configBox.resetSourceNumbers(Self.seededSourceNumbers(from: chat))
                     var activeConversation = try await self.makeConversation(chat: chat, settings: settings)
-                    self.configBox.updateFocusQuery(turnFocusQuery)
                     self.toolBus.setHandler { activity in
                         continuation.yield(.tool(activity))
                     }
@@ -645,11 +648,7 @@ final class LLMEngine {
 
                     let specs = self.activeToolSpecs
                     let startedAt = Date()
-                    let runtime = self.runtimeSettings(settings)
                     let maxOutputTokensPerRound = self.effectiveMaxOutputTokens(settings: settings)
-                    let activeContextLimit = self.contextLimit > 0
-                        ? self.contextLimit
-                        : max(2048, runtime.contextTokens)
                     let toolDefinitions = specs.values
                         .sorted { $0.name < $1.name }
                         .map(\.definitionJSON)
@@ -665,12 +664,6 @@ final class LLMEngine {
                         toolDefinitions: toolDefinitions
                     )
                     let baseContextTokens = max(max(chat.contextTokens, 0), initialContextTokens)
-                    let toolResultCharacterBudget = Self.toolResultCharacterBudget(
-                        contextLimit: activeContextLimit,
-                        baseContextTokens: baseContextTokens,
-                        promptTokens: promptTokensEstimate,
-                        runtime: runtime
-                    )
                     var firstTokenAt: Date?
                     var pendingText = ""
                     var pendingThinking = ""
@@ -699,23 +692,11 @@ final class LLMEngine {
                     let modelPrompt = prompt
                     var nextMessage = Message(modelPrompt)
                     var turnHistory: [Message] = []
-                    let maxSteps = 25
-                    let maxToolCallsPerTurn = 16
-                    let maxWebSearchCalls = 8
-                    let maxWebFetchCalls = 6
                     var step = 0
                     var finishReason = "stop"
-                    var lastToolSignature: String?
-                    var consecutiveRepeats = 0
-                    var callCounts: [String: Int] = [:]
-                    var totalToolCalls = 0
-                    var toolCallsByName: [String: Int] = [:]
-                    var totalToolResultCharacters = 0
-                    var blockedToolCalls = 0
-                    var hitDoomLoop = false
                     var finalRoundCompletionTokens = 0
 
-                    while step < maxSteps {
+                    while true {
                         if Task.isCancelled { break }
                         continuation.yield(.phase(step == 0 ? "Prefilling…" : "Prefilling tool results…"))
                         smoothedTokensPerSecond = nil
@@ -773,13 +754,6 @@ final class LLMEngine {
                                     settings: settings,
                                     additionalMessages: turnHistory,
                                     forceFresh: true
-                                )
-                                // resetConversation clears the bus handler and
-                                // rebuilds ToolRuntimeConfig, so restore the
-                                // current turn's focus and remaining budget.
-                                self.configBox.updateFocusQuery(turnFocusQuery)
-                                self.configBox.updateRemainingToolCharacters(
-                                    max(0, toolResultCharacterBudget - totalToolResultCharacters)
                                 )
                                 self.toolBus.setHandler { activity in
                                     continuation.yield(.tool(activity))
@@ -903,118 +877,59 @@ final class LLMEngine {
                             turnHistory.append(assistantReplay)
                         }
 
-                        var responses: [Content] = []
-                        var hitToolBudget = false
-                        for call in stepToolCalls {
-                            if Task.isCancelled { throw CancellationError() }
-                            let signature = Self.toolCallSignature(call)
-                            let signatureCount = (callCounts[signature] ?? 0) + 1
-                            callCounts[signature] = signatureCount
-                            if signature == lastToolSignature {
-                                consecutiveRepeats += 1
-                            } else {
-                                lastToolSignature = signature
-                                consecutiveRepeats = 1
-                            }
-                            if consecutiveRepeats >= 3 || signatureCount >= 3 {
-                                let message = AgentToolPayload.sanitize(
-                                    "Doom loop detected: \(call.name) was already called with the same arguments. Do not repeat it; use different arguments or answer with the evidence you already have."
-                                )
-                                responses.append(.toolResponse(
-                                    name: call.name,
-                                    response: ["error": message],
-                                    id: call.id
-                                ))
-                                if consecutiveRepeats >= 4 || signatureCount >= 4 {
-                                    hitDoomLoop = true
-                                    break
+                        let toolBus = self.toolBus
+                        let inputs = stepToolCalls.enumerated().map { index, call in
+                            ToolCallInput(index: index, name: call.name, id: call.id, arguments: call.arguments)
+                        }
+                        let outcomes = try await withThrowingTaskGroup(of: ToolExecutionOutcome.self) { group in
+                            for input in inputs {
+                                group.addTask {
+                                    if Task.isCancelled { throw CancellationError() }
+                                    guard let spec = specs[input.name] else {
+                                        let raw = "No tool named \"\(input.name)\" is currently available. Please use a tool from the available tool list."
+                                        let message = ToolOutputTruncator.truncate(AgentToolPayload.sanitize(raw)).text
+                                        return ToolExecutionOutcome(
+                                            index: input.index,
+                                            content: .toolResponse(name: input.name, response: message, id: input.id),
+                                            tokens: LLMEngine.estimatedTokens(streamedBytes: message.utf8.count)
+                                        )
+                                    }
+                                    do {
+                                        let tool = AppOpenAPITool(spec: spec, bus: toolBus)
+                                        let rawResponse = try await tool.execute(arguments: input.arguments)
+                                        let response: Any
+                                        if let text = rawResponse as? String {
+                                            response = ToolOutputTruncator.truncate(text).text
+                                        } else {
+                                            response = rawResponse
+                                        }
+                                        return ToolExecutionOutcome(
+                                            index: input.index,
+                                            content: .toolResponse(name: input.name, response: response, id: input.id),
+                                            tokens: LLMEngine.estimatedTokens(forValue: response)
+                                        )
+                                    } catch is CancellationError {
+                                        throw CancellationError()
+                                    } catch {
+                                        let raw = AgentToolPayload.sanitize(error.localizedDescription)
+                                        let message = ToolOutputTruncator.truncate(raw).text
+                                        return ToolExecutionOutcome(
+                                            index: input.index,
+                                            content: .toolResponse(name: input.name, response: message, id: input.id),
+                                            tokens: LLMEngine.estimatedTokens(streamedBytes: message.utf8.count)
+                                        )
+                                    }
                                 }
-                                continue
                             }
-                            guard let spec = specs[call.name] else {
-                                let available = specs.keys.sorted().joined(separator: ", ")
-                                let message = AgentToolPayload.sanitize(
-                                    "Unknown tool \"\(call.name)\". Available tools: \(available.isEmpty ? "none" : available)."
-                                )
-                                responses.append(.toolResponse(
-                                    name: call.name,
-                                    response: ["error": message],
-                                    id: call.id
-                                ))
-                                continue
+                            var collected: [ToolExecutionOutcome] = []
+                            for try await outcome in group {
+                                collected.append(outcome)
                             }
-
-                            let toolCount = toolCallsByName[call.name, default: 0]
-                            let budgetMessage: String?
-                            if totalToolCalls >= maxToolCallsPerTurn {
-                                budgetMessage = "Tool-call budget reached (\(maxToolCallsPerTurn) calls for this turn). Answer with the evidence already gathered instead of calling more tools."
-                            } else if call.name == "websearch", toolCount >= maxWebSearchCalls {
-                                budgetMessage = "Web-search budget reached (\(maxWebSearchCalls) searches for this turn). Use existing results, fetch a promising URL, or answer."
-                            } else if call.name == "webfetch", toolCount >= maxWebFetchCalls {
-                                budgetMessage = "Page-fetch budget reached (\(maxWebFetchCalls) pages for this turn). Answer with the evidence already gathered."
-                            } else if toolResultCharacterBudget - totalToolResultCharacters <= 300 {
-                                budgetMessage = "The tool-result budget for this turn is full. Answer with the evidence already gathered instead of fetching more content."
-                            } else {
-                                budgetMessage = nil
-                            }
-
-                            if let budgetMessage {
-                                blockedToolCalls += 1
-                                responses.append(.toolResponse(
-                                    name: call.name,
-                                    response: ["error": AgentToolPayload.sanitize(budgetMessage)],
-                                    id: call.id
-                                ))
-                                if blockedToolCalls >= 3 {
-                                    hitToolBudget = true
-                                    break
-                                }
-                                continue
-                            }
-
-                            totalToolCalls += 1
-                            toolCallsByName[call.name, default: 0] = toolCount + 1
-                            let remainingBeforeCall = max(0, toolResultCharacterBudget - totalToolResultCharacters)
-                            self.configBox.updateRemainingToolCharacters(remainingBeforeCall)
-                            do {
-                                let tool = AppOpenAPITool(spec: spec, bus: self.toolBus)
-                                let rawResponse = try await tool.execute(arguments: call.arguments)
-                                let remainingCharacters = max(0, toolResultCharacterBudget - totalToolResultCharacters)
-                                let response = Self.boundedToolResponse(rawResponse, maxCharacters: remainingCharacters)
-                                totalToolResultCharacters += Self.serializedCharacterCount(of: response)
-                                totalToolResultTokens += Self.estimatedTokens(forValue: response)
-                                responses.append(.toolResponse(
-                                    name: call.name,
-                                    response: response,
-                                    id: call.id
-                                ))
-                            } catch is CancellationError {
-                                throw CancellationError()
-                            } catch {
-                                let message = AgentToolPayload.sanitize(
-                                    "Tool \(call.name) failed: \(error.localizedDescription)"
-                                )
-                                responses.append(.toolResponse(
-                                    name: call.name,
-                                    response: ["error": message],
-                                    id: call.id
-                                ))
-                            }
+                            return collected
                         }
-
-                        if hitDoomLoop {
-                            finishReason = "doom_loop"
-                            break
-                        }
-                        if hitToolBudget {
-                            finishReason = "tool_budget"
-                            break
-                        }
+                        let responses = outcomes.sorted { $0.index < $1.index }.map(\.content)
+                        totalToolResultTokens += outcomes.reduce(0) { $0 + $1.tokens }
                         step += 1
-                        if step >= maxSteps {
-                            finishReason = "max_steps"
-                            break
-                        }
                         nextMessage = Message(contents: responses, role: .tool)
                     }
 
@@ -1038,9 +953,6 @@ final class LLMEngine {
                     } else {
                         tokensPerSecond = nil
                     }
-                    // LiteRT-LM reports "max_tokens" when the context window
-                    // filled; a response that reaches maxOutputTokens finishes
-                    // with "stop" instead.
                     let hitOutputLimit = finishReason == "stop"
                         && maxOutputTokensPerRound > 0
                         && finalRoundCompletionTokens >= max(1, maxOutputTokensPerRound - max(16, maxOutputTokensPerRound / 16))
@@ -1092,68 +1004,6 @@ final class LLMEngine {
         return tokens
     }
 
-    static func toolResultCharacterBudget(
-        contextLimit: Int,
-        baseContextTokens: Int,
-        promptTokens: Int,
-        runtime: PerModelSettings
-    ) -> Int {
-        // LiteRT-LM counts thinking tokens inside maxOutputTokens, so do not
-        // reserve thinkingBudget a second time.
-        let reserved = runtime.maxOutputTokens + 512
-        let freeTokens = max(512, contextLimit - baseContextTokens - promptTokens - reserved)
-        return max(3_000, min(30_000, freeTokens * 3))
-    }
-
-    /// Builds a compact recent-conversation query for page extraction so
-    /// follow-ups like "just their specifications" still resolve the entities
-    /// and columns from the previous turn.
-    static func focusQuery(for chat: ChatSession, prompt: String) -> String {
-        var parts: [String] = []
-        let recent = chat.messages.suffix(8).compactMap { message -> String? in
-            guard message.role == .user || message.role == .assistant else { return nil }
-            let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return nil }
-            return String(text.prefix(260))
-        }
-        parts.append(contentsOf: recent)
-        parts.append(prompt)
-        return parts.joined(separator: " ").truncated(to: 1_200, suffix: "")
-    }
-
-    static func seededSourceNumbers(from chat: ChatSession) -> [String: Int] {
-        var numbers: [String: Int] = [:]
-        var used = Set<Int>()
-        var next = 1
-        for message in chat.messages {
-            for source in message.sources {
-                let key = source.url.absoluteString
-                guard numbers[key] == nil else { continue }
-                let number: Int
-                if let preferred = source.number, preferred > 0, !used.contains(preferred) {
-                    number = preferred
-                } else {
-                    while used.contains(next) { next += 1 }
-                    number = next
-                }
-                numbers[key] = number
-                used.insert(number)
-                next = max(next, number + 1)
-            }
-        }
-        return numbers
-    }
-
-    static func serializedCharacterCount(of value: Any) -> Int {
-        if let string = value as? String { return string.count }
-        if JSONSerialization.isValidJSONObject(value),
-           let data = try? JSONSerialization.data(withJSONObject: value),
-           let string = String(data: data, encoding: .utf8) {
-            return string.count
-        }
-        return String(describing: value).count
-    }
-
     static func estimatedTokens(forValue value: Any) -> Int {
         if let string = value as? String {
             return estimatedTokens(streamedBytes: string.utf8.count)
@@ -1163,82 +1013,6 @@ final class LLMEngine {
             return estimatedTokens(streamedBytes: data.count)
         }
         return estimatedTokens(streamedBytes: String(describing: value).utf8.count)
-    }
-
-    static func boundedString(_ value: String, maxCharacters: Int) -> String {
-        let limit = max(40, maxCharacters)
-        guard value.count > limit else { return value }
-        let prefix = String(value.prefix(limit)).trimmingCharacters(in: .whitespacesAndNewlines)
-        return prefix + "\n\n[Content truncated to fit this turn's tool budget]"
-    }
-
-    static func boundedToolResponse(_ response: Any, maxCharacters: Int) -> Any {
-        guard maxCharacters > 0 else {
-            return ["error": "The tool-result budget for this turn is exhausted. Answer with the evidence already gathered."]
-        }
-        if let string = response as? String {
-            return boundedString(string, maxCharacters: maxCharacters)
-        }
-        if var dictionary = response as? [String: Any] {
-            if let content = dictionary["content"] as? String {
-                let overhead = max(0, serializedCharacterCount(of: dictionary) - content.count)
-                let allowed = max(160, maxCharacters - overhead - 90)
-                if content.count > allowed {
-                    dictionary["content"] = boundedString(content, maxCharacters: allowed)
-                }
-                if serializedCharacterCount(of: dictionary) <= maxCharacters {
-                    return dictionary
-                }
-            }
-            if let results = dictionary["results"] as? [[String: Any]] {
-                var trimmedRows: [[String: Any]] = []
-                var used = 0
-                for var row in results {
-                    if let snippet = row["snippet"] as? String, snippet.count > 180 {
-                        row["snippet"] = boundedString(snippet, maxCharacters: 180)
-                    }
-                    let size = serializedCharacterCount(of: row) + 2
-                    if used + size > maxCharacters, !trimmedRows.isEmpty { break }
-                    trimmedRows.append(row)
-                    used += size
-                }
-                dictionary["results"] = trimmedRows
-            }
-            var over = serializedCharacterCount(of: dictionary) - maxCharacters
-            if over > 0 {
-                let keys = dictionary.keys.sorted {
-                    (dictionary[$0] as? String)?.count ?? 0 > (dictionary[$1] as? String)?.count ?? 0
-                }
-                for key in keys {
-                    guard over > 0, let value = dictionary[key] as? String, value.count > 80 else { continue }
-                    let allowed = max(80, value.count - over - 60)
-                    dictionary[key] = boundedString(value, maxCharacters: allowed)
-                    over = serializedCharacterCount(of: dictionary) - maxCharacters
-                }
-            }
-            return dictionary
-        }
-        if let rows = response as? [[String: Any]] {
-            if serializedCharacterCount(of: rows) <= maxCharacters { return rows }
-            var result: [[String: Any]] = []
-            var used = 0
-            for var row in rows {
-                for key in ["content", "snippet", "text"] {
-                    if let value = row[key] as? String, value.count > 240 {
-                        row[key] = boundedString(value, maxCharacters: 240)
-                    }
-                }
-                let size = serializedCharacterCount(of: row) + 2
-                if used + size > maxCharacters, !result.isEmpty { break }
-                result.append(row)
-                used += size
-            }
-            if result.isEmpty {
-                return [["note": "Tool output omitted to fit this turn's tool-result budget."]]
-            }
-            return result
-        }
-        return response
     }
 
     /// Detects native prompt-template prefix mismatches. LiteRT-LM reuses a
@@ -1285,16 +1059,6 @@ final class LLMEngine {
             channels: cleanedChannels,
             toolCalls: toolCalls
         )
-    }
-
-    private static func toolCallSignature(_ call: ToolCall) -> String {
-        let arguments = AppOpenAPITool.normalizeArguments(call.arguments)
-        if JSONSerialization.isValidJSONObject(arguments),
-           let data = try? JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys]),
-           let json = String(data: data, encoding: .utf8) {
-            return "\(call.name)|\(json)"
-        }
-        return "\(call.name)|\(String(describing: arguments))"
     }
 
     // MARK: Research planner diagnostics

@@ -704,14 +704,13 @@ final class ResearchServiceTests: XCTestCase {
         XCTAssertLessThanOrEqual(totalChars, Int(Double(3000) * 0.78) + 50)
     }
 
-    func testReadableTextPreservesTablesBeyondTruncation() {
-        let filler = String(repeating: "Long navigation paragraph text. ", count: 120)
+    func testExtractTextPreservesTables() {
         let html = """
-        <html><body><div>\(filler)</div><table><tr><td>Display</td><td>6.1-inch OLED</td></tr><tr><td>Battery</td><td>4200 mAh</td></tr></table></body></html>
+        <html><body><div>Navigation</div><table><tr><td>Display</td><td>6.1-inch OLED</td></tr><tr><td>Battery</td><td>4200 mAh</td></tr></table></body></html>
         """
-        let result = HTMLText.extractReadableText(from: html, maxLength: 400)
-        XCTAssertTrue(result.text.contains("6.1-inch OLED"))
-        XCTAssertTrue(result.text.contains("4200 mAh"))
+        let result = OpenCodeHTML.extractTextFromHTML(html)
+        XCTAssertTrue(result.contains("6.1-inch OLED"))
+        XCTAssertTrue(result.contains("4200 mAh"))
     }
 
     func testResearchCacheRespectsTTL() async {

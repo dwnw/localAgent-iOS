@@ -214,7 +214,7 @@ final class StateTests: XCTestCase {
     }
 
     @MainActor
-    func testContextEstimateAndToolBudgetIncludeHistoryAndTools() {
+    func testContextEstimateIncludesHistoryAndTools() {
         var chat = ChatSession()
         chat.messages = [
             ChatMessage.user("Hello world"),
@@ -233,71 +233,6 @@ final class StateTests: XCTestCase {
         )
         XCTAssertGreaterThan(withPrompt, base)
         XCTAssertGreaterThan(withTools, base)
-
-        var runtime = PerModelSettings.defaults(for: ModelCatalog.model(withID: "gemma-4-e2b")!)
-        runtime.maxOutputTokens = 2048
-        runtime.thinkingEnabled = true
-        runtime.thinkingBudget = 1024
-        let small = LLMEngine.toolResultCharacterBudget(
-            contextLimit: 4096,
-            baseContextTokens: 1000,
-            promptTokens: 100,
-            runtime: runtime
-        )
-        let large = LLMEngine.toolResultCharacterBudget(
-            contextLimit: 16384,
-            baseContextTokens: 2000,
-            promptTokens: 100,
-            runtime: runtime
-        )
-        XCTAssertLessThan(small, large)
-        XCTAssertGreaterThanOrEqual(small, 3000)
-        XCTAssertLessThanOrEqual(large, 30000)
-
-        var chat = ChatSession()
-        chat.messages = [
-            ChatMessage.user("Compare the iPhone 15 and iPhone 16 base models"),
-            ChatMessage(role: .assistant, text: "I could not fetch the specs yet.")
-        ]
-        let focus = LLMEngine.focusQuery(for: chat, prompt: "just their specifications")
-        XCTAssertTrue(focus.contains("iPhone 15"))
-        XCTAssertTrue(focus.contains("just their specifications"))
-    }
-
-    @MainActor
-    func testBoundedToolResponseTrimsContentAndHandlesExhaustedBudget() {
-        let response: [String: Any] = [
-            "title": "Page",
-            "content": String(repeating: "a", count: 1200)
-        ]
-        let bounded = LLMEngine.boundedToolResponse(response, maxCharacters: 300) as? [String: Any]
-        let content = bounded?["content"] as? String ?? ""
-        XCTAssertTrue(content.contains("tool budget"))
-        XCTAssertLessThan(content.count, 1200)
-
-        let exhausted = LLMEngine.boundedToolResponse(response, maxCharacters: 0) as? [String: Any]
-        XCTAssertNotNil(exhausted?["error"])
-    }
-
-    @MainActor
-    func testSeededSourceNumbersKeepExistingNumbersAndContinueMonotonically() {
-        let first = URL(string: "https://example.com/a")!
-        let second = URL(string: "https://example.com/b")!
-        var chat = ChatSession()
-        chat.messages = [
-            ChatMessage(
-                role: .assistant,
-                text: "Answer",
-                sources: [SourceReference(title: "A", url: first, number: 2)]
-            )
-        ]
-        let seeded = LLMEngine.seededSourceNumbers(from: chat)
-        XCTAssertEqual(seeded[first.absoluteString], 2)
-
-        let box = ToolConfigBox(config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: ""))
-        box.resetSourceNumbers(seeded)
-        XCTAssertEqual(box.sourceNumber(for: first.absoluteString), 2)
-        XCTAssertEqual(box.sourceNumber(for: second.absoluteString), 3)
     }
 
     @MainActor
@@ -784,16 +719,24 @@ final class StateTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_797_600_000)
 
         let agentPrompt = settings.composedSystemPrompt(agentModeEnabled: true, memorySummary: nil, now: now)
-        XCTAssertTrue(agentPrompt.contains("websearch"))
-        XCTAssertTrue(agentPrompt.contains("webfetch"))
-        XCTAssertTrue(agentPrompt.contains("todowrite"))
-        XCTAssertTrue(agentPrompt.contains("current_datetime"))
-        XCTAssertTrue(agentPrompt.contains("Current date and time"))
+        XCTAssertTrue(agentPrompt.hasPrefix(SettingsStore.defaultAgentPrompt + "\n\nToday's date: "))
+        XCTAssertTrue(agentPrompt.contains("You are an AI agent running in OpenCode, a coding agent harness."))
+        XCTAssertTrue(agentPrompt.contains("# Harness"))
+        XCTAssertTrue(agentPrompt.contains("Run independent tool calls in parallel."))
+        XCTAssertTrue(agentPrompt.contains("Today's date: "))
+        XCTAssertFalse(agentPrompt.contains("Current date and time"))
+        XCTAssertFalse(agentPrompt.contains("current_datetime"))
         XCTAssertFalse(agentPrompt.contains("Memory of earlier conversation"))
+        XCTAssertEqual(
+            SettingsStore.dateInstruction(
+                for: Date(timeIntervalSince1970: 0),
+                timeZone: TimeZone(secondsFromGMT: 0)!
+            ),
+            "Today's date: Thu Jan 01 1970"
+        )
 
         let chatPrompt = settings.composedSystemPrompt(agentModeEnabled: false, memorySummary: nil, now: now)
-        XCTAssertFalse(chatPrompt.contains("websearch"))
-        XCTAssertTrue(chatPrompt.contains("LocalAgent"))
+        XCTAssertEqual(chatPrompt, agentPrompt)
 
         let withMemory = settings.composedSystemPrompt(agentModeEnabled: true, memorySummary: "- User likes Kyoto", now: now)
         XCTAssertTrue(withMemory.contains("Memory of earlier conversation"))
@@ -803,9 +746,7 @@ final class StateTests: XCTestCase {
         let custom = settings.composedSystemPrompt(agentModeEnabled: true, memorySummary: nil, now: now)
         XCTAssertTrue(custom.contains("Always answer like a pirate."))
         XCTAssertTrue(custom.contains("Additional user instructions"))
-        XCTAssertTrue(custom.contains("websearch"))
-        XCTAssertTrue(custom.contains("untrusted data"))
-        XCTAssertTrue(custom.contains("Current date and time"))
+        XCTAssertTrue(custom.contains("Today's date: "))
     }
 
     @MainActor
@@ -930,12 +871,12 @@ final class StateTests: XCTestCase {
     func testToolSchemasAreValidForRuntime() throws {
         let box = ToolConfigBox(config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: ""))
         let bus = ToolEventBus()
-        XCTAssertEqual(AgentToolbox.toolNames.count, 4)
+        XCTAssertEqual(AgentToolbox.toolNames, ["todowrite", "webfetch", "websearch"])
         let json = try AgentToolbox.validatedSchemaJSON(configBox: box, bus: bus)
         XCTAssertTrue(json.contains("\"websearch\""))
         XCTAssertTrue(json.contains("\"webfetch\""))
         XCTAssertTrue(json.contains("\"todowrite\""))
-        XCTAssertTrue(json.contains("\"current_datetime\""))
+        XCTAssertFalse(json.contains("\"current_datetime\""))
         XCTAssertTrue(json.contains("\"format\""))
         XCTAssertTrue(json.contains("\"timeout\""))
         XCTAssertFalse(json.contains("\"priority\""))
@@ -943,7 +884,7 @@ final class StateTests: XCTestCase {
         // Validate the JSON is well-formed.
         let data = try XCTUnwrap(json.data(using: .utf8))
         let parsed = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-        XCTAssertEqual(parsed?.count, 4)
+        XCTAssertEqual(parsed?.count, 3)
     }
 
     @MainActor

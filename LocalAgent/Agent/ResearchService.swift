@@ -701,8 +701,8 @@ struct ResearchService: Sendable {
             )
             return try await service.search(query: query, maxResults: maxResults)
         }
-        self.fetch = fetch ?? { url, maxChars in
-            try await PageFetcher.fetch(urlString: url, maxChars: maxChars)
+        self.fetch = fetch ?? { url, _ in
+            try await PageFetcher.fetch(urlString: url, format: .text)
         }
         self.cache = cache
     }
@@ -1911,19 +1911,8 @@ actor ResearchCache {
         searches[key] = SearchEntry(results: results, date: now)
     }
 
-    private func pageKey(url: String, format: PageFetchFormat, focusQuery: String) -> String {
-        let focus = focusQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return "\(url.lowercased())|\(format.rawValue)|\(focus.prefix(240))"
-    }
-
-    func page(
-        for url: String,
-        maxChars: Int,
-        format: PageFetchFormat = .text,
-        focusQuery: String = "",
-        now: Date = Date()
-    ) -> FetchedPage? {
-        let key = pageKey(url: url, format: format, focusQuery: focusQuery)
+    func page(for url: String, maxChars: Int, format: PageFetchFormat = .text, now: Date = Date()) -> FetchedPage? {
+        let key = "\(url.lowercased())|\(format.rawValue)"
         guard let entry = pages[key],
               entry.maxChars >= maxChars,
               entry.format == format,
@@ -1931,15 +1920,8 @@ actor ResearchCache {
         return entry.page
     }
 
-    func storePage(
-        _ page: FetchedPage,
-        for url: String,
-        maxChars: Int,
-        format: PageFetchFormat = .text,
-        focusQuery: String = "",
-        now: Date = Date()
-    ) {
-        let key = pageKey(url: url, format: format, focusQuery: focusQuery)
+    func storePage(_ page: FetchedPage, for url: String, maxChars: Int, format: PageFetchFormat = .text, now: Date = Date()) {
+        let key = "\(url.lowercased())|\(format.rawValue)"
         pages[key] = PageEntry(page: page, date: now, maxChars: maxChars, format: format)
     }
 }
