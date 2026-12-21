@@ -823,22 +823,33 @@ struct ChatView: View {
                     .minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
             } else {
-                Button {
-                    app.settings.agentModeEnabled.toggle()
-                    if app.settings.hapticsEnabled { Haptics.impact(.light) }
-                } label: {
+                if app.settings.agentModeEnabled && !app.selectedModelSupportsTools {
                     HStack(spacing: 4) {
-                        Image(systemName: app.settings.agentModeEnabled ? "globe.americas.fill" : "globe")
+                        Image(systemName: "globe")
                             .font(.system(size: 10, weight: .medium))
-                        Text(app.settings.agentModeEnabled ? "Web search on" : "Web search off")
+                        Text("Tools unavailable for this model")
                             .font(.caption)
                     }
-                    .foregroundStyle(app.settings.agentModeEnabled ? Theme.accent : Theme.tertiaryLabel)
-                    .contentShape(Rectangle())
+                    .foregroundStyle(Theme.tertiaryLabel)
+                    .accessibilityLabel("This model does not support tool calling.")
+                } else {
+                    Button {
+                        app.settings.agentModeEnabled.toggle()
+                        if app.settings.hapticsEnabled { Haptics.impact(.light) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: app.settings.agentModeEnabled ? "globe.americas.fill" : "globe")
+                                .font(.system(size: 10, weight: .medium))
+                            Text(app.settings.agentModeEnabled ? "Web search on" : "Web search off")
+                                .font(.caption)
+                        }
+                        .foregroundStyle(app.settings.agentModeEnabled ? Theme.accent : Theme.tertiaryLabel)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(app.isBusy)
+                    .accessibilityLabel(app.settings.agentModeEnabled ? "Web search on. Tap to turn off." : "Web search off. Tap to turn on.")
                 }
-                .buttonStyle(.plain)
-                .disabled(app.isBusy)
-                .accessibilityLabel(app.settings.agentModeEnabled ? "Web search on. Tap to turn off." : "Web search off. Tap to turn on.")
 
                 Spacer(minLength: 4)
 

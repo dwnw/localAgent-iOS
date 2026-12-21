@@ -28,18 +28,21 @@ struct SourceReference: Codable, Hashable, Identifiable, Sendable {
     let url: URL
     let domain: String
     let snippet: String?
+    /// Stable citation number assigned when the page was fetched.
+    let number: Int?
 
     var id: String { url.absoluteString }
 
-    init(title: String, url: URL, snippet: String? = nil) {
+    init(title: String, url: URL, snippet: String? = nil, number: Int? = nil) {
         self.title = title
         self.url = url
         self.domain = url.host?.replacingOccurrences(of: "www.", with: "") ?? url.absoluteString
         self.snippet = snippet
+        self.number = number
     }
 
     private enum CodingKeys: String, CodingKey {
-        case title, url, domain, snippet
+        case title, url, domain, snippet, number
     }
 
     init(from decoder: Decoder) throws {
@@ -49,6 +52,7 @@ struct SourceReference: Codable, Hashable, Identifiable, Sendable {
         let decodedDomain = try container.decodeIfPresent(String.self, forKey: .domain)
         domain = decodedDomain ?? url.host?.replacingOccurrences(of: "www.", with: "") ?? url.absoluteString
         snippet = try container.decodeIfPresent(String.self, forKey: .snippet)
+        number = try container.decodeIfPresent(Int.self, forKey: .number)
     }
 }
 
@@ -254,7 +258,8 @@ struct ChatSession: Codable, Identifiable, Hashable, Sendable {
     var contextTokens: Int
     var lastModelID: String?
     /// A compact summary that replaces messages before `compactedThroughCount`
-    /// when the native conversation is rebuilt.
+    /// when the native conversation is rebuilt. Recent turns after this index
+    /// remain in the transcript as raw context.
     var memorySummary: String?
     var compactedThroughCount: Int
     var memoryUpdatedAt: Date?

@@ -99,7 +99,7 @@ final class SearchTests: XCTestCase {
         XCTAssertTrue(research.previewText.contains("Aspect highlights"))
     }
 
-    func testTodoWriteAllowsClearingAndUsesOpenCodeFields() async {
+    func testTodoWriteAllowsClearingAndUsesOpenCodeFields() async throws {
         let box = ToolConfigBox(config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: ""))
         let specs = AgentToolbox.makeSpecs(configBox: box)
         guard let todo = specs.first(where: { $0.name == "todowrite" }) else {
@@ -107,11 +107,38 @@ final class SearchTests: XCTestCase {
             return
         }
         XCTAssertFalse(todo.parametersJSON.contains("priority"))
-        let cleared = await todo.run(["todos": []], { _ in })
+        let cleared = try await todo.run(["todos": []], { _ in })
         XCTAssertEqual(cleared.isError, false)
         XCTAssertEqual(cleared.resultSummary, "Todos cleared")
-        let updated = await todo.run(["todos": [["content": "Step", "status": "in_progress"]]], { _ in })
+        let updated = try await todo.run(["todos": [["content": "Step", "status": "in_progress"]]], { _ in })
         XCTAssertEqual(updated.resultSummary, "Todos updated: 0/1 completed")
+    }
+
+    func testSearchPayloadMarksRanksAsNonCitations() {
+        let payload = AgentToolPayload.search(
+            query: "swift",
+            results: [[
+                "rank": "1",
+                "title": "Swift",
+                "url": "https://swift.org",
+                "domain": "swift.org",
+                "snippet": "The Swift programming language."
+            ]]
+        )
+        let object = payload.rawValue as? [String: Any]
+        XCTAssertEqual(object?["query"] as? String, "swift")
+        XCTAssertTrue((object?["note"] as? String ?? "").contains("leads only"))
+        let rows = object?["results"] as? [Any]
+        XCTAssertEqual((rows?.first as? [String: Any])?["rank"] as? String, "1")
+        XCTAssertTrue(payload.previewText.contains("ranks are not citations"))
+    }
+
+    func testToolConfigSourceNumbersAreStable() {
+        let box = ToolConfigBox(config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: ""))
+        box.resetSourceNumbers(["https://a.example/page": 2])
+        XCTAssertEqual(box.sourceNumber(for: "https://a.example/page"), 2)
+        XCTAssertEqual(box.sourceNumber(for: "https://b.example/page"), 3)
+        XCTAssertEqual(box.sourceNumber(for: "https://b.example/page"), 3)
     }
 
     @MainActor

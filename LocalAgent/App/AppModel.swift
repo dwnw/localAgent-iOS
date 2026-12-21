@@ -210,6 +210,15 @@ final class AppModel {
         return model.supportsThinking
     }
 
+    var selectedModelSupportsTools: Bool {
+        let model = selectedModel
+        guard model.supportsTools else { return false }
+        if engine.readyModelID == model.id, let caps = engine.capabilities {
+            return caps.supportsFunctionCalling
+        }
+        return true
+    }
+
     /// The context window currently in effect for the selected model.
     var contextLimit: Int {
         if engine.readyModelID == selectedModel.id, engine.contextLimit > 0 {
@@ -756,12 +765,20 @@ final class AppModel {
             )
             Self.settleRunningTools(in: &message, summary: "No result")
             let trimmedText = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if info.finishReason == "max_tokens" {
+            if info.finishReason == "max_tokens", info.hitOutputLimit {
+                message.notice = "The model reached its maximum response length. Increase the effort or max response tokens in model settings, or ask it to continue."
+                message.noticeKind = .warning
+                message.isError = trimmedText.isEmpty
+            } else if info.finishReason == "max_tokens" {
                 message.notice = "This chat reached the model's context limit. Compact the conversation to condense earlier turns into memory, or start a new chat."
                 message.noticeKind = .contextFull
                 message.isError = trimmedText.isEmpty
             } else if info.finishReason == "max_steps" {
                 message.notice = "The agent reached its maximum number of tool steps and stopped. Ask it to continue if needed."
+                message.noticeKind = .warning
+                message.isError = trimmedText.isEmpty
+            } else if info.finishReason == "tool_budget" {
+                message.notice = "The agent reached its tool-use budget for this turn and stopped. Ask it to continue if you need more research."
                 message.noticeKind = .warning
                 message.isError = trimmedText.isEmpty
             } else if info.finishReason == "doom_loop" {
@@ -793,7 +810,7 @@ final class AppModel {
                       !self.isCompacting,
                       self.contextFraction >= 0.85,
                       self.canCompactCurrentChat else { return }
-                self.compactCurrentChat()
+                self.compactCurrentChat(automatic: true)
             }
         }
     }
@@ -945,7 +962,7 @@ final class AppModel {
 
     // MARK: Context compaction
 
-    func compactCurrentChat() {
+    func compactCurrentChat(automatic: Bool = false) {
         guard !isGenerating, !isCompacting else { return }
         guard let chat = chatStore.currentChat else { return }
         let model = selectedModel
@@ -969,24 +986,24 @@ final class AppModel {
         }
 
         if engine.isReady, engine.readyModelID == model.id {
-            beginCompaction(chat: chat, model: model)
+            beginCompaction(chat: chat, model: model, automatic: automatic)
         } else {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.loadSelectedModel()
                 guard self.engine.isReady, self.engine.readyModelID == model.id else {
-                    if let error = self.engine.errorMessage {
+                    if let error = self.engine.errorMessage, !automatic {
                         self.alert = AppAlert(title: "Couldn't compact context", message: error)
                     }
                     return
                 }
                 guard !self.isGenerating, !self.isCompacting else { return }
-                self.beginCompaction(chat: chat, model: model)
+                self.beginCompaction(chat: chat, model: model, automatic: automatic)
             }
         }
     }
 
-    private func beginCompaction(chat: ChatSession, model: LocalModel) {
+    private func beginCompaction(chat: ChatSession, model: LocalModel, automatic: Bool) {
         isCompacting = true
         isStopping = false
         compactionStatus = "Reading conversation…"
@@ -995,11 +1012,32 @@ final class AppModel {
         if settings.hapticsEnabled { Haptics.impact(.light) }
         compactionTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.runCompaction(chatSnapshot: chat, model: model)
+            await self.runCompaction(chatSnapshot: chat, model: model, automatic: automatic)
         }
     }
 
-    private func runCompaction(chatSnapshot: ChatSession, model: LocalModel) async {
+    /// Returns the index of the first recent turn that stays raw in context.
+    /// Older turns before this boundary are merged into the memory summary.
+    static func compactionBoundary(
+        in messages: [ChatMessage],
+        from start: Int,
+        keepingRecentTurns: Int = 2
+    ) -> Int {
+        let clampedStart = min(max(0, start), messages.count)
+        let userIndices = messages.indices.filter { index in
+            guard index >= clampedStart else { return false }
+            let message = messages[index]
+            return message.role == .user
+                && !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard userIndices.count > 1 else { return clampedStart }
+        let maxRecentTurns = max(1, keepingRecentTurns)
+        let keepTurns = userIndices.count >= maxRecentTurns + 1 ? maxRecentTurns : 1
+        let boundary = userIndices[userIndices.count - keepTurns]
+        return boundary > clampedStart ? boundary : clampedStart
+    }
+
+    private func runCompaction(chatSnapshot: ChatSession, model: LocalModel, automatic: Bool) async {
         let chatID = chatSnapshot.id
         defer {
             isCompacting = false
@@ -1017,8 +1055,18 @@ final class AppModel {
         do {
             await awaitPendingEngineReset()
             let start = min(max(0, chatSnapshot.compactedThroughCount), chatSnapshot.messages.count)
+            let boundary = Self.compactionBoundary(in: chatSnapshot.messages, from: start)
+            guard boundary > start else {
+                if !automatic {
+                    alert = AppAlert(
+                        title: "Nothing older to compact",
+                        message: "LocalAgent keeps the latest turn in full context, so there is not enough older conversation to summarize yet."
+                    )
+                }
+                return
+            }
             var parts: [String] = []
-            for message in chatSnapshot.messages.dropFirst(start) {
+            for message in chatSnapshot.messages[start..<boundary] {
                 switch message.role {
                 case .user:
                     let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1041,10 +1089,6 @@ final class AppModel {
             }
             let transcript = parts.joined(separator: "\n\n")
             guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                alert = AppAlert(
-                    title: "Nothing new to compact",
-                    message: "There are no new user or assistant messages since the last memory update."
-                )
                 return
             }
 
@@ -1092,7 +1136,7 @@ final class AppModel {
             chatStore.mutateChat(chatID) { chat in
                 chat.messages.append(notice)
                 chat.memorySummary = summary
-                chat.compactedThroughCount = chat.messages.count
+                chat.compactedThroughCount = boundary
                 chat.contextTokens = 0
                 chat.memoryUpdatedAt = Date()
                 chat.updatedAt = Date()
@@ -1104,7 +1148,7 @@ final class AppModel {
             await engine.resetConversation()
         } catch {
             await engine.resetConversation()
-            if isStopping || Task.isCancelled { return }
+            if isStopping || Task.isCancelled || automatic { return }
             alert = AppAlert(title: "Couldn't compact context", message: Self.friendlyCompactionError(error.localizedDescription))
         }
     }

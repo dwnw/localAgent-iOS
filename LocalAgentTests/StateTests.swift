@@ -189,6 +189,125 @@ final class StateTests: XCTestCase {
         XCTAssertEqual(store.currentChat?.compactedThroughCount, 0)
     }
 
+    @MainActor
+    func testToolsAreGatedByModelAndRuntimeCapabilities() {
+        XCTAssertTrue(LLMEngine.toolsEnabled(
+            agentModeEnabled: true,
+            modelSupportsTools: true,
+            runtimeSupportsTools: true
+        ))
+        XCTAssertFalse(LLMEngine.toolsEnabled(
+            agentModeEnabled: false,
+            modelSupportsTools: true,
+            runtimeSupportsTools: true
+        ))
+        XCTAssertFalse(LLMEngine.toolsEnabled(
+            agentModeEnabled: true,
+            modelSupportsTools: false,
+            runtimeSupportsTools: true
+        ))
+        XCTAssertFalse(LLMEngine.toolsEnabled(
+            agentModeEnabled: true,
+            modelSupportsTools: true,
+            runtimeSupportsTools: false
+        ))
+    }
+
+    @MainActor
+    func testContextEstimateAndToolBudgetIncludeHistoryAndTools() {
+        var chat = ChatSession()
+        chat.messages = [
+            ChatMessage.user("Hello world"),
+            ChatMessage(role: .assistant, text: "Answer")
+        ]
+        let base = LLMEngine.estimatedContextTokens(systemPrompt: "", chat: chat, toolDefinitions: [])
+        let withPrompt = LLMEngine.estimatedContextTokens(
+            systemPrompt: String(repeating: "system instructions ", count: 20),
+            chat: chat,
+            toolDefinitions: []
+        )
+        let withTools = LLMEngine.estimatedContextTokens(
+            systemPrompt: "",
+            chat: chat,
+            toolDefinitions: [String(repeating: "tool schema ", count: 20)]
+        )
+        XCTAssertGreaterThan(withPrompt, base)
+        XCTAssertGreaterThan(withTools, base)
+
+        var runtime = PerModelSettings.defaults(for: ModelCatalog.model(withID: "gemma-4-e2b")!)
+        runtime.maxOutputTokens = 2048
+        runtime.thinkingEnabled = true
+        runtime.thinkingBudget = 1024
+        let small = LLMEngine.toolResultCharacterBudget(
+            contextLimit: 4096,
+            baseContextTokens: 1000,
+            promptTokens: 100,
+            runtime: runtime
+        )
+        let large = LLMEngine.toolResultCharacterBudget(
+            contextLimit: 16384,
+            baseContextTokens: 2000,
+            promptTokens: 100,
+            runtime: runtime
+        )
+        XCTAssertLessThan(small, large)
+        XCTAssertGreaterThanOrEqual(small, 2000)
+        XCTAssertLessThanOrEqual(large, 24000)
+    }
+
+    @MainActor
+    func testBoundedToolResponseTrimsContentAndHandlesExhaustedBudget() {
+        let response: [String: Any] = [
+            "title": "Page",
+            "content": String(repeating: "a", count: 1200)
+        ]
+        let bounded = LLMEngine.boundedToolResponse(response, maxCharacters: 300) as? [String: Any]
+        let content = bounded?["content"] as? String ?? ""
+        XCTAssertTrue(content.contains("tool budget"))
+        XCTAssertLessThan(content.count, 1200)
+
+        let exhausted = LLMEngine.boundedToolResponse(response, maxCharacters: 0) as? [String: Any]
+        XCTAssertNotNil(exhausted?["error"])
+    }
+
+    @MainActor
+    func testSeededSourceNumbersKeepExistingNumbersAndContinueMonotonically() {
+        let first = URL(string: "https://example.com/a")!
+        let second = URL(string: "https://example.com/b")!
+        var chat = ChatSession()
+        chat.messages = [
+            ChatMessage(
+                role: .assistant,
+                text: "Answer",
+                sources: [SourceReference(title: "A", url: first, number: 2)]
+            )
+        ]
+        let seeded = LLMEngine.seededSourceNumbers(from: chat)
+        XCTAssertEqual(seeded[first.absoluteString], 2)
+
+        let box = ToolConfigBox(config: ToolRuntimeConfig(provider: .duckDuckGo, braveAPIKey: "", tavilyAPIKey: ""))
+        box.resetSourceNumbers(seeded)
+        XCTAssertEqual(box.sourceNumber(for: first.absoluteString), 2)
+        XCTAssertEqual(box.sourceNumber(for: second.absoluteString), 3)
+    }
+
+    @MainActor
+    func testCompactionBoundaryKeepsRecentTurnsRaw() {
+        let messages = [
+            ChatMessage(role: .user, text: "Q1"),
+            ChatMessage(role: .assistant, text: "A1"),
+            ChatMessage(role: .user, text: "Q2"),
+            ChatMessage(role: .assistant, text: "A2"),
+            ChatMessage(role: .user, text: "Q3"),
+            ChatMessage(role: .assistant, text: "A3")
+        ]
+        XCTAssertEqual(AppModel.compactionBoundary(in: messages, from: 0), 2)
+        XCTAssertEqual(AppModel.compactionBoundary(in: messages, from: 0, keepingRecentTurns: 1), 4)
+        XCTAssertEqual(AppModel.compactionBoundary(in: Array(messages.prefix(2)), from: 0), 0)
+        let withNotice = messages + [ChatMessage.compactionNotice(summary: "Memory")]
+        XCTAssertEqual(AppModel.compactionBoundary(in: withNotice, from: 2), 4)
+    }
+
     func testModelEffortMapsOutputAndThinking() {
         let e2b = ModelCatalog.model(withID: "gemma-4-e2b")!
         var settings = PerModelSettings.defaults(for: e2b)
@@ -673,7 +792,10 @@ final class StateTests: XCTestCase {
 
         settings.customSystemPrompt = "Always answer like a pirate."
         let custom = settings.composedSystemPrompt(agentModeEnabled: true, memorySummary: nil, now: now)
-        XCTAssertTrue(custom.hasPrefix("Always answer like a pirate."))
+        XCTAssertTrue(custom.contains("Always answer like a pirate."))
+        XCTAssertTrue(custom.contains("Additional user instructions"))
+        XCTAssertTrue(custom.contains("websearch"))
+        XCTAssertTrue(custom.contains("untrusted data"))
         XCTAssertTrue(custom.contains("Current date and time"))
     }
 

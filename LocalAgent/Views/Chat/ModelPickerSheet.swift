@@ -174,6 +174,7 @@ struct ModelPickerSheet: View {
         var parts = [model.sizeLabel, "\(model.contextLabel) context"]
         if model.isGPUOnly { parts.append("GPU only") }
         if model.isExperimental { parts.append("Experimental") }
+        if !model.supportsTools { parts.append("No tools") }
         if app.engine.readyModelID == model.id {
             parts.append("Active")
         } else if app.engine.loadState == .loading(model.id) {

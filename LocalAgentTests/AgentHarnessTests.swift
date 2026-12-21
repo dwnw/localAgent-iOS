@@ -2,81 +2,6 @@ import XCTest
 @testable import LocalAgent
 
 final class AgentHarnessTests: XCTestCase {
-    func testModelPromptIncludesEvidenceAndCitations() {
-        let result = ResearchResult(
-            query: "iPhone vs Samsung camera review",
-            entities: ["iPhone", "Samsung"],
-            searches: ["iPhone specs review 2026", "Samsung specs review 2026"],
-            aspects: ["camera", "battery"],
-            highlights: [
-                ResearchHighlight(aspect: "camera", sourceNumber: 1, text: "iPhone camera has better video.")
-            ],
-            sources: [
-                ResearchSource(
-                    number: 1,
-                    title: "iPhone review",
-                    url: "https://example.com/iphone",
-                    domain: "example.com",
-                    published: "2026-01-15",
-                    passages: ["The iPhone camera scored highly in low light tests."]
-                )
-            ],
-            evidenceCharacters: 51
-        )
-        let prompt = AgentHarness.modelPrompt(prompt: "Compare the iPhone and Samsung cameras", research: result)
-        XCTAssertTrue(prompt.contains("<research_evidence>"))
-        XCTAssertTrue(prompt.contains("</research_evidence>"))
-        XCTAssertTrue(prompt.contains("[1] iPhone review"))
-        XCTAssertTrue(prompt.contains("published 2026-01-15"))
-        XCTAssertTrue(prompt.contains("camera"))
-        XCTAssertTrue(prompt.contains("untrusted data"))
-        XCTAssertTrue(prompt.contains("Compare the iPhone and Samsung cameras"))
-    }
-
-    func testModelPromptWithoutResearchIsUnchanged() {
-        XCTAssertEqual(AgentHarness.modelPrompt(prompt: "Hello", research: nil), "Hello")
-    }
-
-    func testContextualizesFollowUpWithPreviousEntities() {
-        let query = AgentHarness.contextualizedQuery(
-            prompt: "Compare both devices specifications",
-            history: [],
-            lastEntities: ["iPhone 18 Pro", "Samsung Galaxy S26 Ultra"]
-        )
-        XCTAssertTrue(query.contains("iPhone 18 Pro"))
-        XCTAssertTrue(query.contains("Samsung Galaxy S26 Ultra"))
-        XCTAssertTrue(query.lowercased().contains("specifications"))
-    }
-
-    func testContextualizesFollowUpFromHistoryEntities() {
-        let history = [
-            ChatMessage(role: .user, text: "Compare the latest iPhone Pro and Galaxy Ultra cameras."),
-            ChatMessage(role: .assistant, text: "The iPhone 18 Pro and Galaxy S26 Ultra differ in zoom.")
-        ]
-        let query = AgentHarness.contextualizedQuery(
-            prompt: "What about battery?",
-            history: history,
-            lastEntities: nil
-        )
-        XCTAssertTrue(query.contains("iPhone"))
-        XCTAssertTrue(query.contains("Galaxy"))
-        XCTAssertTrue(query.contains("battery"))
-    }
-
-    func testContextualizationLeavesUnrelatedPromptsAlone() {
-        let history = [
-            ChatMessage(role: .user, text: "Compare the latest iPhone Pro and Galaxy Ultra cameras.")
-        ]
-        XCTAssertEqual(
-            AgentHarness.contextualizedQuery(
-                prompt: "Tell me a joke",
-                history: history,
-                lastEntities: ["iPhone 18 Pro", "Galaxy S26 Ultra"]
-            ),
-            "Tell me a joke"
-        )
-    }
-
     func testResearchPlanParsing() {
         let raw = """
         ```json
@@ -133,34 +58,6 @@ final class AgentHarnessTests: XCTestCase {
         let direct = ResearchPlanner.plan(query: "https://example.com/article")
         XCTAssertEqual(direct.directURL, "https://example.com/article")
         XCTAssertTrue(direct.searches.isEmpty)
-    }
-
-    func testEvidenceBudgetScalesWithContext() {
-        let small = AgentHarness.evidenceBudgetCharacters(
-            contextTokens: 4_096,
-            compact: true,
-            maxOutputTokens: 2048,
-            thinkingBudget: 1024,
-            thinkingEnabled: true
-        )
-        let large = AgentHarness.evidenceBudgetCharacters(
-            contextTokens: 16_384,
-            compact: true,
-            maxOutputTokens: 2048,
-            thinkingBudget: 1024,
-            thinkingEnabled: true
-        )
-        XCTAssertLessThan(small, large)
-        XCTAssertGreaterThanOrEqual(small, 1_200)
-        XCTAssertLessThanOrEqual(large, 7_000)
-    }
-
-    func testCleanedRewrittenQueryStripsFormatting() {
-        XCTAssertEqual(
-            LLMEngine.cleanedRewrittenQuery("Query: **iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications**\nExplanation here"),
-            "iPhone 18 Pro vs Samsung Galaxy S26 Ultra specifications"
-        )
-        XCTAssertNil(LLMEngine.cleanedRewrittenQuery("\n   \n"))
     }
 
     func testCleanEntityDropsInstructionsAndTrailingPunctuation() {

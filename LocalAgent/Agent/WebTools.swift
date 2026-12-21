@@ -1,4 +1,11 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 // MARK: - Search results
 
@@ -329,23 +336,192 @@ enum URLSafety {
         return components.url ?? url
     }
 
-    static func isBlockedHost(_ rawHost: String) -> Bool {
-        var host = rawHost.lowercased()
+    private static func normalizedHost(_ rawHost: String) -> String {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if host.hasPrefix("[") && host.hasSuffix("]") {
             host = String(host.dropFirst().dropLast())
         }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return host
+    }
+
+    static func isIPLiteral(_ rawHost: String) -> Bool {
+        let host = normalizedHost(rawHost)
+        var address4 = in_addr()
+        var address6 = in6_addr()
+        if inet_pton(AF_INET, host, &address4) == 1 { return true }
+        if inet_pton(AF_INET6, host, &address6) == 1 { return true }
+        return parseLooseIPv4(host) != nil
+    }
+
+    static func isBlockedHost(_ rawHost: String) -> Bool {
+        let host = normalizedHost(rawHost)
+        guard !host.isEmpty else { return true }
         if host == "localhost" || host == "0.0.0.0" || host == "::1" || host == "::" { return true }
         if host.hasSuffix(".local") || host.hasSuffix(".localhost") || host.hasSuffix(".internal") || host.hasSuffix(".home.arpa") { return true }
-        if host.hasPrefix("127.") || host.hasPrefix("10.") || host.hasPrefix("192.168.") || host.hasPrefix("169.254.") { return true }
-        if host.hasPrefix("172.") {
-            let parts = host.split(separator: ".")
-            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) { return true }
+
+        if host.contains(":") {
+            if host.contains("%") { return true }
+            var address = in6_addr()
+            guard inet_pton(AF_INET6, host, &address) == 1 else { return true }
+            let bytes = withUnsafeBytes(of: &address) { Array($0) }
+            if isBlockedIPv6(bytes) { return true }
+            if let embedded = embeddedIPv4(from: bytes) {
+                return isBlockedIPv4(embedded)
+            }
+            return false
         }
-        if host.hasPrefix("fc") || host.hasPrefix("fd") || host.hasPrefix("fe80:") {
-            // Unique-local and link-local IPv6 literals.
-            if host.contains(":") { return true }
+
+        if let bytes = parseLooseIPv4(host) {
+            return isBlockedIPv4(bytes)
+        }
+        // Numeric-looking dotted hosts are parsed as IPv4 by URLSession. If a
+        // host only has digits/hex/octal pieces but failed parsing, block it
+        // instead of trusting an ambiguous interpretation.
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        if let last = labels.last, !last.isEmpty, last.allSatisfy({ $0.isNumber || $0 == "x" || $0 == "X" }),
+           labels.allSatisfy({ label in
+               label.allSatisfy { $0.isNumber || $0 == "x" || $0 == "X" || $0 == "a" || $0 == "b" || $0 == "c" || $0 == "d" || $0 == "e" || $0 == "f" }
+           }) {
+            return true
         }
         return false
+    }
+
+    private static func parseLooseIPv4(_ host: String) -> [UInt8]? {
+        guard !host.isEmpty, !host.contains(":") else { return nil }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        guard (1...4).contains(parts.count) else { return nil }
+        var numbers: [UInt64] = []
+        for part in parts {
+            guard !part.isEmpty, let number = parseIPv4Component(part) else { return nil }
+            numbers.append(number)
+        }
+        switch numbers.count {
+        case 1:
+            guard numbers[0] <= 0xFFFF_FFFF else { return nil }
+            return ipv4Bytes(numbers[0])
+        case 2:
+            guard numbers[0] <= 0xFF, numbers[1] <= 0x00FF_FFFF else { return nil }
+            return ipv4Bytes((numbers[0] << 24) | numbers[1])
+        case 3:
+            guard numbers[0] <= 0xFF, numbers[1] <= 0xFF, numbers[2] <= 0xFFFF else { return nil }
+            return ipv4Bytes((numbers[0] << 24) | (numbers[1] << 16) | numbers[2])
+        case 4:
+            guard numbers.allSatisfy({ $0 <= 0xFF }) else { return nil }
+            return numbers.map { UInt8($0) }
+        default:
+            return nil
+        }
+    }
+
+    private static func parseIPv4Component(_ part: String) -> UInt64? {
+        let lower = part.lowercased()
+        if lower.hasPrefix("0x") {
+            let digits = String(lower.dropFirst(2))
+            guard !digits.isEmpty else { return nil }
+            return UInt64(digits, radix: 16)
+        }
+        if lower.count > 1, lower.hasPrefix("0") {
+            return UInt64(String(lower.dropFirst()), radix: 8)
+        }
+        return UInt64(lower, radix: 10)
+    }
+
+    private static func ipv4Bytes(_ value: UInt64) -> [UInt8] {
+        [
+            UInt8((value >> 24) & 0xFF),
+            UInt8((value >> 16) & 0xFF),
+            UInt8((value >> 8) & 0xFF),
+            UInt8(value & 0xFF)
+        ]
+    }
+
+    private static func isBlockedIPv4(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 4 else { return true }
+        let first = bytes[0]
+        let second = bytes[1]
+        if first == 0 || first == 10 || first == 127 { return true }
+        if first == 100, (64...127).contains(Int(second)) { return true }
+        if first == 169, second == 254 { return true }
+        if first == 172, (16...31).contains(Int(second)) { return true }
+        if first == 192, second == 168 { return true }
+        if first == 192, second == 0, bytes[2] == 0 || bytes[2] == 2 { return true }
+        if first == 198, second == 18 || second == 19 { return true }
+        if first == 198, second == 51, bytes[2] == 100 { return true }
+        if first == 203, second == 0, bytes[2] == 113 { return true }
+        if first >= 224 { return true }
+        return false
+    }
+
+    private static func isBlockedIPv6(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 16 else { return true }
+        if bytes.allSatisfy({ $0 == 0 }) { return true }
+        if bytes[0..<15].allSatisfy({ $0 == 0 }), bytes[15] == 1 { return true }
+        if (bytes[0] & 0xFE) == 0xFC { return true }
+        if bytes[0] == 0xFE, (bytes[1] & 0xC0) == 0x80 { return true }
+        if bytes[0] == 0xFF { return true }
+        return false
+    }
+
+    private static func embeddedIPv4(from bytes: [UInt8]) -> [UInt8]? {
+        guard bytes.count == 16 else { return nil }
+        // IPv4-mapped ::ffff:a.b.c.d
+        if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xFF, bytes[11] == 0xFF {
+            return Array(bytes[12..<16])
+        }
+        // IPv4-compatible ::a.b.c.d (deprecated, but still interpreted by some stacks)
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) {
+            return Array(bytes[12..<16])
+        }
+        return nil
+    }
+}
+
+enum NetworkHostResolver {
+    static func addresses(for host: String) async -> [String] {
+        await Task.detached(priority: .userInitiated) {
+            resolveAddresses(host: host)
+        }.value
+    }
+
+    private static func resolveAddresses(host: String) -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        #if canImport(Darwin)
+        hints.ai_socktype = SOCK_STREAM
+        #else
+        hints.ai_socktype = Int32(SOCK_STREAM.rawValue)
+        #endif
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &result) == 0, let first = result else {
+            return []
+        }
+        defer { freeaddrinfo(first) }
+        var addresses: [String] = []
+        var current: UnsafeMutablePointer<addrinfo>? = first
+        while let info = current {
+            var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let status = getnameinfo(
+                info.pointee.ai_addr,
+                info.pointee.ai_addrlen,
+                &buffer,
+                socklen_t(buffer.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            if status == 0 {
+                let address = String(cString: buffer)
+                if !addresses.contains(address) {
+                    addresses.append(address)
+                }
+            }
+            current = info.pointee.ai_next
+        }
+        return addresses
     }
 }
 
@@ -385,6 +561,7 @@ enum PageFetchFormat: String, Equatable, Sendable {
 enum PageFetchError: LocalizedError {
     case invalidURL
     case blockedURL
+    case unresolvedHost
     case unsafeRedirect
     case tooManyRedirects
     case emptyResponse
@@ -399,6 +576,8 @@ enum PageFetchError: LocalizedError {
             return "That is not a valid http(s) URL."
         case .blockedURL:
             return "LocalAgent only fetches public web pages. Localhost, private-network and link-local addresses are blocked."
+        case .unresolvedHost:
+            return "Could not resolve that website's address."
         case .unsafeRedirect:
             return "The page redirected to a blocked or non-web address."
         case .tooManyRedirects:
@@ -417,15 +596,32 @@ enum PageFetchError: LocalizedError {
     }
 }
 
-final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class SafeRedirectDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let maxRedirects: Int
+    private let maximumBytes: Int
+    private let resolveHost: @Sendable (String) async -> [String]
     private var rejected = false
-    private var redirects = 0
     private var exceeded = false
+    private var tooLarge = false
+    private var redirects = 0
+    private var buffer = Data()
+    private var httpResponse: HTTPURLResponse?
+    private var completion: ((Result<(Data, HTTPURLResponse), Error>) -> Void)?
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var finished = false
 
-    init(maxRedirects: Int = 10) {
+    init(
+        maxRedirects: Int = 10,
+        maximumBytes: Int = PageFetcher.maximumBytes,
+        resolveHost: @escaping @Sendable (String) async -> [String] = { host in
+            await NetworkHostResolver.addresses(for: host)
+        }
+    ) {
         self.maxRedirects = maxRedirects
+        self.maximumBytes = maximumBytes
+        self.resolveHost = resolveHost
     }
 
     var didRejectRedirect: Bool {
@@ -440,6 +636,130 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked S
         return exceeded
     }
 
+    func perform(
+        request: URLRequest,
+        configuration: URLSessionConfiguration
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                lock.lock()
+                completion = { result in continuation.resume(with: result) }
+                let newSession = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+                session = newSession
+                let newTask = newSession.dataTask(with: request)
+                task = newTask
+                lock.unlock()
+                newTask.resume()
+            }
+        } onCancel: {
+            self.cancelCurrentTask()
+        }
+    }
+
+    private func cancelCurrentTask() {
+        lock.lock()
+        let currentTask = task
+        lock.unlock()
+        currentTask?.cancel()
+    }
+
+    private func markRejected() {
+        lock.lock()
+        rejected = true
+        lock.unlock()
+    }
+
+    private func finish(_ result: Result<(Data, HTTPURLResponse), Error>) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let callback = completion
+        let activeSession = session
+        completion = nil
+        session = nil
+        task = nil
+        lock.unlock()
+        activeSession?.finishTasksAndInvalidate()
+        callback?(result)
+    }
+
+    private func fail(_ error: Error) {
+        lock.lock()
+        let currentTask = task
+        lock.unlock()
+        currentTask?.cancel()
+        finish(.failure(error))
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            fail(PageFetchError.emptyResponse)
+            return
+        }
+        guard (200...299).contains(http.statusCode) else {
+            completionHandler(.cancel)
+            fail(PageFetchError.httpStatus(http.statusCode))
+            return
+        }
+        if http.expectedContentLength > Int64(maximumBytes) {
+            completionHandler(.cancel)
+            fail(PageFetchError.tooLarge)
+            return
+        }
+        lock.lock()
+        httpResponse = http
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        if buffer.count + data.count > maximumBytes {
+            tooLarge = true
+            lock.unlock()
+            fail(PageFetchError.tooLarge)
+            return
+        }
+        buffer.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            if let urlError = error as? URLError, urlError.code == .cancelled {
+                lock.lock()
+                let hitLimit = tooLarge
+                lock.unlock()
+                finish(.failure(hitLimit ? PageFetchError.tooLarge : CancellationError()))
+            } else {
+                finish(.failure(error))
+            }
+            return
+        }
+        lock.lock()
+        let data = buffer
+        let response = httpResponse
+        lock.unlock()
+        guard let response else {
+            finish(.failure(PageFetchError.emptyResponse))
+            return
+        }
+        finish(.success((data, response)))
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -449,21 +769,39 @@ final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked S
     ) {
         lock.lock()
         redirects += 1
-        if redirects > maxRedirects {
-            exceeded = true
-            lock.unlock()
+        let exceededNow = redirects > maxRedirects
+        if exceededNow { exceeded = true }
+        lock.unlock()
+        if exceededNow {
             completionHandler(nil)
+            finish(.failure(PageFetchError.tooManyRedirects))
             return
         }
-        lock.unlock()
-        let target = request.url?.absoluteString ?? ""
-        if URLSafety.normalizedPublicURL(from: target) == nil {
-            lock.lock()
-            rejected = true
-            lock.unlock()
+        guard let target = request.url,
+              let normalized = URLSafety.normalizedPublicURL(from: target.absoluteString) else {
+            markRejected()
             completionHandler(nil)
-        } else {
-            completionHandler(request)
+            finish(.failure(PageFetchError.unsafeRedirect))
+            return
+        }
+        var safeRequest = request
+        safeRequest.url = normalized
+        let host = normalized.host ?? ""
+        if URLSafety.isIPLiteral(host) {
+            completionHandler(safeRequest)
+            return
+        }
+        let resolver = resolveHost
+        Task { [weak self] in
+            let addresses = await resolver(host)
+            let allowed = !addresses.isEmpty && !addresses.contains(where: { URLSafety.isBlockedHost($0) })
+            if allowed {
+                completionHandler(safeRequest)
+                return
+            }
+            self?.markRejected()
+            completionHandler(nil)
+            self?.finish(.failure(PageFetchError.unsafeRedirect))
         }
     }
 }
@@ -475,13 +813,30 @@ enum PageFetcher {
         urlString: String,
         maxChars: Int = 8000,
         format: PageFetchFormat = .text,
-        timeoutSeconds: TimeInterval = 30
+        timeoutSeconds: TimeInterval = 30,
+        session: URLSession = .shared,
+        resolveHost: (@Sendable (String) async -> [String])? = nil
     ) async throws -> FetchedPage {
         guard let url = URLSafety.normalizedPublicURL(from: urlString) else {
             if urlString.contains("://") {
                 throw PageFetchError.blockedURL
             }
             throw PageFetchError.invalidURL
+        }
+        let resolver: @Sendable (String) async -> [String] = resolveHost ?? { host in
+            await NetworkHostResolver.addresses(for: host)
+        }
+        if let host = url.host, !URLSafety.isIPLiteral(host) {
+            let addresses = await resolver(host)
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            if addresses.isEmpty {
+                throw PageFetchError.unresolvedHost
+            }
+            if addresses.contains(where: { URLSafety.isBlockedHost($0) }) {
+                throw PageFetchError.blockedURL
+            }
         }
         let limit = min(max(maxChars, 1000), 20_000)
         var request = URLRequest(url: url)
@@ -490,18 +845,12 @@ enum PageFetcher {
         request.setValue(acceptHeader(for: format), forHTTPHeaderField: "Accept")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
-        let redirectDelegate = SafeRedirectDelegate()
+        let delegate = SafeRedirectDelegate(resolveHost: resolver)
         do {
-            let (data, response) = try await URLSession.shared.data(for: request, delegate: redirectDelegate)
-            guard !redirectDelegate.didExceedMaxRedirects else {
-                throw PageFetchError.tooManyRedirects
-            }
-            guard !redirectDelegate.didRejectRedirect else {
-                throw PageFetchError.unsafeRedirect
-            }
-            guard let http = response as? HTTPURLResponse else {
-                throw PageFetchError.emptyResponse
-            }
+            let (data, http) = try await delegate.perform(
+                request: request,
+                configuration: session.configuration
+            )
             guard let finalString = http.url?.absoluteString,
                   let finalURL = URLSafety.normalizedPublicURL(from: finalString) else {
                 throw PageFetchError.unsafeRedirect
@@ -512,10 +861,10 @@ enum PageFetcher {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            if redirectDelegate.didExceedMaxRedirects {
+            if delegate.didExceedMaxRedirects {
                 throw PageFetchError.tooManyRedirects
             }
-            if redirectDelegate.didRejectRedirect {
+            if delegate.didRejectRedirect {
                 throw PageFetchError.unsafeRedirect
             }
             if let urlError = error as? URLError, urlError.code == .timedOut {

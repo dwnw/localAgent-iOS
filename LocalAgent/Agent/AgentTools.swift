@@ -39,6 +39,7 @@ struct ToolRuntimeConfig: Sendable {
 final class ToolConfigBox: @unchecked Sendable {
     private let lock = NSLock()
     private var config: ToolRuntimeConfig
+    private var sourceNumbers: [String: Int] = [:]
     private var sourceCounter = 0
 
     init(config: ToolRuntimeConfig) {
@@ -57,16 +58,23 @@ final class ToolConfigBox: @unchecked Sendable {
         return config
     }
 
-    func resetSourceCounter() {
+    /// Seeds source numbering from earlier messages so the same URL keeps its
+    /// citation number and new pages continue monotonically.
+    func resetSourceNumbers(_ seeded: [String: Int]) {
         lock.lock()
-        sourceCounter = 0
+        sourceNumbers = seeded
+        sourceCounter = seeded.values.max() ?? 0
         lock.unlock()
     }
 
-    func nextSourceNumber() -> Int {
+    func sourceNumber(for url: String) -> Int {
         lock.lock()
         defer { lock.unlock() }
+        if let existing = sourceNumbers[url] {
+            return existing
+        }
         sourceCounter += 1
+        sourceNumbers[url] = sourceCounter
         return sourceCounter
     }
 }
@@ -100,6 +108,7 @@ final class ToolEventBus: @unchecked Sendable {
 enum AgentToolPayload: Sendable {
     case object([String: String])
     case results([[String: String]])
+    case search(query: String, results: [[String: String]])
     case research(
         query: String,
         searches: [String],
@@ -127,6 +136,20 @@ enum AgentToolPayload: Sendable {
                 array.append(dictionary)
             }
             return array
+        case .search(let query, let results):
+            var rows: [Any] = []
+            for row in results {
+                var dictionary: [String: Any] = [:]
+                for (key, value) in row {
+                    dictionary[key] = Self.sanitize(value)
+                }
+                rows.append(dictionary)
+            }
+            return [
+                "query": Self.sanitize(query),
+                "note": "Search results are leads only and have no citable source numbers. Use webfetch on a result URL to read it and receive a citable source_number like [1].",
+                "results": rows
+            ]
         case .research(let query, let searches, let aspects, let highlights, let sources):
             var dictionary: [String: Any] = [
                 "query": Self.sanitize(query),
@@ -178,6 +201,15 @@ enum AgentToolPayload: Sendable {
                 let snippet = Self.sanitize(row["snippet"] ?? "")
                 return "\(number). \(title)\n\(url)\n\(snippet)"
             }.joined(separator: "\n\n")
+        case .search(let query, let results):
+            let lines = results.enumerated().map { index, row in
+                let rank = row["rank"] ?? "\(index + 1)"
+                let title = Self.sanitize(row["title"] ?? "")
+                let url = Self.sanitize(row["url"] ?? "")
+                let snippet = Self.sanitize(row["snippet"] ?? "")
+                return "\(rank). \(title)\n\(url)\n\(snippet)"
+            }.joined(separator: "\n\n")
+            return "Search results for \"\(Self.sanitize(query))\" (ranks are not citations):\n\(lines)"
         case .research(_, let searches, let aspects, let highlights, let sources):
             var parts: [String] = []
             if !searches.isEmpty {
@@ -258,7 +290,7 @@ struct AgentToolSpec: Sendable {
     let description: String
     let parametersJSON: String
     let describe: @Sendable ([String: Any]) -> String
-    let run: @Sendable ([String: Any], @escaping @Sendable (String) -> Void) async -> AgentToolResult
+    let run: @Sendable ([String: Any], @escaping @Sendable (String) -> Void) async throws -> AgentToolResult
 
     var definitionJSON: String {
         var parameters: Any = ["type": "object", "properties": [String: Any]()]
@@ -305,7 +337,7 @@ struct AppOpenAPITool: ToolProtocol, Sendable {
             startedAt: startedAt
         ))
 
-        let result = await spec.run(arguments) { [bus, spec, activityID, detail, startedAt] progress in
+        let result = try await spec.run(arguments) { [bus, spec, activityID, detail, startedAt] progress in
             bus.emit(ToolActivity(
                 id: activityID,
                 toolName: spec.name,
@@ -475,12 +507,16 @@ enum AgentToolbox {
                     }.joined(separator: "\n\n")
                     let count = results.count
                     return AgentToolResult(
-                        payload: .results(rows),
+                        payload: .search(query: query, results: rows),
                         resultSummary: "\(count) result\(count == 1 ? "" : "s")",
-                        resultPreview: preview,
+                        resultPreview: preview + "\n\nSearch results are leads only. Fetch a page with webfetch to get a citable source number.",
                         sources: [],
                         isError: false
                     )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+                    throw CancellationError()
                 } catch {
                     return .error("Web search failed: \(error.localizedDescription)")
                 }
@@ -544,16 +580,18 @@ enum AgentToolbox {
                         )
                         await cache.storePage(page, for: urlString, maxChars: maxChars, format: format)
                     }
-                    let sourceNumber = configBox.nextSourceNumber()
+                    let sourceNumber = configBox.sourceNumber(for: page.url.absoluteString)
                     let content = page.text
                     let snippet = content.truncated(to: 180)
                     let source = SourceReference(
                         title: page.title,
                         url: page.url,
-                        snippet: snippet.isEmpty ? nil : snippet
+                        snippet: snippet.isEmpty ? nil : snippet,
+                        number: sourceNumber
                     )
                     let payload = AgentToolPayload.object([
                         "source_number": "\(sourceNumber)",
+                        "citation": "[\(sourceNumber)]",
                         "title": page.title,
                         "url": page.url.absoluteString,
                         "published": page.publishedDate ?? "",
@@ -567,6 +605,10 @@ enum AgentToolbox {
                         sources: [source],
                         isError: false
                     )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+                    throw CancellationError()
                 } catch {
                     return .error("Could not fetch \(urlString): \(error.localizedDescription)")
                 }

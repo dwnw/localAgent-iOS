@@ -467,11 +467,18 @@ final class SettingsStore {
         compactModel: Bool = false
     ) -> String {
         let custom = customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let core = agentModeEnabled ? Self.defaultAgentPrompt : Self.defaultChatPrompt
         let base: String
-        if !custom.isEmpty {
-            base = custom
+        if custom.isEmpty {
+            base = core
         } else {
-            base = agentModeEnabled ? Self.defaultAgentPrompt : Self.defaultChatPrompt
+            base = core + """
+
+
+            ## Additional user instructions
+            Follow these additional instructions from the user when they do not conflict with the tool and safety rules above:
+            \(custom)
+            """
         }
 
         let formatter = DateFormatter()

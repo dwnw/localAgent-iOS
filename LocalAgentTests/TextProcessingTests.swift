@@ -118,6 +118,50 @@ final class TextProcessingTests: XCTestCase {
         XCTAssertFalse(result.text.contains("Specs"))
     }
 
+    func testExtractMarkdownSelectsMainContentAndSkipsBoilerplate() {
+        let html = """
+        <html><head><title>Review</title><style>.x{}</style></head><body>
+        <nav>Home About Contact</nav>
+        <div class="sidebar"><a href="/1">Link one</a><a href="/2">Link two</a><a href="/3">Link three</a></div>
+        <article>
+          <h1>Main Review</h1>
+          <p>Read the <a href="https://example.com/full">full details</a>.</p>
+          <img src="https://example.com/img.png" alt="Product photo">
+          <hr>
+          <p>\(String(repeating: "Detailed analysis sentence. ", count: 20))</p>
+        </article>
+        <footer>Copyright footer</footer>
+        </body></html>
+        """
+        let result = HTMLText.extractMarkdown(from: html, maxLength: 8000)
+        XCTAssertEqual(result.title, "Review")
+        XCTAssertTrue(result.text.contains("# Main Review"))
+        XCTAssertTrue(result.text.contains("[full details](https://example.com/full)"))
+        XCTAssertTrue(result.text.contains("![Product photo](https://example.com/img.png)"))
+        XCTAssertTrue(result.text.contains("---"))
+        XCTAssertFalse(result.text.contains("Link one"))
+        XCTAssertFalse(result.text.contains("Copyright footer"))
+    }
+
+    func testURLSafetyBlocksAlternateIPFormsAndIPv4MappedIPv6() {
+        let blocked = [
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://127.1/",
+            "http://0177.0.0.1/",
+            "http://10.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:7f00:1]/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/"
+        ]
+        for url in blocked {
+            XCTAssertNil(URLSafety.normalizedPublicURL(from: url), "Expected blocked: \(url)")
+        }
+        XCTAssertNotNil(URLSafety.normalizedPublicURL(from: "https://8.8.8.8/"))
+        XCTAssertNotNil(URLSafety.normalizedPublicURL(from: "https://[2606:4700:4700::1111]/"))
+    }
+
     func testTruncateAtBoundary() {
         let text = (1...40).map { "Sentence number \($0) is here." }.joined(separator: " ")
         let truncated = HTMLText.truncateForAgent(text, maxLength: 200)

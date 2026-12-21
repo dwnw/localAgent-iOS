@@ -185,55 +185,64 @@ enum HTMLText {
         return nil
     }
 
+    private struct ContentCandidate {
+        let html: String
+        let text: String
+        let bonus: Double
+    }
+
+    private static func cleanedDocument(_ html: String) -> String {
+        var cleaned = html
+        cleaned = cleaned.removingRegex("<!--.*?-->")
+        cleaned = cleaned.removingRegex("<head\\b[^>]*>.*?</head\\s*>")
+        cleaned = cleaned.removingRegex("<(script|style|noscript|svg|template|canvas|iframe|nav|footer|aside|form|button|dialog|select|option)\\b[^>]*>.*?</\\1\\s*>")
+        return cleaned
+    }
+
+    private static func contentScore(_ candidate: ContentCandidate) -> Double {
+        let fragmentNS = candidate.html as NSString
+        let linkChars = candidate.html.regexMatches("<a\\b[^>]*>.*?</a>").reduce(0) { total, match in
+            let anchor = fragmentNS.substring(with: match.range)
+            return total + stripTags(anchor).count
+        }
+        let density = Double(linkChars) / Double(max(1, candidate.text.count))
+        let penalty = min(0.75, density * 1.1)
+        let lines = candidate.text.split(separator: "\n").count
+        let base = Double(candidate.text.count) * (1.0 - penalty) + Double(lines) * 25.0
+        return max(0, base * candidate.bonus)
+    }
+
+    private static func bestContentHTML(from cleaned: String) -> String? {
+        let ns = cleaned as NSString
+        var candidates: [ContentCandidate] = []
+        for match in cleaned.regexMatches("<article\\b[^>]*>.*?</article>") {
+            let fragment = ns.substring(with: match.range)
+            let text = stripTags(fragment)
+            if !text.isEmpty { candidates.append(ContentCandidate(html: fragment, text: text, bonus: 1.25)) }
+        }
+        if let main = cleaned.firstRegexGroup("<main\\b[^>]*>(.*?)</main>") {
+            let text = stripTags(main)
+            if !text.isEmpty { candidates.append(ContentCandidate(html: main, text: text, bonus: 1.20)) }
+        }
+        if let body = cleaned.firstRegexGroup("<body\\b[^>]*>(.*?)</body>") {
+            let text = stripTags(body)
+            if !text.isEmpty { candidates.append(ContentCandidate(html: body, text: text, bonus: 1.0)) }
+        } else {
+            let text = stripTags(cleaned)
+            if !text.isEmpty { candidates.append(ContentCandidate(html: cleaned, text: text, bonus: 0.9)) }
+        }
+        return candidates.max { contentScore($0) < contentScore($1) }?.html
+    }
+
     /// Extracts the main readable text from a full HTML document. Scores every
     /// `<article>` and `<main>` candidate (not just the first one) and penalizes
     /// link-heavy blocks, so teaser cards and navigation menus do not crowd out
     /// the actual article.
     static func extractReadableText(from html: String, maxLength: Int = 8000) -> (title: String?, text: String) {
         let title = extractTitle(from: html)
-        var cleaned = html
-        cleaned = cleaned.removingRegex("<!--.*?-->")
-        cleaned = cleaned.removingRegex("<(script|style|noscript|svg|template|canvas|iframe|nav|footer|aside|form|button|dialog|select|option)\\b[^>]*>.*?</\\1\\s*>")
-        let ns = cleaned as NSString
-
-        struct Candidate {
-            let html: String
-            let text: String
-            let bonus: Double
-        }
-
-        var candidates: [Candidate] = []
-        for match in cleaned.regexMatches("<article\\b[^>]*>.*?</article>") {
-            let fragment = ns.substring(with: match.range)
-            let text = stripTags(fragment)
-            if !text.isEmpty { candidates.append(Candidate(html: fragment, text: text, bonus: 1.15)) }
-        }
-        if let main = cleaned.firstRegexGroup("<main\\b[^>]*>(.*?)</main>") {
-            let text = stripTags(main)
-            if !text.isEmpty { candidates.append(Candidate(html: main, text: text, bonus: 1.10)) }
-        }
-        if let body = cleaned.firstRegexGroup("<body\\b[^>]*>(.*?)</body>") {
-            let text = stripTags(body)
-            if !text.isEmpty { candidates.append(Candidate(html: body, text: text, bonus: 1.0)) }
-        } else {
-            let text = stripTags(cleaned)
-            if !text.isEmpty { candidates.append(Candidate(html: cleaned, text: text, bonus: 0.9)) }
-        }
-
-        func score(_ candidate: Candidate) -> Double {
-            let fragmentNS = candidate.html as NSString
-            let linkChars = candidate.html.regexMatches("<a\\b[^>]*>.*?</a>").reduce(0) { total, match in
-                let anchor = fragmentNS.substring(with: match.range)
-                return total + stripTags(anchor).count
-            }
-            let density = Double(linkChars) / Double(max(1, candidate.text.count))
-            let penalty = min(0.75, density * 1.1)
-            let lines = candidate.text.split(separator: "\n").count
-            let base = Double(candidate.text.count) * (1.0 - penalty) + Double(lines) * 25.0
-            return max(0, base * candidate.bonus)
-        }
-
-        var text = candidates.max { score($0) < score($1) }?.text ?? ""
+        let cleaned = cleanedDocument(html)
+        let contentHTML = bestContentHTML(from: cleaned) ?? cleaned
+        var text = stripTags(contentHTML)
 
         if text.count < 250, let description = extractMetaDescription(from: html) {
             if description.count > text.count {
@@ -341,10 +350,9 @@ enum HTMLText {
     /// markdown format, preserving headings, links, lists and tables.
     static func extractMarkdown(from html: String, maxLength: Int = 8000) -> (title: String?, text: String) {
         let title = extractTitle(from: html)
-        var markdown = html
-        markdown = markdown.removingRegex("<!--.*?-->")
-        markdown = markdown.removingRegex("<head\\b[^>]*>.*?</head\\s*>")
-        markdown = markdown.removingRegex("<(script|style|noscript|svg|template|canvas|iframe|nav|footer|aside|form|button|dialog|select|option)\\b[^>]*>.*?</\\1\\s*>")
+        let cleaned = cleanedDocument(html)
+        let contentHTML = bestContentHTML(from: cleaned) ?? cleaned
+        var markdown = contentHTML
         markdown = replacingMatches(in: markdown, pattern: "<table\\b[^>]*>.*?</table\\s*>") { groups in
             guard let table = markdownTable(from: groups[0]) else { return "\n\n" }
             return "\n\n\(table)\n\n"
@@ -375,9 +383,17 @@ enum HTMLText {
         markdown = replacingMatches(in: markdown, pattern: "<code\\b[^>]*>(.*?)</code\\s*>") { groups in
             "`\(markdownInline(groups[1]))`"
         }
+        markdown = replacingMatches(in: markdown, pattern: "<img\\b[^>]*>") { groups in
+            let tag = groups[0]
+            let alt = tag.firstRegexGroup("\\balt\\s*=\\s*[\"']([^\"']*)[\"']") ?? ""
+            let src = tag.firstRegexGroup("\\bsrc\\s*=\\s*[\"']([^\"']+)[\"']") ?? ""
+            guard !src.isEmpty else { return "" }
+            return "![\(decodeEntities(alt).trimmed)](\(decodeEntities(src).trimmed))"
+        }
         markdown = markdown.replacingRegex("<li\\b[^>]*>", with: "\n- ")
         markdown = markdown.replacingRegex("</li\\s*>", with: "")
         markdown = markdown.replacingRegex("<br\\s*/?>", with: "\n")
+        markdown = markdown.replacingRegex("<hr\\s*/?>", with: "\n\n---\n\n")
         markdown = markdown.replacingRegex("<blockquote\\b[^>]*>", with: "\n> ")
         markdown = markdown.replacingRegex("</(p|div|section|article|header|main|ul|ol|blockquote|tr|figure|figcaption)\\s*>", with: "\n\n")
         markdown = markdown.replacingRegex("<[^>]+>", with: "")

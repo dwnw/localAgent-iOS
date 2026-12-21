@@ -108,6 +108,9 @@ struct AgentSettingsSection: View {
                 Text(settings.agentModeEnabled
                      ? "The model can search the web, read pages and check the time. Only those requests leave your device."
                      : "Web tools are off. The model can chat and reason, but cannot search or read pages.")
+                if settings.agentModeEnabled && !app.selectedModelSupportsTools {
+                    Text("\(app.selectedModel.shortName) does not support tool calling, so web tools are unavailable for this model.")
+                }
                 Text(settings.searchProvider.footnote)
                 if let signup = settings.searchProvider.signupURL {
                     Link("Get a \(settings.searchProvider.title) API key", destination: signup)
@@ -353,7 +356,7 @@ struct SystemPromptView: View {
             Theme.groupedBackground.ignoresSafeArea()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Leave this empty to use LocalAgent's built-in prompt (recommended). Your text replaces the base prompt; the current date and conversation memory are still added automatically.")
+                    Text("Leave this empty to use LocalAgent's built-in prompt (recommended). Your text is added as extra instructions on top of the built-in prompt, so tool and safety rules stay intact. The current date and conversation memory are still added automatically.")
                         .font(.footnote)
                         .foregroundStyle(Theme.secondaryLabel)
                         .lineSpacing(2)

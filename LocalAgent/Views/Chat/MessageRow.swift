@@ -762,7 +762,7 @@ struct SourcesSection: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "globe")
                                     .font(.system(size: 10, weight: .medium))
-                                Text(source.domain)
+                                Text(sourceLabel(source))
                                     .font(.caption.weight(.medium))
                                     .lineLimit(1)
                             }
@@ -780,6 +780,13 @@ struct SourcesSection: View {
                 .padding(.vertical, 1)
             }
         }
+    }
+
+    private func sourceLabel(_ source: SourceReference) -> String {
+        if let number = source.number {
+            return "[\(number)] \(source.domain)"
+        }
+        return source.domain
     }
 }
 

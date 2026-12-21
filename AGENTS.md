@@ -37,18 +37,17 @@ CI is `.github/workflows/ios.yml` (runs on `macos-26`): pushes to `main` build t
 LocalAgent/
   App/
     LocalAgentApp.swift     App entry point
-    AppModel.swift          Main app state, chat orchestration, research harness integration, verification/repair
+    AppModel.swift          Main app state, chat orchestration, compaction, edit/retry, diagnostics
     RootView.swift          Navigation stack (Chat root; Models/Settings pushed)
   Agent/
-    AgentHarness.swift      Research routing, evidence/answer verification helpers, evidence prompt builder
     AgentTools.swift        Tool schemas, ToolProtocol bridge, structured payloads, tool activity bus
-    ResearchService.swift   Multi-round research engine: model planner loop, search/fetch, ranking, extraction, cache
-    WebTools.swift          Search providers (DuckDuckGo/Brave/Tavily), page fetcher, redirect/URL safety
+    ResearchService.swift   Multi-round research engine: Settings diagnostic planner loop, search/fetch, ranking, extraction, cache
+    WebTools.swift          Search providers (DuckDuckGo/Brave/Tavily), streaming page fetcher, redirect/URL/DNS safety
   Models/
     ModelCatalog.swift      Built-in model catalog, compatibility heuristics, formatting
     ChatModels.swift        Chat transcript/session models, ChatStore persistence
   Services/
-    LLMEngine.swift         LiteRT-LM engine/conversation lifecycle, streaming, tool loops, planner/rewriter/verifier helpers
+    LLMEngine.swift         LiteRT-LM engine/conversation lifecycle, streaming, manual tool loop, planner diagnostics
     ModelManager.swift      Resumable downloads, Hugging Face link imports, bundle inspection
     ModelStorage.swift      Application Support/Caches paths, install/delete/resume data
     SettingsStore.swift     Persisted app + per-model settings, system prompts
@@ -71,12 +70,12 @@ LocalAgentTests/            XCTest unit tests (parser, tools/harness, persistenc
 
 The primary agent flow follows the opencode/Codex/Claude Code manual tool-calling loop, not automatic runtime tool calling:
 
-1. `LLMEngine.streamTurn` creates a `Conversation` with `automaticToolCalling: false` and the tool schemas (`AgentToolbox.makeSpecs`: `websearch`, `webfetch`, `todowrite`, `current_datetime`). It streams one model round, collects any `ToolCall`s, executes them through `AppOpenAPITool`, appends `Content.toolResponse` messages with role `.tool`, and loops until the model finishes without tool calls.
-2. Loop safety matches real harnesses: `MAX_STEPS = 25`, consecutive identical tool-call detection (doom-loop error response and abort), cancellation marks running tools failed, and tool outputs are bounded (`webfetch` up to ~7K chars based on context, `websearch` top results compact).
-3. `websearch` and `webfetch` mirror opencode's built-ins: `websearch` returns ranked title/URL/snippet results; `webfetch` returns cleaned readable text (table preservation via `HTMLText.extractTables`) and assigns a monotonic `source_number` per turn for citations. `todowrite` stores a structured multi-step task list; `current_datetime` supplies local time. Tool activities (input/output/sources/status) stream live into the assistant message.
-4. The main agent can call multiple tools across steps and answers only after inspecting results. `AgentHarness.modelPrompt` is a simple pass-through unless legacy research evidence is provided; there is no hidden keyword router or automatic pre-research in the primary turn path.
-5. Context management: chat compaction exists in `AppModel` (with automatic compaction after a turn near 85% context); persisted transcript excludes transient tool payloads. `ResearchService` / `ResearchPlanner` remain for the Settings deep-research diagnostic and unit-test fixtures, not for normal agent turns.
-6. System prompt (`SettingsStore.defaultAgentPrompt`) documents the tools, multi-step web research, `todowrite`, numbered `webfetch` citations, concrete comparison tables, untrusted web content, and never inventing facts.
+1. `LLMEngine.streamTurn` creates a `Conversation` with `automaticToolCalling: false` and the tool schemas (`AgentToolbox.makeSpecs`: `websearch`, `webfetch`, `todowrite`, `current_datetime`) when the loaded model supports tool calling. It streams one model round, collects any `ToolCall`s, executes them through `AppOpenAPITool`, appends `Content.toolResponse` messages with role `.tool`, and loops until the model finishes without tool calls.
+2. Loop safety includes `MAX_STEPS = 25`, consecutive and non-consecutive identical tool-call detection (doom-loop error response and abort), per-turn tool-call/fetch/search/character budgets, cancellation propagation, and context-bounded tool outputs.
+3. `websearch` and `webfetch` mirror opencode's built-ins: `websearch` returns ranked title/URL/snippet results marked as non-citations; `webfetch` returns cleaned Markdown/text/HTML and assigns stable `source_number` citations seeded from earlier chat sources. `todowrite` stores a structured multi-step task list; `current_datetime` supplies local time. Tool activities stream live into the assistant message.
+4. The main agent can call multiple tools across steps and answers only after inspecting results. There is no hidden keyword router or automatic pre-research in the primary turn path.
+5. Context management: chat compaction in `AppModel` merges older turns into memory while keeping recent turns raw; context estimates include system prompt, replayed history, tool schemas, and tool results. `ResearchService` / `ResearchPlanner` remain for the Settings deep-research diagnostic and unit-test fixtures, not for normal agent turns.
+6. System prompt (`SettingsStore.defaultAgentPrompt`) documents the tools, multi-step web research, `todowrite`, numbered `webfetch` citations, concrete comparison tables, untrusted web content, and never inventing facts. Custom user instructions are appended without replacing these core rules.
 
 When changing agent/research behavior, preserve:
 - structured tool payloads (`AgentTools.swift` / `AgentToolPayload`) for Gemma 4's template,
@@ -91,7 +90,7 @@ When changing agent/research behavior, preserve:
 - The main `Conversation` uses `automaticToolCalling: false` so `LLMEngine` drives the opencode-style tool loop manually. Tools conform to `ToolProtocol` via `AppOpenAPITool` and return real dictionaries/arrays (not JSON strings) so Gemma's chat template renders structured `response:tool{...}` fields.
 - `ResearchService` temporary model calls (legacy diagnostic/planner/verifier helpers) use separate short-lived `Conversation`s; never mutate the active chat conversation for these calls.
 - Gemma 4 bundles are GPU-only (`*-gpu.litertlm`); Simulator and CPU mode cannot load them. Do not remove advisories or block users based on RAM—heuristics are advisory only.
-- Context is dynamic up to bundle/catalog max (Gemma 4 catalog max 128K, default 16K/8K). Evidence budgets scale with active context (`AgentHarness.evidenceBudgetCharacters`).
+- Context is dynamic up to bundle/catalog max (Gemma 4 catalog max 128K, default 16K/8K). Live estimates and per-turn tool-output budgets scale with active context.
 
 ### Persistence / settings
 
