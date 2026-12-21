@@ -118,6 +118,74 @@ final class TextProcessingTests: XCTestCase {
         XCTAssertFalse(result.text.contains("Specs"))
     }
 
+    func testExtractMarkdownStructuredComparisonSelectsMentionedProducts() {
+        let html = """
+        <div class="backport-group compare-section">
+          <div class="backport-row">
+            <div data-type="products" class="cell-item"><div data-store-value="">iPhone 15</div></div>
+            <div data-type="products" class="cell-item"><div data-store-value="">iPhone 16</div></div>
+            <div data-type="products" class="cell-item"><div data-store-value="">iPhone 17</div></div>
+          </div>
+          <div class="backport-row">
+            <div data-type="features"><div data-store-value="">Processor: Chip</div></div>
+            <div class="cell-item"><div data-store-value="">A16</div></div>
+            <div class="cell-item"><div data-store-value="">A18</div></div>
+            <div class="cell-item"><div data-store-value="">A19</div></div>
+          </div>
+          <div class="backport-row">
+            <div data-type="features"><div data-store-value="">Battery: Playback</div></div>
+            <div class="cell-item"><div data-store-value="">20 hours</div></div>
+            <div class="cell-item"><div data-store-value="">22 hours</div></div>
+            <div class="cell-item"><div data-store-value="">26 hours</div></div>
+          </div>
+          <div class="backport-row">
+            <div data-type="features"><div data-store-value="">Price</div></div>
+            <div class="cell-item"><div data-store-value="">{IPHONE15}From $price.display.smart</div></div>
+            <div class="cell-item"><div data-store-value="">{IPHONE16}From $price.display.smart</div></div>
+            <div class="cell-item"><div data-store-value="">{IPHONE17}From $price.display.smart</div></div>
+          </div>
+        </div>
+        """
+        let result = HTMLText.extractMarkdown(
+            from: html,
+            maxLength: 2000,
+            focusQuery: "Compare the iPhone 15 and iPhone 16 base models"
+        )
+        XCTAssertTrue(result.text.contains("| Feature | iPhone 15 | iPhone 16 |"))
+        XCTAssertTrue(result.text.contains("| Processor: Chip | A16 | A18 |"))
+        XCTAssertTrue(result.text.contains("| Battery: Playback | 20 hours | 22 hours |"))
+        XCTAssertFalse(result.text.contains("iPhone 17"))
+        XCTAssertFalse(result.text.contains("$price"))
+    }
+
+    func testExtractMarkdownKeepsKeySpecsWhenTrimmingLargeSpecTables() {
+        let filler = (1...80).map { "4G bands: 1, 2, 3, 4, 5, 6, 7, 8, 9, \($0) - A\($0)" }
+            .joined(separator: "</td></tr><tr><td>")
+        let html = """
+        <html><body>
+        <nav>Home Compare News</nav>
+        <article><h1>Phone comparison</h1>
+        <table>
+        <tr><th>Display</th><th>6.1 inch OLED</th><th>6.3 inch OLED</th></tr>
+        <tr><td>Processor</td><td>A16 chip</td><td>A18 chip</td></tr>
+        <tr><td>Camera</td><td>48 MP</td><td>48 MP</td></tr>
+        <tr><td>Battery</td><td>3349 mAh</td><td>3561 mAh</td></tr>
+        <tr><td>Network</td><td>\(filler)</td><td>\(filler)</td></tr>
+        </table>
+        <p><a href="/rivals">Popular rivals</a></p>
+        </article>
+        <footer>Copyright</footer>
+        </body></html>
+        """
+        let result = HTMLText.extractMarkdown(from: html, maxLength: 1200)
+        XCTAssertTrue(result.text.contains("Processor"))
+        XCTAssertTrue(result.text.contains("A18"))
+        XCTAssertTrue(result.text.contains("Camera"))
+        XCTAssertTrue(result.text.contains("Battery"))
+        XCTAssertFalse(result.text.contains("Copyright"))
+        XCTAssertFalse(result.text.contains("Popular rivals"))
+    }
+
     func testExtractMarkdownSelectsMainContentAndSkipsBoilerplate() {
         let html = """
         <html><head><title>Review</title><style>.x{}</style></head><body>

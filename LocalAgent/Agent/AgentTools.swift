@@ -14,6 +14,11 @@ struct ToolRuntimeConfig: Sendable {
     var maxOutputTokens: Int
     var thinkingBudget: Int
     var thinkingEnabled: Bool
+    /// Recent conversation context used by page extraction to keep relevant
+    /// columns/sections and prioritize matching table rows.
+    var focusQuery: String
+    /// Remaining tool-output characters available in the current turn.
+    var remainingToolCharacters: Int
 
     init(
         provider: SearchProvider,
@@ -23,7 +28,9 @@ struct ToolRuntimeConfig: Sendable {
         contextLimit: Int = 16_384,
         maxOutputTokens: Int = 2048,
         thinkingBudget: Int = 1024,
-        thinkingEnabled: Bool = false
+        thinkingEnabled: Bool = false,
+        focusQuery: String = "",
+        remainingToolCharacters: Int = 0
     ) {
         self.provider = provider
         self.braveAPIKey = braveAPIKey
@@ -33,6 +40,8 @@ struct ToolRuntimeConfig: Sendable {
         self.maxOutputTokens = maxOutputTokens
         self.thinkingBudget = thinkingBudget
         self.thinkingEnabled = thinkingEnabled
+        self.focusQuery = focusQuery
+        self.remainingToolCharacters = remainingToolCharacters
     }
 }
 
@@ -56,6 +65,18 @@ final class ToolConfigBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return config
+    }
+
+    func updateFocusQuery(_ query: String) {
+        lock.lock()
+        config.focusQuery = query
+        lock.unlock()
+    }
+
+    func updateRemainingToolCharacters(_ count: Int) {
+        lock.lock()
+        config.remainingToolCharacters = max(0, count)
+        lock.unlock()
     }
 
     /// Seeds source numbering from earlier messages so the same URL keeps its
@@ -531,7 +552,7 @@ enum AgentToolbox {
             name: "webfetch",
             displayName: "Fetch URL",
             iconName: "doc.text.magnifyingglass",
-            description: "Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML. Markdown is the default.\n\nUse a more targeted tool when one is available. This tool is read-only. Results include a source_number for citing fetched pages like [1].",
+            description: "Fetch content from an HTTP or HTTPS URL and return cleaned main content as markdown (default), text, or HTML. Markdown preserves headings, lists, tables and comparison columns and prioritizes the parts relevant to the conversation.\n\nUse a more targeted tool when one is available. This tool is read-only. Results include a source_number for citing fetched pages like [1].",
             parametersJSON: """
             {
               "type": "object",
@@ -565,20 +586,37 @@ enum AgentToolbox {
                 progress("Fetching \(urlString.truncated(to: 80))…")
                 let config = configBox.current()
                 let contextLimit = max(2048, config.contextLimit)
-                let maxChars = min(7000, max(2400, contextLimit / 3))
+                let baseMaxChars = min(14_000, max(3_000, contextLimit * 3 / 2))
+                let remainingCharacters = config.remainingToolCharacters
+                let maxChars = remainingCharacters > 0
+                    ? max(1_200, min(baseMaxChars, remainingCharacters - 140))
+                    : baseMaxChars
+                let focusQuery = config.focusQuery
                 let cache = ResearchCache.shared
                 do {
                     let page: FetchedPage
-                    if let cached = await cache.page(for: urlString, maxChars: maxChars, format: format) {
+                    if let cached = await cache.page(
+                        for: urlString,
+                        maxChars: maxChars,
+                        format: format,
+                        focusQuery: focusQuery
+                    ) {
                         page = cached
                     } else {
                         page = try await PageFetcher.fetch(
                             urlString: urlString,
                             maxChars: maxChars,
                             format: format,
-                            timeoutSeconds: TimeInterval(timeout)
+                            timeoutSeconds: TimeInterval(timeout),
+                            focusQuery: focusQuery
                         )
-                        await cache.storePage(page, for: urlString, maxChars: maxChars, format: format)
+                        await cache.storePage(
+                            page,
+                            for: urlString,
+                            maxChars: maxChars,
+                            format: format,
+                            focusQuery: focusQuery
+                        )
                     }
                     let sourceNumber = configBox.sourceNumber(for: page.url.absoluteString)
                     let content = page.text

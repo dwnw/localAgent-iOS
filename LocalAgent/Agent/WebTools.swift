@@ -814,6 +814,7 @@ enum PageFetcher {
         maxChars: Int = 8000,
         format: PageFetchFormat = .text,
         timeoutSeconds: TimeInterval = 30,
+        focusQuery: String = "",
         session: URLSession = .shared,
         resolveHost: (@Sendable (String) async -> [String])? = nil
     ) async throws -> FetchedPage {
@@ -855,7 +856,16 @@ enum PageFetcher {
                   let finalURL = URLSafety.normalizedPublicURL(from: finalString) else {
                 throw PageFetchError.unsafeRedirect
             }
-            return try process(data: data, http: http, finalURL: finalURL, rawText: decodeText(data), limit: limit, format: format)
+            let effectiveFocus = effectiveFocusQuery(base: focusQuery, url: finalURL)
+            return try process(
+                data: data,
+                http: http,
+                finalURL: finalURL,
+                rawText: decodeText(data),
+                limit: limit,
+                format: format,
+                focusQuery: effectiveFocus
+            )
         } catch let error as PageFetchError {
             throw error
         } catch is CancellationError {
@@ -885,7 +895,33 @@ enum PageFetcher {
         }
     }
 
-    private static func process(data: Data, http: HTTPURLResponse, finalURL: URL, rawText: String, limit: Int, format: PageFetchFormat) throws -> FetchedPage {
+    private static func effectiveFocusQuery(base: String, url: URL) -> String {
+        var parts: [String] = []
+        let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { parts.append(trimmed) }
+        if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
+            for item in items where ["modellist", "models", "model"].contains(item.name.lowercased()) {
+                if let value = item.value, !value.isEmpty {
+                    parts.append(
+                        value
+                            .replacingOccurrences(of: ",", with: " ")
+                            .replacingOccurrences(of: "-", with: " ")
+                    )
+                }
+            }
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private static func process(
+        data: Data,
+        http: HTTPURLResponse,
+        finalURL: URL,
+        rawText: String,
+        limit: Int,
+        format: PageFetchFormat,
+        focusQuery: String
+    ) throws -> FetchedPage {
         guard (200...299).contains(http.statusCode) else {
             throw PageFetchError.httpStatus(http.statusCode)
         }
@@ -914,23 +950,33 @@ enum PageFetcher {
                     publishedDate: publishedDate
                 )
             case .markdown:
-                let extracted = HTMLText.extractMarkdown(from: rawText, maxLength: limit)
+                let extracted = HTMLText.extractMarkdown(
+                    from: rawText,
+                    maxLength: limit,
+                    focusQuery: focusQuery
+                )
                 return FetchedPage(
                     title: title,
                     url: finalURL,
                     text: extracted.text,
                     contentType: "text/html",
-                    truncated: extracted.text.contains("[Content truncated at"),
+                    truncated: extracted.text.contains("[Content truncated at")
+                        || extracted.text.contains("[Content trimmed to"),
                     publishedDate: publishedDate
                 )
             case .text:
-                let extracted = HTMLText.extractReadableText(from: rawText, maxLength: limit)
+                let extracted = HTMLText.extractReadableText(
+                    from: rawText,
+                    maxLength: limit,
+                    focusQuery: focusQuery
+                )
                 return FetchedPage(
                     title: title,
                     url: finalURL,
                     text: extracted.text,
                     contentType: "text/html",
-                    truncated: extracted.text.contains("[Content truncated at"),
+                    truncated: extracted.text.contains("[Content truncated at")
+                        || extracted.text.contains("[Content trimmed to"),
                     publishedDate: publishedDate
                 )
             }

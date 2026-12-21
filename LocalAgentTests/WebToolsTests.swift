@@ -50,6 +50,56 @@ final class WebToolsTests: XCTestCase {
         XCTAssertFalse(page.text.contains("Foot"))
     }
 
+    func testPageFetcherPassesFocusQueryToComparisonExtraction() async throws {
+        WebFetchMockURLProtocol.handler = { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/html; charset=utf-8"]
+            )!
+            let html = """
+            <div class="backport-group compare-section">
+              <div class="backport-row">
+                <div data-type="products" class="cell-item"><div data-store-value="">iPhone 15</div></div>
+                <div data-type="products" class="cell-item"><div data-store-value="">iPhone 16</div></div>
+                <div data-type="products" class="cell-item"><div data-store-value="">iPhone 17</div></div>
+              </div>
+              <div class="backport-row">
+                <div data-type="features"><div data-store-value="">Processor: Chip</div></div>
+                <div class="cell-item"><div data-store-value="">A16</div></div>
+                <div class="cell-item"><div data-store-value="">A18</div></div>
+                <div class="cell-item"><div data-store-value="">A19</div></div>
+              </div>
+              <div class="backport-row">
+                <div data-type="features"><div data-store-value="">Battery: Playback</div></div>
+                <div class="cell-item"><div data-store-value="">20 hours</div></div>
+                <div class="cell-item"><div data-store-value="">22 hours</div></div>
+                <div class="cell-item"><div data-store-value="">26 hours</div></div>
+              </div>
+              <div class="backport-row">
+                <div data-type="features"><div data-store-value="">Camera</div></div>
+                <div class="cell-item"><div data-store-value="">48MP</div></div>
+                <div class="cell-item"><div data-store-value="">48MP</div></div>
+                <div class="cell-item"><div data-store-value="">48MP</div></div>
+              </div>
+            </div>
+            """
+            return (response, Data(html.utf8))
+        }
+        let page = try await PageFetcher.fetch(
+            urlString: "https://www.apple.com/iphone/compare/?modelList=iphone-15,iphone-16",
+            maxChars: 4000,
+            format: .markdown,
+            focusQuery: "Compare the iPhone 15 and iPhone 16 base models",
+            session: mockSession(),
+            resolveHost: { _ in ["93.184.216.34"] }
+        )
+        XCTAssertTrue(page.text.contains("| Feature | iPhone 15 | iPhone 16 |"))
+        XCTAssertTrue(page.text.contains("| Processor: Chip | A16 | A18 |"))
+        XCTAssertFalse(page.text.contains("iPhone 17"))
+    }
+
     func testPageFetcherBlocksHostResolvingToPrivateAddress() async {
         WebFetchMockURLProtocol.handler = { _ in
             XCTFail("Network request should not run for a blocked host")

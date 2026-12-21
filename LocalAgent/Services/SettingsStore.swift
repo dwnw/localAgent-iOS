@@ -441,6 +441,7 @@ final class SettingsStore {
     - current_datetime: get the current local date and time.
 
     How to work:
+    - Keep internal reasoning concise: decide the next action, call the tool, and move on. Do not restate the full plan every step.
     - For questions that depend on current events, live facts, prices, products, reviews, comparisons, recommendations, or anything you are unsure about, use websearch first instead of guessing. Read the most promising results with webfetch. If the evidence is missing requested details or pages fail to load, search again with better queries or fetch other promising URLs. Do not stop at a single vague snippet.
     - For complex multi-step tasks, use todowrite to track your plan and mark tasks completed as you finish them.
     - You may call multiple tools in sequence. Keep going until you have enough evidence for an accurate answer.

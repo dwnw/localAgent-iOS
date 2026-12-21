@@ -105,14 +105,12 @@ final class LLMEngine {
     )
 
     init() {
-        // LiteRT-LM strips reasoning-channel content from the KV cache after
-        // every reply by default. That rewinds and re-prefills the previous
-        // turn in the background, which makes the next follow-up sit on
-        // "Prefilling…" while it catches up. Keeping reasoning tokens in the
-        // KV cache avoids that extra prefill; context compaction handles the
-        // slightly faster context growth.
+        // Keep old reasoning-channel content out of the KV cache between model
+        // rounds and turns. Otherwise a previous "tool budget full" thought
+        // leaks into the next round/follow-up and consumes context or derails
+        // the next answer even though the visible assistant message is clean.
         ExperimentalFlags.optIntoExperimentalAPIs()
-        ExperimentalFlags.filterChannelContentFromKvCache = false
+        ExperimentalFlags.filterChannelContentFromKvCache = true
     }
 
     var readyModelID: String? {
@@ -636,8 +634,10 @@ final class LLMEngine {
                     return
                 }
                 do {
+                    let turnFocusQuery = Self.focusQuery(for: chat, prompt: prompt)
                     self.configBox.resetSourceNumbers(Self.seededSourceNumbers(from: chat))
                     var activeConversation = try await self.makeConversation(chat: chat, settings: settings)
+                    self.configBox.updateFocusQuery(turnFocusQuery)
                     self.toolBus.setHandler { activity in
                         continuation.yield(.tool(activity))
                     }
@@ -646,6 +646,7 @@ final class LLMEngine {
                     let specs = self.activeToolSpecs
                     let startedAt = Date()
                     let runtime = self.runtimeSettings(settings)
+                    let maxOutputTokensPerRound = self.effectiveMaxOutputTokens(settings: settings)
                     let activeContextLimit = self.contextLimit > 0
                         ? self.contextLimit
                         : max(2048, runtime.contextTokens)
@@ -712,6 +713,7 @@ final class LLMEngine {
                     var totalToolResultCharacters = 0
                     var blockedToolCalls = 0
                     var hitDoomLoop = false
+                    var finalRoundCompletionTokens = 0
 
                     while step < maxSteps {
                         if Task.isCancelled { break }
@@ -772,7 +774,13 @@ final class LLMEngine {
                                     additionalMessages: turnHistory,
                                     forceFresh: true
                                 )
-                                // resetConversation clears the bus handler.
+                                // resetConversation clears the bus handler and
+                                // rebuilds ToolRuntimeConfig, so restore the
+                                // current turn's focus and remaining budget.
+                                self.configBox.updateFocusQuery(turnFocusQuery)
+                                self.configBox.updateRemainingToolCharacters(
+                                    max(0, toolResultCharacterBudget - totalToolResultCharacters)
+                                )
                                 self.toolBus.setHandler { activity in
                                     continuation.yield(.tool(activity))
                                 }
@@ -789,7 +797,7 @@ final class LLMEngine {
                             do {
                                 let stream = activeConversation.sendMessageStream(
                                     nextMessage,
-                                    maxOutputTokens: self.effectiveMaxOutputTokens(settings: settings),
+                                    maxOutputTokens: maxOutputTokensPerRound,
                                     thinkingConfig: self.messageThinkingConfig(settings: settings)
                                 )
                                 for try await chunk in stream {
@@ -884,6 +892,7 @@ final class LLMEngine {
                         turnHistory.append(nextMessage)
                         guard !stepToolCalls.isEmpty else {
                             finishReason = stepFinishReason ?? "stop"
+                            finalRoundCompletionTokens = roundCompletionTokens
                             break
                         }
                         if let assistantReplay = Self.replayAssistantMessage(
@@ -943,7 +952,7 @@ final class LLMEngine {
                                 budgetMessage = "Web-search budget reached (\(maxWebSearchCalls) searches for this turn). Use existing results, fetch a promising URL, or answer."
                             } else if call.name == "webfetch", toolCount >= maxWebFetchCalls {
                                 budgetMessage = "Page-fetch budget reached (\(maxWebFetchCalls) pages for this turn). Answer with the evidence already gathered."
-                            } else if totalToolResultCharacters >= toolResultCharacterBudget {
+                            } else if toolResultCharacterBudget - totalToolResultCharacters <= 300 {
                                 budgetMessage = "The tool-result budget for this turn is full. Answer with the evidence already gathered instead of fetching more content."
                             } else {
                                 budgetMessage = nil
@@ -965,6 +974,8 @@ final class LLMEngine {
 
                             totalToolCalls += 1
                             toolCallsByName[call.name, default: 0] = toolCount + 1
+                            let remainingBeforeCall = max(0, toolResultCharacterBudget - totalToolResultCharacters)
+                            self.configBox.updateRemainingToolCharacters(remainingBeforeCall)
                             do {
                                 let tool = AppOpenAPITool(spec: spec, bus: self.toolBus)
                                 let rawResponse = try await tool.execute(arguments: call.arguments)
@@ -1027,8 +1038,12 @@ final class LLMEngine {
                     } else {
                         tokensPerSecond = nil
                     }
-                    let contextExhausted = estimatedContextTokens >= max(1, activeContextLimit - 256)
-                    let hitOutputLimit = finishReason == "max_tokens" && !contextExhausted
+                    // LiteRT-LM reports "max_tokens" when the context window
+                    // filled; a response that reaches maxOutputTokens finishes
+                    // with "stop" instead.
+                    let hitOutputLimit = finishReason == "stop"
+                        && maxOutputTokensPerRound > 0
+                        && finalRoundCompletionTokens >= max(1, maxOutputTokensPerRound - max(16, maxOutputTokensPerRound / 16))
 
                     continuation.yield(.finished(LLMFinishInfo(
                         finishReason: finishReason,
@@ -1083,15 +1098,27 @@ final class LLMEngine {
         promptTokens: Int,
         runtime: PerModelSettings
     ) -> Int {
-        let thinkingReserve: Int
-        if runtime.thinkingEnabled {
-            thinkingReserve = runtime.thinkingBudget == -1 ? 2048 : max(0, runtime.thinkingBudget)
-        } else {
-            thinkingReserve = 0
-        }
-        let reserved = runtime.maxOutputTokens + thinkingReserve + 512
+        // LiteRT-LM counts thinking tokens inside maxOutputTokens, so do not
+        // reserve thinkingBudget a second time.
+        let reserved = runtime.maxOutputTokens + 512
         let freeTokens = max(512, contextLimit - baseContextTokens - promptTokens - reserved)
-        return max(2_000, min(24_000, freeTokens * 2))
+        return max(3_000, min(30_000, freeTokens * 3))
+    }
+
+    /// Builds a compact recent-conversation query for page extraction so
+    /// follow-ups like "just their specifications" still resolve the entities
+    /// and columns from the previous turn.
+    static func focusQuery(for chat: ChatSession, prompt: String) -> String {
+        var parts: [String] = []
+        let recent = chat.messages.suffix(8).compactMap { message -> String? in
+            guard message.role == .user || message.role == .assistant else { return nil }
+            let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            return String(text.prefix(260))
+        }
+        parts.append(contentsOf: recent)
+        parts.append(prompt)
+        return parts.joined(separator: " ").truncated(to: 1_200, suffix: "")
     }
 
     static func seededSourceNumbers(from chat: ChatSession) -> [String: Int] {

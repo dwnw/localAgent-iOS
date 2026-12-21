@@ -251,8 +251,17 @@ final class StateTests: XCTestCase {
             runtime: runtime
         )
         XCTAssertLessThan(small, large)
-        XCTAssertGreaterThanOrEqual(small, 2000)
-        XCTAssertLessThanOrEqual(large, 24000)
+        XCTAssertGreaterThanOrEqual(small, 3000)
+        XCTAssertLessThanOrEqual(large, 30000)
+
+        var chat = ChatSession()
+        chat.messages = [
+            ChatMessage.user("Compare the iPhone 15 and iPhone 16 base models"),
+            ChatMessage(role: .assistant, text: "I could not fetch the specs yet.")
+        ]
+        let focus = LLMEngine.focusQuery(for: chat, prompt: "just their specifications")
+        XCTAssertTrue(focus.contains("iPhone 15"))
+        XCTAssertTrue(focus.contains("just their specifications"))
     }
 
     @MainActor

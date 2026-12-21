@@ -191,12 +191,487 @@ enum HTMLText {
         let bonus: Double
     }
 
+    private static let boilerplateTags = "script|style|noscript|svg|template|canvas|iframe|nav|header|footer|aside|form|button|dialog|menu|select|option"
+
     private static func cleanedDocument(_ html: String) -> String {
         var cleaned = html
         cleaned = cleaned.removingRegex("<!--.*?-->")
         cleaned = cleaned.removingRegex("<head\\b[^>]*>.*?</head\\s*>")
-        cleaned = cleaned.removingRegex("<(script|style|noscript|svg|template|canvas|iframe|nav|footer|aside|form|button|dialog|select|option)\\b[^>]*>.*?</\\1\\s*>")
+        cleaned = cleaned.removingRegex("<(\(boilerplateTags))\\b[^>]*>.*?</\\1\\s*>")
         return cleaned
+    }
+
+    private static let specKeywords: [String] = [
+        "display", "screen", "chip", "chipset", "processor", "cpu", "gpu",
+        "camera", "lens", "battery", "charging", "memory", "ram", "storage",
+        "dimensions", "weight", "build", "resolution", "refresh", "os",
+        "price", "release", "status", "network", "5g", "wifi", "wlan",
+        "bluetooth", "sim", "audio", "speaker", "video", "photo", "sensor",
+        "colors", "models", "announced", "body", "platform", "features", "tests"
+    ]
+
+    private static func plainText(_ fragment: String) -> String {
+        var text = fragment
+        text = text.removingRegex("<sup\\b[^>]*>.*?</sup\\s*>")
+        text = text.replacingRegex("<br\\s*/?>", with: " ")
+        text = text.removingRegex("<[^>]+>")
+        text = decodeEntities(text)
+        return normalizeWhitespace(text)
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func simpleTokens(_ text: String) -> Set<String> {
+        var result = Set<String>()
+        var current = ""
+        for character in text.lowercased() {
+            if character.isLetter || character.isNumber {
+                current.append(character)
+            } else if !current.isEmpty {
+                if current.count >= 2 { result.insert(current) }
+                current = ""
+            }
+        }
+        if current.count >= 2 { result.insert(current) }
+        return result
+    }
+
+    private static func compactAlphanumeric(_ text: String) -> String {
+        String(text.lowercased().filter { $0.isLetter || $0.isNumber })
+    }
+
+    private static func selectedProductIndices(productNames: [String], focusQuery: String) -> [Int] {
+        let queryTokens = simpleTokens(focusQuery)
+        let compactQuery = compactAlphanumeric(focusQuery)
+        guard !queryTokens.isEmpty, !compactQuery.isEmpty else { return [] }
+
+        struct Candidate {
+            let index: Int
+            let score: Double
+            let tokenCount: Int
+        }
+        var candidates: [Candidate] = []
+        for (index, name) in productNames.enumerated() {
+            let tokens = simpleTokens(name)
+            guard !tokens.isEmpty else { continue }
+            let matched = tokens.filter { queryTokens.contains($0) }.count
+            let allMatched = matched == tokens.count
+            let compactName = compactAlphanumeric(name)
+            let exactPhrase = compactName.count >= 4 && compactQuery.contains(compactName)
+            let score = (allMatched ? 3.0 : (Double(matched) / Double(tokens.count)) * 1.5) + (exactPhrase ? 2.0 : 0)
+            guard score >= 2.9 else { continue }
+            candidates.append(Candidate(index: index, score: score, tokenCount: tokens.count))
+        }
+        candidates.sort {
+            if abs($0.score - $1.score) > 0.001 { return $0.score > $1.score }
+            if $0.tokenCount != $1.tokenCount { return $0.tokenCount > $1.tokenCount }
+            return $0.index < $1.index
+        }
+        return candidates.prefix(2).map(\.index).sorted()
+    }
+
+    /// Extracts server-rendered product-comparison matrices (for example Apple's
+    /// compare pages) where every feature row contains a cell for each product
+    /// column. Only the product columns mentioned in the recent conversation or
+    /// URL are kept, which avoids returning a 30-phone matrix.
+    private static func structuredComparisonMarkdown(
+        from html: String,
+        title: String?,
+        focusQuery: String
+    ) -> String? {
+        guard html.contains("data-type=\"products\""),
+              html.contains("data-type=\"features\"") else { return nil }
+        let rowMatches = html.regexMatches(#"<div[^>]*class="[^"]*\bbackport-row\b[^"]*"[^>]*>"#)
+        guard rowMatches.count > 2 else { return nil }
+        let ns = html as NSString
+        var productNames: [String] = []
+        var rows: [(label: String, values: [String])] = []
+
+        let labelPattern = #"<div[^>]*data-type="features"[^>]*>\s*<div[^>]*data-store-value="[^"]*"[^>]*>(.*?)</div>"#
+        let cellPattern = #"<div[^>]*class="[^"]*\bcell-item\b[^"]*"[^>]*>\s*<div[^>]*data-store-value="[^"]*"[^>]*>(.*?)</div>"#
+        let productPattern = #"<div[^>]*data-type="products"[^>]*>\s*<div[^>]*data-store-value="[^"]*"[^>]*>(.*?)</div>"#
+
+        for (index, match) in rowMatches.enumerated() {
+            let start = match.range.upperBound
+            let end = index + 1 < rowMatches.count ? rowMatches[index + 1].range.location : ns.length
+            guard end > start else { continue }
+            let fragment = ns.substring(with: NSRange(location: start, length: end - start))
+            if productNames.isEmpty, fragment.contains("data-type=\"products\"") {
+                productNames = fragment.regexMatches(productPattern).compactMap { item in
+                    guard item.numberOfRanges > 1,
+                          let range = Range(item.range(at: 1), in: fragment) else { return nil }
+                    let name = plainText(String(fragment[range]))
+                    return name.isEmpty ? nil : name
+                }
+                continue
+            }
+            guard !productNames.isEmpty,
+                  let rawLabel = fragment.firstRegexGroup(labelPattern) else { continue }
+            let label = plainText(rawLabel)
+            guard !label.isEmpty else { continue }
+            let cellMatches = fragment.regexMatches(cellPattern)
+            guard cellMatches.count == productNames.count else { continue }
+            let values = cellMatches.map { item -> String in
+                guard item.numberOfRanges > 1,
+                      let range = Range(item.range(at: 1), in: fragment) else { return "" }
+                return plainText(String(fragment[range]))
+            }
+            rows.append((label: label, values: values))
+        }
+
+        let selected = selectedProductIndices(productNames: productNames, focusQuery: focusQuery)
+        guard !selected.isEmpty, !rows.isEmpty else { return nil }
+
+        func escapeCell(_ value: String) -> String {
+            value.replacingOccurrences(of: "|", with: "\\|")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        var lines: [String] = [
+            "## \(title ?? "Comparison")",
+            "",
+            "| Feature | " + selected.map { escapeCell(productNames[$0]) }.joined(separator: " | ") + " |",
+            "| --- |" + selected.map { _ in " --- |" }.joined()
+        ]
+        var seenRows = Set<String>()
+        for row in rows {
+            let label = escapeCell(row.label)
+            guard !label.isEmpty, !label.lowercased().contains("dynamic-price") else { continue }
+            let values = selected.map { row.values[$0] }
+            let meaningful = values.filter { !$0.isEmpty && $0 != "-" && $0 != "—" }
+            guard !meaningful.isEmpty else { continue }
+            let displayValues = values.map { value -> String in
+                let cleaned = escapeCell(value)
+                return cleaned.isEmpty || cleaned == "-" ? "—" : cleaned
+            }
+            let joinedValues = displayValues.joined(separator: " | ")
+            guard !joinedValues.contains("{$"), !joinedValues.contains("$price."),
+                  !joinedValues.contains("Available at authorized resellers") else { continue }
+            let key = "\(label)|\(joinedValues)"
+            guard seenRows.insert(key).inserted else { continue }
+            lines.append("| \(label) | \(joinedValues) |")
+        }
+        guard lines.count > 4 else { return nil }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func isTableSeparator(_ line: String) -> Bool {
+        guard line.contains("-"), line.contains("|") else { return false }
+        return line.allSatisfy { $0 == "|" || $0 == "-" || $0 == ":" || $0 == " " }
+    }
+
+    private static func parseTableCells(_ line: String) -> [String] {
+        var trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("|") { trimmed.removeFirst() }
+        if trimmed.hasSuffix("|") { trimmed.removeLast() }
+        return trimmed.components(separatedBy: "|").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    private static func specWeight(_ term: String) -> Double {
+        switch term {
+        case "display", "screen", "chip", "chipset", "processor", "cpu", "gpu",
+             "camera", "lens", "battery", "charging", "memory", "ram", "storage",
+             "dimensions", "weight", "build", "resolution", "refresh", "os", "price":
+            return 1.0
+        case "video", "photo", "sensor", "body", "platform", "features", "sim",
+             "audio", "speaker", "models", "announced", "release", "status", "colors":
+            return 0.45
+        case "network", "5g", "wifi", "wlan", "bluetooth", "tests":
+            return 0.15
+        default:
+            return 0.3
+        }
+    }
+
+    private static func specScore(_ lowercasedText: String) -> Double {
+        specKeywords.reduce(0) { total, term in
+            total + (lowercasedText.contains(term) ? specWeight(term) : 0)
+        }
+    }
+
+    private static func tableRowScore(
+        label: String,
+        values: [String],
+        rowText: String,
+        focusTerms: Set<String>
+    ) -> Double {
+        let lower = rowText.lowercased()
+        let focusHits = focusTerms.filter { lower.contains($0) }.count
+        let spec = min(3.0, specScore(lower))
+        let hasNumber = lower.contains(where: { $0.isNumber })
+        let sameValues = values.count >= 2 && Set(values.map { $0.lowercased() }).count == 1
+        var score = 0.7
+            + Double(focusHits) * 2.5
+            + spec
+            + (hasNumber ? 0.35 : 0)
+            + (sameValues ? -0.2 : 0.4)
+        if label.isEmpty { score *= 0.45 }
+        if values.isEmpty { score = 0.2 }
+        let length = rowText.count
+        if length > 420 {
+            score *= 0.08
+        } else if length > 260 {
+            score *= 0.25
+        } else if length > 160 {
+            score *= 0.6
+        }
+        return score
+    }
+
+    private static func compactTableBlock(
+        _ block: String,
+        maxCharacters: Int,
+        focusTerms: Set<String>
+    ) -> String {
+        let lines = block.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard lines.count >= 2, lines.allSatisfy({ $0.hasPrefix("|") }) else {
+            return truncateForAgent(block, maxLength: maxCharacters)
+        }
+        let separatorIndex = lines.firstIndex(where: isTableSeparator) ?? min(1, lines.count - 1)
+        let prefixLines = Array(lines.prefix(separatorIndex + 1))
+        let base = prefixLines.joined(separator: "\n")
+        var remaining = maxCharacters - base.count - 2
+        guard remaining > 0 else { return base }
+
+        let dataStart = separatorIndex + 1
+        guard dataStart < lines.count else { return base }
+        var currentSection: Int?
+        var rowScores: [(index: Int, score: Double, section: Int?)] = []
+        for index in dataStart..<lines.count {
+            let cells = parseTableCells(lines[index])
+            let nonEmpty = cells.filter { !$0.isEmpty }
+            if nonEmpty.count <= 1 {
+                if !nonEmpty.isEmpty { currentSection = index }
+                continue
+            }
+            let label = cells.first ?? ""
+            let values = Array(cells.dropFirst()).filter { !$0.isEmpty }
+            let score = tableRowScore(
+                label: label,
+                values: values,
+                rowText: lines[index],
+                focusTerms: focusTerms
+            )
+            rowScores.append((index: index, score: score, section: currentSection))
+        }
+        guard !rowScores.isEmpty else { return base }
+
+        var included = Set<Int>()
+        for row in rowScores.sorted(by: { $0.score > $1.score }) {
+            var cost = lines[row.index].count + 1
+            let needsSection: Int?
+            if let section = row.section, !included.contains(section) {
+                needsSection = section
+                cost += lines[section].count + 1
+            } else {
+                needsSection = nil
+            }
+            guard cost <= remaining else { continue }
+            included.insert(row.index)
+            if let section = needsSection { included.insert(section) }
+            remaining -= cost
+            if remaining < 60 { break }
+        }
+        guard !included.isEmpty else { return base }
+
+        var resultLines = prefixLines
+        for index in dataStart..<lines.count where included.contains(index) {
+            resultLines.append(lines[index])
+        }
+        return resultLines.joined(separator: "\n")
+    }
+
+    private struct MarkdownBlock {
+        let text: String
+        let isTable: Bool
+        let isHeading: Bool
+        let score: Double
+        let nearestHeadingIndex: Int?
+    }
+
+    private static func isLinkHeavyBlock(_ block: String) -> Bool {
+        if block.contains("|") { return false }
+        let lines = block.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        if !lines.isEmpty, lines.allSatisfy({ line in
+            line.hasPrefix("http://") || line.hasPrefix("https://")
+                || line.hasPrefix("- http://") || line.hasPrefix("- https://")
+        }) {
+            return true
+        }
+        let links = block.regexMatches(#"\[[^\]]*\]\([^)]+\)"#)
+        guard !links.isEmpty else { return false }
+        let ns = block as NSString
+        let linkChars = links.reduce(0) { total, match in
+            total + ns.substring(with: match.range).count
+        }
+        if Double(linkChars) >= Double(block.count) * 0.45 { return true }
+        return !lines.isEmpty && lines.allSatisfy { line in
+            line.hasPrefix("- [") || line.hasPrefix("* [") || line.hasPrefix("[")
+        }
+    }
+
+    private static func blockScore(
+        _ block: String,
+        focusTerms: Set<String>
+    ) -> Double {
+        let lower = block.lowercased()
+        let focusHits = focusTerms.filter { lower.contains($0) }.count
+        let spec = min(4.0, specScore(lower))
+        if block.hasPrefix("#") {
+            return 2.0 + Double(focusHits) * 1.5 + min(0.8, spec * 0.2)
+        }
+        if block.contains("| ---") || block.hasPrefix("|") {
+            let lines = block.split(separator: "\n").map(String.init)
+            let rowCount = max(1, lines.filter { $0.hasPrefix("|") }.count - 1)
+            let averageLength = Double(block.count) / Double(rowCount)
+            var score = 1.2
+                + Double(focusHits) * 1.8
+                + spec
+                + min(1.0, Double(rowCount) * 0.03)
+            if averageLength > 320 {
+                score *= 0.35
+            } else if averageLength > 200 {
+                score *= 0.65
+            } else if averageLength > 120 {
+                score *= 0.85
+            }
+            return score
+        }
+        let hasNumber = lower.contains(where: { $0.isNumber })
+        var score = Double(focusHits) * 1.8
+            + min(1.5, spec * 0.35)
+            + min(1.5, Double(block.count) / 400.0)
+            + (hasNumber ? 0.2 : 0)
+        if block.count < 40 { score *= 0.6 }
+        return score
+    }
+
+    /// Keeps the most useful sections and table rows so a long page fits the
+    /// model's context instead of blindly cutting off after the first N chars.
+    private static func fitMarkdown(
+        _ markdown: String,
+        maxLength: Int,
+        focusQuery: String
+    ) -> String {
+        let limit = max(300, maxLength)
+        let focusTerms = simpleTokens(focusQuery)
+        let rawBlocks = markdown.components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !isLinkHeavyBlock($0) }
+        guard !rawBlocks.isEmpty else {
+            return truncateForAgent(markdown, maxLength: limit)
+        }
+
+        var blocks: [MarkdownBlock] = []
+        var currentHeading: Int?
+        for raw in rawBlocks {
+            let isHeading = raw.hasPrefix("#")
+            let isTable = raw.contains("| ---") || raw.hasPrefix("|")
+            let score = blockScore(raw, focusTerms: focusTerms)
+            let heading = isHeading ? nil : currentHeading
+            blocks.append(MarkdownBlock(
+                text: raw,
+                isTable: isTable,
+                isHeading: isHeading,
+                score: score,
+                nearestHeadingIndex: heading
+            ))
+            if isHeading {
+                currentHeading = blocks.count - 1
+            }
+        }
+
+        func joinedSelection(_ selection: [Int: String]) -> String {
+            var pieces: [String] = []
+            for index in blocks.indices {
+                guard let text = selection[index] else { continue }
+                if blocks[index].isHeading {
+                    let hasContentAfter = selection.keys.contains { other in
+                        other > index && !blocks[other].isHeading
+                    }
+                    if !hasContentAfter { continue }
+                }
+                pieces.append(text)
+            }
+            return pieces.joined(separator: "\n\n")
+        }
+
+        if blocks.reduce(0, { $0 + $1.text.count + 2 }) <= limit {
+            let all = Dictionary(uniqueKeysWithValues: blocks.indices.map { ($0, blocks[$0].text) })
+            return joinedSelection(all)
+        }
+
+        let order = blocks.indices.sorted { blocks[$0].score > blocks[$1].score }
+        var selected: [Int: String] = [:]
+        var remaining = limit - 90
+        for index in order {
+            guard selected[index] == nil, remaining > 40 else { continue }
+            let block = blocks[index]
+            if block.isTable && block.text.count > remaining {
+                guard remaining > 320 else { continue }
+                let compact = compactTableBlock(
+                    block.text,
+                    maxCharacters: remaining,
+                    focusTerms: focusTerms
+                )
+                if !compact.isEmpty, compact.count <= remaining + 40 {
+                    selected[index] = compact
+                    remaining -= compact.count + 2
+                }
+                continue
+            }
+            var cost = block.text.count + 2
+            var headingToAdd: Int?
+            if let heading = block.nearestHeadingIndex,
+               selected[heading] == nil,
+               heading != index {
+                headingToAdd = heading
+                cost += blocks[heading].text.count + 2
+            }
+            guard cost <= remaining else {
+                if !block.isHeading, remaining > 240 {
+                    selected[index] = truncateForAgent(block.text, maxLength: max(160, remaining - 50))
+                    remaining = 0
+                }
+                continue
+            }
+            selected[index] = block.text
+            if let heading = headingToAdd {
+                selected[heading] = blocks[heading].text
+            }
+            remaining -= cost
+        }
+
+        guard !selected.isEmpty else {
+            return truncateForAgent(markdown, maxLength: limit)
+        }
+        var omitted = false
+        for index in blocks.indices {
+            guard let text = selected[index] else {
+                omitted = true
+                continue
+            }
+            if text != blocks[index].text { omitted = true }
+            if blocks[index].isHeading {
+                let hasContentAfter = selected.keys.contains { other in
+                    other > index && !blocks[other].isHeading
+                }
+                if !hasContentAfter { omitted = true }
+            }
+        }
+        var result = joinedSelection(selected)
+        if omitted {
+            result += "\n\n[Content trimmed to the most relevant sections to fit context]"
+        }
+        if result.count > limit + 80 {
+            result = truncateForAgent(result, maxLength: limit)
+        }
+        return result
     }
 
     private static func contentScore(_ candidate: ContentCandidate) -> Double {
@@ -238,8 +713,15 @@ enum HTMLText {
     /// `<article>` and `<main>` candidate (not just the first one) and penalizes
     /// link-heavy blocks, so teaser cards and navigation menus do not crowd out
     /// the actual article.
-    static func extractReadableText(from html: String, maxLength: Int = 8000) -> (title: String?, text: String) {
+    static func extractReadableText(
+        from html: String,
+        maxLength: Int = 8000,
+        focusQuery: String = ""
+    ) -> (title: String?, text: String) {
         let title = extractTitle(from: html)
+        if let comparison = structuredComparisonMarkdown(from: html, title: title, focusQuery: focusQuery) {
+            return (title, fitMarkdown(comparison, maxLength: maxLength, focusQuery: focusQuery))
+        }
         let cleaned = cleanedDocument(html)
         let contentHTML = bestContentHTML(from: cleaned) ?? cleaned
         var text = stripTags(contentHTML)
@@ -348,8 +830,15 @@ enum HTMLText {
 
     /// Converts HTML into readable Markdown for the `webfetch` tool's default
     /// markdown format, preserving headings, links, lists and tables.
-    static func extractMarkdown(from html: String, maxLength: Int = 8000) -> (title: String?, text: String) {
+    static func extractMarkdown(
+        from html: String,
+        maxLength: Int = 8000,
+        focusQuery: String = ""
+    ) -> (title: String?, text: String) {
         let title = extractTitle(from: html)
+        if let comparison = structuredComparisonMarkdown(from: html, title: title, focusQuery: focusQuery) {
+            return (title, fitMarkdown(comparison, maxLength: maxLength, focusQuery: focusQuery))
+        }
         let cleaned = cleanedDocument(html)
         let contentHTML = bestContentHTML(from: cleaned) ?? cleaned
         var markdown = contentHTML
@@ -399,8 +888,10 @@ enum HTMLText {
         markdown = markdown.replacingRegex("<[^>]+>", with: "")
         markdown = decodeEntities(markdown)
         let normalized = normalizeWhitespace(markdown)
-        let text = normalized.isEmpty ? extractReadableText(from: html, maxLength: maxLength).text : normalized
-        return (title, truncateForAgent(text, maxLength: maxLength))
+        let text = normalized.isEmpty
+            ? extractReadableText(from: html, maxLength: maxLength, focusQuery: focusQuery).text
+            : fitMarkdown(normalized, maxLength: maxLength, focusQuery: focusQuery)
+        return (title, text)
     }
 
     static func truncateForAgent(_ text: String, maxLength: Int) -> String {

@@ -1911,8 +1911,19 @@ actor ResearchCache {
         searches[key] = SearchEntry(results: results, date: now)
     }
 
-    func page(for url: String, maxChars: Int, format: PageFetchFormat = .text, now: Date = Date()) -> FetchedPage? {
-        let key = "\(url.lowercased())|\(format.rawValue)"
+    private func pageKey(url: String, format: PageFetchFormat, focusQuery: String) -> String {
+        let focus = focusQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(url.lowercased())|\(format.rawValue)|\(focus.prefix(240))"
+    }
+
+    func page(
+        for url: String,
+        maxChars: Int,
+        format: PageFetchFormat = .text,
+        focusQuery: String = "",
+        now: Date = Date()
+    ) -> FetchedPage? {
+        let key = pageKey(url: url, format: format, focusQuery: focusQuery)
         guard let entry = pages[key],
               entry.maxChars >= maxChars,
               entry.format == format,
@@ -1920,8 +1931,15 @@ actor ResearchCache {
         return entry.page
     }
 
-    func storePage(_ page: FetchedPage, for url: String, maxChars: Int, format: PageFetchFormat = .text, now: Date = Date()) {
-        let key = "\(url.lowercased())|\(format.rawValue)"
+    func storePage(
+        _ page: FetchedPage,
+        for url: String,
+        maxChars: Int,
+        format: PageFetchFormat = .text,
+        focusQuery: String = "",
+        now: Date = Date()
+    ) {
+        let key = pageKey(url: url, format: format, focusQuery: focusQuery)
         pages[key] = PageEntry(page: page, date: now, maxChars: maxChars, format: format)
     }
 }
