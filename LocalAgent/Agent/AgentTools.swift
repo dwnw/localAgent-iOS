@@ -278,7 +278,7 @@ enum AgentToolbox {
     private static func numberArgument(_ args: [String: Any], _ key: String) -> Double? {
         guard let number = args[key] as? NSNumber else { return nil }
         // JSON booleans bridge to NSNumber; opencode's Finite schema rejects them.
-        if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        if CFGetTypeID(number as CFTypeRef) == CFBooleanGetTypeID() { return nil }
         return number.doubleValue
     }
 

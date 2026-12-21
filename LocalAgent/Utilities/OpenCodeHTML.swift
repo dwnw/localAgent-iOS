@@ -1123,7 +1123,7 @@ private final class MarkdownConverter {
             let fence = String(repeating: "`", count: max(1, backticks + 1))
             flushSpace()
             prefixQuote()
-            let available = max(0, Self.contentBytes - outputBytes - fence.length * 2)
+            let available = max(0, Self.contentBytes - outputBytes - fence.count * 2)
             var payload = sliceBytes(code.text, bytes: available)
             while !payload.isEmpty {
                 let leadingOrTrailing = (payload.hasPrefix(" ") || payload.hasPrefix("`")

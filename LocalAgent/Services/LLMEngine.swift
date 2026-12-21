@@ -1004,7 +1004,7 @@ final class LLMEngine {
         return tokens
     }
 
-    static func estimatedTokens(forValue value: Any) -> Int {
+    nonisolated static func estimatedTokens(forValue value: Any) -> Int {
         if let string = value as? String {
             return estimatedTokens(streamedBytes: string.utf8.count)
         }
